@@ -10,6 +10,10 @@
 //! controlled, what the other may do. Holding the take-over key gives the one controlled
 //! their own mouse and keyboard back for as long as it is held.
 //!
+//! The answer says that the controller gets this PC's mouse and keyboard in every app; accepting
+//! acknowledges it. Programs running as administrator are included unless "Admin apps too" is
+//! turned off there: Windows keeps Leech itself out of them, so a helper replays the input.
+//!
 //! The interface only draws; the desktop signals, connects, captures, injects and fills in
 //! [`Phase`] as the session moves on.
 use crate::{design, dialog, icons::Icon};
@@ -275,6 +279,10 @@ pub enum Menu {
 pub struct Remote {
 	pub phase: Phase,
 	pub requests: Vec<Request>,
+	/// The controller may use apps that run as administrator on this PC. Acknowledged when
+	/// accepting a request; the desktop runs the helper for them while this is set, and
+	/// clears it when the helper cannot run.
+	pub admin_apps: bool,
 	pub keys: Keys,
 	/// The keys changed and should be saved.
 	pub keys_changed: bool,
@@ -373,6 +381,7 @@ impl Remote {
 
 	fn end(&mut self, request: Request) {
 		self.requests.push(request);
+		self.admin_apps = false;
 		self.phase = Phase::Idle;
 		self.dialog = false;
 		self.menu = Menu::None;
@@ -772,6 +781,9 @@ impl crate::MessagingUi {
 			}
 		}
 		design::menu_check(ui, "Share PC audio", &mut grant.audio);
+		design::menu_check(ui, "Admin apps", &mut remote.admin_apps).on_hover_text(
+			"Apps and games that run as administrator. Windows may ask you to confirm.",
+		);
 		let name = name.clone();
 		let grant = *grant;
 		if locked {
@@ -1033,7 +1045,7 @@ impl crate::MessagingUi {
 								user,
 								state.demo,
 								&name,
-								give,
+								(!give).then_some(&mut remote.admin_apps),
 								(now - since) / ANSWER_SECS,
 							);
 						});
@@ -1895,13 +1907,15 @@ fn avatar(
 }
 
 /// The answer in Leech, in the notification's style: who, what they want, a draining bar.
+/// Who asks and what accepting means. `admin_apps` is the choice that goes with a request;
+/// `None` is an offer of their PC, from an older Leech.
 fn answer_card(
 	ui: &mut egui::Ui,
 	avatars: &mut crate::avatars::Avatars,
 	user: Option<&model::User>,
 	demo: bool,
 	name: &str,
-	give: bool,
+	admin_apps: Option<&mut bool>,
 	spent: f64,
 ) {
 	let colors = design::palette(ui);
@@ -1912,7 +1926,7 @@ fn answer_card(
 			ui.add_space(4.0);
 			ui.label(design::semibold(
 				ui,
-				if give {
+				if admin_apps.is_none() {
 					format!("{name} offers you control of their PC")
 				} else {
 					format!("{name} wants to control your PC")
@@ -1920,7 +1934,7 @@ fn answer_card(
 				16.0,
 			));
 			ui.label(
-				egui::RichText::new(if give {
+				egui::RichText::new(if admin_apps.is_none() {
 					"You will see their screen fullscreen and steer it. Holding Escape gives Leech back to you; the Windows key stops."
 				} else {
 					"Next you choose keyboard, mouse or both, and a key that pauses them at once."
@@ -1931,6 +1945,25 @@ fn answer_card(
 		});
 	});
 	ui.add_space(10.0);
+	if let Some(admin_apps) = admin_apps {
+		design::notice(
+			ui,
+			design::Level::Warning,
+			&format!(
+				"If you accept, {name} can move your mouse and type in every app on this PC, as if they sat at it. Accept only someone you trust."
+			),
+		);
+		ui.add_space(4.0);
+		design::switch(
+			ui,
+			"Admin apps too",
+			Some(
+				"Apps and games that run as administrator, where they can change Windows itself. Windows may ask you to confirm.",
+			),
+			admin_apps,
+		);
+		ui.add_space(4.0);
+	}
 	drain_bar(ui, (1.0 - spent).clamp(0.0, 1.0) as f32, colors.accent);
 }
 

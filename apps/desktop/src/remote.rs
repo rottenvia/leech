@@ -6,9 +6,12 @@ use client_core::{
 	Command, State,
 	remote::{Kind, Received, Signal},
 };
-use discord_voice::remote::{self as net, End, Endpoint, Host, HostConfig, Link, Offer, Viewer};
+use discord_voice::remote::{
+	self as net, End, Endpoint, Host, HostConfig, HostStatus, Link, Offer, Viewer,
+};
 use model::Id;
 use platform::keyboard_hook::{Hook, KeyEvent};
+use platform::remote_input::helper::{self, Helper, HostKey};
 use std::{
 	sync::{Arc, Mutex, mpsc},
 	time::{Duration, Instant},
@@ -62,6 +65,115 @@ struct Session {
 	held_at: Instant,
 	/// Refusal counts already shown (Leech itself, administrator apps) and when.
 	refusals: [(u32, Option<Instant>); 2],
+	/// This PC is controlled: the helper for programs running as administrator.
+	elevation: Elevation,
+}
+
+/// The administrator helper on the controlled PC (`platform::remote_input::helper`): follows
+/// the Admin apps switch, which the host acknowledges when accepting the request.
+#[derive(Default)]
+struct Elevation {
+	/// Windows may be asking; the helper arrives here.
+	asking: Option<mpsc::Receiver<Result<Helper, helper::Failure>>>,
+	/// Started during the setup, for when control starts.
+	ready: Option<Helper>,
+	/// Handed to the session, and there at the last look.
+	running: bool,
+	/// The host's keys the running helper watches: pause, take over.
+	watched: [Option<(u16, bool)>; 2],
+}
+
+impl Elevation {
+	/// Starts, hands over or stops the helper so it matches `wanted`, which is cleared when
+	/// the helper cannot run. `host` is the session once control started. Returns a toast.
+	fn sync(
+		&mut self,
+		wanted: &mut bool,
+		host: Option<(&Host, HostStatus)>,
+		shared: &Arc<Mutex<Shared>>,
+		ctx: &egui::Context,
+	) -> Option<&'static str> {
+		if !*wanted {
+			if self.running
+				&& let Some((host, _)) = host
+			{
+				host.use_helper(None);
+				client_core::journal::note("remote", "admin helper turned off".to_owned());
+			}
+			*self = Self::default();
+			return None;
+		}
+		if self.running && host.is_some_and(|(_, status)| !status.admin) {
+			*self = Self::default();
+			*wanted = false;
+			client_core::journal::note("remote", "admin helper stopped".to_owned());
+			return Some("Admin apps are off again: the helper stopped");
+		}
+		let arrived = match self.asking.as_ref().map(mpsc::Receiver::try_recv) {
+			Some(Ok(result)) => Some(result),
+			Some(Err(mpsc::TryRecvError::Disconnected)) => Some(Err(helper::Failure::Failed)),
+			Some(Err(mpsc::TryRecvError::Empty)) | None => None,
+		};
+		if let Some(result) = arrived {
+			self.asking = None;
+			let (outcome, toast) = match result {
+				Ok(helper) => {
+					self.ready = Some(helper);
+					("started", None)
+				}
+				Err(helper::Failure::Declined) => (
+					"declined",
+					Some(
+						"Admin apps stay off: Windows' prompt was declined. Right-click the remote control button to turn them on",
+					),
+				),
+				Err(helper::Failure::Failed) => (
+					"failed",
+					Some("Admin apps stay off: the helper did not start"),
+				),
+			};
+			client_core::journal::note("remote", format!("admin helper {outcome}"));
+			if toast.is_some() {
+				*wanted = false;
+				return toast;
+			}
+		}
+		if let Some((host, _)) = host
+			&& let Some(helper) = self.ready.take()
+		{
+			self.running = host.use_helper(Some(helper));
+			*wanted = self.running;
+		}
+		if self.asking.is_none() && self.ready.is_none() && !self.running && *wanted {
+			self.asking = Some(start_helper(shared, ctx));
+		}
+		None
+	}
+
+	/// Tells the running helper which of the host's keys to catch.
+	fn watch(&mut self, host: &Host, keys: [Option<(u16, bool)>; 2]) {
+		if self.running && self.watched != keys && host.watch_keys(keys) {
+			self.watched = keys;
+		}
+	}
+}
+
+/// Starts the helper through the UAC prompt, off the UI thread. Dropping the receiver ends it.
+fn start_helper(
+	shared: &Arc<Mutex<Shared>>,
+	ctx: &egui::Context,
+) -> mpsc::Receiver<Result<Helper, helper::Failure>> {
+	let (send, receive) = mpsc::sync_channel(1);
+	let (shared, wake) = (shared.clone(), ctx.clone());
+	// A thread that did not start leaves a receiver that reports the failure.
+	let _ = std::thread::Builder::new()
+		.name("admin-helper".into())
+		.spawn(move || {
+			let keys = wake.clone();
+			let _ = send.send(Helper::start(move |key| host_key(&shared, &keys, key)));
+			wake.request_repaint();
+		});
+	receive
 }
 
 #[derive(Default)]
@@ -202,7 +314,10 @@ impl Remote {
 					texture: VideoTexture::default(),
 					held_at: Instant::now(),
 					refusals: [(0, None); 2],
+					elevation: Elevation::default(),
 				});
+				// On unless the host turns it off while accepting; nothing starts before that.
+				ui.remote.admin_apps = !give;
 				ui.remote.phase = Phase::Incoming {
 					peer: from,
 					name,
@@ -276,6 +391,7 @@ impl Remote {
 					texture: VideoTexture::default(),
 					held_at: Instant::now(),
 					refusals: [(0, None); 2],
+					elevation: Elevation::default(),
 				});
 			}
 			Request::Answer(true) => {
@@ -482,6 +598,16 @@ impl Remote {
 			}
 			stage => stage,
 		};
+		if session.host && failed.is_none() && !matches!(session.stage, Stage::Asked) {
+			let host = match &session.stage {
+				Stage::Hosting(host) => Some((host, host.status())),
+				_ => None,
+			};
+			let wanted = &mut ui.remote.admin_apps;
+			if let Some(text) = session.elevation.sync(wanted, host, &self.shared, ctx) {
+				ui.toasts.push(ui::design::Level::Warning, text);
+			}
+		}
 		if let Some(error) = failed {
 			let name = session.name.clone();
 			self.finish(ui, state, out, false);
@@ -515,6 +641,7 @@ impl Remote {
 			}
 		}
 		ui.remote.phase = Phase::Idle;
+		ui.remote.admin_apps = false;
 		ui.remote.binding = None;
 		ui.remote.dialog = false;
 		ui.remote.menu = ui::remote::Menu::None;
@@ -543,7 +670,7 @@ impl Remote {
 			),
 			(
 				status.refused_elevated,
-				"That app runs as administrator on {name}'s PC, so Windows blocks your mouse and keyboard there",
+				"That app runs as administrator on {name}'s PC: Windows blocks your mouse and keyboard there until they turn on Admin apps",
 			),
 		]) {
 			if count == *seen {
@@ -667,6 +794,24 @@ impl Remote {
 			if self.hook.take().is_some() {
 				lock(&self.shared).swallowed.clear();
 			}
+		}
+		// Windows keeps Leech's hook from seeing keys while an admin app has focus; the helper
+		// catches the host's there. Not while a key is bound: it may be one of them.
+		if let Some(Session {
+			stage: Stage::Hosting(host),
+			elevation,
+			..
+		}) = &mut self.session
+		{
+			let keys = [&remote.keys.pause, &remote.keys.take_over].map(key);
+			elevation.watch(
+				host,
+				if remote.binding.is_some() {
+					[None; 2]
+				} else {
+					keys
+				},
+			);
 		}
 		// A key pressed in Leech itself, which the hook did not catch.
 		if let Some((scan, extended)) = remote.typed.take() {
@@ -837,6 +982,7 @@ impl Remote {
 			});
 		}
 		ui.remote.phase = phase;
+		ui.remote.admin_apps = true;
 		ui.remote.dialog = dialog;
 		ui.remote.menu = menu;
 		ui.remote.windowed = true;
@@ -953,6 +1099,34 @@ fn filter(shared: &Mutex<Shared>, wake: &egui::Context, event: KeyEvent) -> bool
 		wake.request_repaint();
 	}
 	true
+}
+
+/// Runs on the helper's thread: the host's keys, caught while an admin app has focus.
+fn host_key(shared: &Mutex<Shared>, wake: &egui::Context, key: HostKey) {
+	let mut shared = lock(shared);
+	match key {
+		HostKey::Pause => {
+			shared.caught.push(Caught::Pause);
+			wake.request_repaint();
+		}
+		HostKey::TakeOver(true) => {
+			if let Mode::Host {
+				take_over: Some(key),
+				hand: Some(hand),
+				..
+			} = &shared.mode
+				&& shared.taking.is_none()
+			{
+				hand.hold(true);
+				shared.taking = Some((*key, hand.clone()));
+			}
+		}
+		HostKey::TakeOver(false) => {
+			if let Some((_, hand)) = shared.taking.take() {
+				hand.hold(false);
+			}
+		}
+	}
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
