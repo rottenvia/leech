@@ -23,12 +23,13 @@ mod windows_hook {
 	use std::sync::atomic::{AtomicBool, Ordering};
 	use std::sync::mpsc;
 	use std::thread::JoinHandle;
-	use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+	use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 	use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 	use windows::Win32::System::Threading::{
 		GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
 	};
 	use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyNameTextW;
+	use windows::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_REMOVE, RegisterRawInputDevices};
 	use windows::Win32::UI::WindowsAndMessaging::{
 		CallNextHookEx, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED,
 		LLKHF_UP, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
@@ -100,8 +101,25 @@ mod windows_hook {
 		}
 	}
 
+	/// Stops raw keyboard input to this process. While one of its own windows has focus, Windows
+	/// does not call the keyboard hook of a process that takes raw keyboard input, and winit
+	/// asks for that at startup. Nothing in Leech uses it; raw mouse input stays.
+	fn drop_raw_keyboard() {
+		let keyboard = RAWINPUTDEVICE {
+			// Generic desktop controls, keyboard.
+			usUsagePage: 1,
+			usUsage: 6,
+			dwFlags: RIDEV_REMOVE,
+			hwndTarget: HWND::default(),
+		};
+		// SAFETY: one initialized entry with its documented size; removing takes no window.
+		// Without a registration there is nothing to remove, which is as good.
+		let _ = unsafe { RegisterRawInputDevices(&[keyboard], size_of::<RAWINPUTDEVICE>() as u32) };
+	}
+
 	fn run(filter: Filter, ready: mpsc::SyncSender<Result<u32, &'static str>>) {
 		FILTER.with_borrow_mut(|slot| *slot = Some(filter));
+		drop_raw_keyboard();
 		// SAFETY: thread-local calls on this thread, a stack MSG, and a hook procedure that
 		// lives for the whole program.
 		let hook = unsafe {
@@ -219,6 +237,111 @@ mod tests {
 	fn function_keys_are_named_by_the_layout() {
 		assert_eq!(key_name(0x42, false), "F8");
 		assert_ne!(key_name(0x1D, true), key_name(0x1D, false));
+	}
+
+	/// With raw keyboard input on, as winit has it, and a window of this process in front.
+	#[cfg(target_os = "windows")]
+	#[test]
+	#[ignore = "takes focus for a moment with a window of its own and presses F13 in it"]
+	fn the_hook_hears_keys_in_this_programs_own_window() {
+		use std::sync::{Arc, Mutex};
+		use std::time::{Duration, Instant};
+		use windows::Win32::Foundation::HWND;
+		use windows::Win32::UI::Input::KeyboardAndMouse::{
+			INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
+			KEYEVENTF_SCANCODE, SendInput,
+		};
+		use windows::Win32::UI::Input::{
+			RAWINPUTDEVICE, RAWINPUTDEVICE_FLAGS, RegisterRawInputDevices,
+		};
+		use windows::Win32::UI::WindowsAndMessaging::{
+			CreateWindowExW, DestroyWindow, DispatchMessageW, GetForegroundWindow, MSG, PM_REMOVE,
+			PeekMessageW, SetForegroundWindow, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+		};
+		use windows::core::w;
+		let press = |flags: KEYBD_EVENT_FLAGS| {
+			let input = INPUT {
+				r#type: INPUT_KEYBOARD,
+				Anonymous: INPUT_0 {
+					ki: KEYBDINPUT {
+						wScan: 0x64,
+						dwFlags: KEYEVENTF_SCANCODE | flags,
+						..Default::default()
+					},
+				},
+			};
+			// SAFETY: one initialized keyboard INPUT with its documented size.
+			unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
+		};
+		let pump = || {
+			let until = Instant::now() + Duration::from_millis(200);
+			let mut message = MSG::default();
+			while Instant::now() < until {
+				// SAFETY: this thread's own queue and a stack MSG.
+				unsafe {
+					while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+						DispatchMessageW(&message);
+					}
+				}
+				std::thread::sleep(Duration::from_millis(5));
+			}
+		};
+		// SAFETY: plain window calls on this thread with a system window class.
+		let (before, window) = unsafe {
+			let before = GetForegroundWindow();
+			let window = CreateWindowExW(
+				WS_EX_TOPMOST,
+				w!("STATIC"),
+				w!("Leech key test"),
+				WS_POPUP | WS_VISIBLE,
+				200,
+				200,
+				200,
+				80,
+				None,
+				None,
+				None,
+				None,
+			)
+			.unwrap();
+			// Windows lets the process that got the last input come to the front.
+			press(KEYBD_EVENT_FLAGS(0));
+			press(KEYEVENTF_KEYUP);
+			let _ = SetForegroundWindow(window);
+			(before, window)
+		};
+		let raw = RAWINPUTDEVICE {
+			usUsagePage: 1,
+			usUsage: 6,
+			dwFlags: RAWINPUTDEVICE_FLAGS(0),
+			hwndTarget: window,
+		};
+		// SAFETY: one initialized entry with its documented size, for the live window.
+		unsafe { RegisterRawInputDevices(&[raw], size_of::<RAWINPUTDEVICE>() as u32).unwrap() };
+		pump();
+		let heard = Arc::new(Mutex::new(Vec::new()));
+		let noted = heard.clone();
+		let hook = Hook::start(move |event| {
+			if event.scan == 0x64 {
+				noted.lock().unwrap().push(event.down);
+			}
+			false
+		})
+		.expect("hook");
+		// SAFETY: plain query.
+		let front: HWND = unsafe { GetForegroundWindow() };
+		press(KEYBD_EVENT_FLAGS(0));
+		pump();
+		press(KEYEVENTF_KEYUP);
+		pump();
+		drop(hook);
+		// SAFETY: this thread's own window; the other is only asked to come back.
+		unsafe {
+			let _ = DestroyWindow(window);
+			let _ = SetForegroundWindow(before);
+		}
+		assert_eq!(front, window, "the test window did not get focus");
+		assert_eq!(*heard.lock().unwrap(), [true, false]);
 	}
 
 	#[cfg(target_os = "windows")]

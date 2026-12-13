@@ -695,6 +695,17 @@ through. The Windows key stops control. While a game there hides its
 pointer, raw motion drives it and this pointer is confined and hidden (after a quarter
 second, so typing does not flicker it).
 
+**Keys while controlling (0.1.28).** No key reached the other PC before 0.1.28. Windows does not
+call a process's low-level keyboard hook while one of its own windows has focus and it takes raw
+keyboard input, and winit registers for that at startup. The controller's Leech always has focus,
+so its hook heard nothing, and neither did binding keys or the host's pause and take-over keys
+with Leech in front. `Hook::start` now drops the keyboard registration (nothing in Leech uses it;
+raw mouse input stays). Keys are sent as the scan codes `SendInput` takes, which for Right Shift
+and Num Lock are not the ones a hook reports. Pause is not sent: by scan code it would come out
+as Num Lock. Two tests that run only on request cover this on a real desktop:
+`the_hook_hears_keys_in_this_programs_own_window` (platform) and `keys_end_to_end_on_this_pc`
+(discord-voice: controller, loopback, host, `SendInput`).
+
 **Binding keys.** The first key pressed while binding is taken, from the keyboard hook or,
 when the hook is not running, from Leech's own key events (physical keys, so any layout
 gives the same key); Escape cancels. 0.1.22's hook skipped every injected key, which also
