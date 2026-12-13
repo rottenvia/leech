@@ -30,6 +30,9 @@ const LEAVE_AFTER: Duration = Duration::from_secs(1);
 const VK_ESCAPE: u16 = 0x1B;
 const VK_LWIN: u16 = 0x5B;
 const VK_RWIN: u16 = 0x5C;
+const VK_PAUSE: u16 = 0x13;
+const VK_NUMLOCK: u16 = 0x90;
+const VK_RSHIFT: u16 = 0xA1;
 
 type Gathered = mpsc::Receiver<Result<Endpoint, &'static str>>;
 type Connected = mpsc::Receiver<Result<Link, &'static str>>;
@@ -542,8 +545,6 @@ impl Remote {
 			Stage::Viewing(viewer) => {
 				// The hook thread takes the same lock for keys: hold it only for a moment, and
 				// always after the shared state, as the hook does.
-				let keys = (session.held_at.elapsed() >= HELD_EVERY)
-					.then(|| lock(&self.shared).forwarded.clone());
 				let (status, picture) = {
 					let viewer = lock(&viewer);
 					(viewer.status(), viewer.take_picture())
@@ -587,10 +588,13 @@ impl Remote {
 					if !inputs.is_empty() {
 						lock(&viewer).send(&inputs);
 					}
-					if let Some(keys) = keys {
+					if session.held_at.elapsed() >= HELD_EVERY {
 						session.held_at = Instant::now();
 						let buttons = viewing.held.iter().copied().map(button).collect::<Vec<_>>();
-						lock(&viewer).held(&keys, &buttons);
+						// Under the hook's lock: a key it sends between reading this list and
+						// sending it would be taken for one let go.
+						let shared = lock(&self.shared);
+						lock(&viewer).held(&shared.forwarded, &buttons);
 					}
 					ctx.request_repaint_after(HELD_EVERY);
 				}
@@ -1007,12 +1011,13 @@ fn filter(shared: &Mutex<Shared>, wake: &egui::Context, event: KeyEvent) -> bool
 			return false;
 		};
 		shared.swallowed.swap_remove(index);
-		if let Some(index) = shared.forwarded.iter().position(|held| *held == key) {
-			shared.forwarded.swap_remove(index);
+		let sent = replayed(&event);
+		if let Some(index) = shared.forwarded.iter().position(|held| Some(*held) == sent) {
+			let (scan, extended) = shared.forwarded.swap_remove(index);
 			if let Mode::View { viewer, .. } = &shared.mode {
 				lock(viewer).send(&[net::Input::Key {
-					scan: key.0,
-					extended: key.1,
+					scan,
+					extended,
 					down: false,
 				}]);
 			}
@@ -1026,7 +1031,8 @@ fn filter(shared: &Mutex<Shared>, wake: &egui::Context, event: KeyEvent) -> bool
 	}
 	let repeat = shared.swallowed.contains(&key);
 	let caught = match &shared.mode {
-		Mode::Pass => return false,
+		// Holding Escape left control: its repeats stay out of Leech until it goes up.
+		Mode::Pass => return repeat && event.vk == VK_ESCAPE,
 		Mode::Bind => {
 			shared.mode = Mode::Pass;
 			Some(if event.vk == VK_ESCAPE {
@@ -1074,13 +1080,15 @@ fn filter(shared: &Mutex<Shared>, wake: &egui::Context, event: KeyEvent) -> bool
 			} else if *overlay == Some(key) {
 				(!repeat).then_some(Caught::Overlay)
 			} else if *keyboard {
-				lock(viewer).send(&[net::Input::Key {
-					scan: key.0,
-					extended: key.1,
-					down: true,
-				}]);
-				if !shared.forwarded.contains(&key) {
-					shared.forwarded.push(key);
+				if let Some((scan, extended)) = replayed(&event) {
+					lock(viewer).send(&[net::Input::Key {
+						scan,
+						extended,
+						down: true,
+					}]);
+					if !shared.forwarded.contains(&(scan, extended)) {
+						shared.forwarded.push((scan, extended));
+					}
 				}
 				if event.vk == VK_ESCAPE && !repeat {
 					shared.escape_at = Some(Instant::now());
@@ -1099,6 +1107,19 @@ fn filter(shared: &Mutex<Shared>, wake: &egui::Context, event: KeyEvent) -> bool
 		wake.request_repaint();
 	}
 	true
+}
+
+/// The code that presses this key when replayed on the other PC. Windows reports Right Shift and
+/// Num Lock as extended, but replays them only without that. `None` for what a scan code cannot
+/// press: Pause would come out as Num Lock, and the Ctrl that comes with AltGr is made up by this
+/// PC's layout (the other one adds its own).
+fn replayed(event: &KeyEvent) -> Option<(u16, bool)> {
+	match event.vk {
+		VK_RSHIFT | VK_NUMLOCK => Some((event.scan, false)),
+		VK_PAUSE => None,
+		_ if event.scan == 0 || event.scan > 0xFF => None,
+		_ => Some((event.scan, event.extended)),
+	}
 }
 
 /// Runs on the helper's thread: the host's keys, caught while an admin app has focus.
@@ -1244,4 +1265,42 @@ fn peer_name(state: &State, user: Id) -> String {
 				.map(|member| &member.user)
 		})
 		.map_or_else(|| "Someone".to_owned(), |user| user.name.clone())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn keys_are_replayed_the_way_windows_takes_them() {
+		let event = |vk: u16, scan: u16, extended: bool| KeyEvent {
+			scan,
+			extended,
+			vk,
+			down: true,
+			injected: false,
+			extra: 0,
+		};
+		for (name, reported, sent) in [
+			("W", event(0x57, 0x11, false), Some((0x11, false))),
+			("Up", event(0x26, 0x48, true), Some((0x48, true))),
+			("Right Ctrl", event(0xA3, 0x1D, true), Some((0x1D, true))),
+			("Left Shift", event(0xA0, 0x2A, false), Some((0x2A, false))),
+			(
+				"Right Shift",
+				event(VK_RSHIFT, 0x36, true),
+				Some((0x36, false)),
+			),
+			(
+				"Num Lock",
+				event(VK_NUMLOCK, 0x45, true),
+				Some((0x45, false)),
+			),
+			("Pause", event(VK_PAUSE, 0x45, false), None),
+			("AltGr's Ctrl", event(0xA2, 0x21D, false), None),
+			("no scan code", event(0x57, 0, false), None),
+		] {
+			assert_eq!(replayed(&reported), sent, "{name}");
+		}
+	}
 }

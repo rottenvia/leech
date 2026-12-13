@@ -1240,4 +1240,59 @@ mod tests {
 			host.end();
 		});
 	}
+
+	/// A key from the controller's side to this PC's keyboard: sent over loopback, taken by the
+	/// host and pressed. Presses F13 in the window in front, so it runs only on request.
+	#[test]
+	#[ignore]
+	fn keys_end_to_end_on_this_pc() {
+		use std::sync::{Arc, Mutex};
+		let seen = Arc::new(Mutex::new(Vec::new()));
+		let noted = seen.clone();
+		let hook = platform::keyboard_hook::Hook::start(move |event| {
+			if event.scan == 0x64 && event.extra == platform::remote_input::INJECTED_MARK {
+				noted.lock().unwrap().push(event.down);
+			}
+			false
+		})
+		.unwrap();
+		let runtime = runtime();
+		runtime.block_on(async {
+			let (host_link, viewer_link) = pair(92).await;
+			let handle = tokio::runtime::Handle::current();
+			let viewer = Viewer::start(viewer_link, &handle, || {}).unwrap();
+			let host = Host::start(
+				host_link,
+				HostConfig {
+					permission: Some(Permission::Full),
+					paused: false,
+					audio: false,
+				},
+				&handle,
+				|| {},
+			)
+			.unwrap();
+			let deadline = Instant::now() + Duration::from_secs(6);
+			while !viewer.status().started {
+				assert!(Instant::now() < deadline, "{:?}", host.status());
+				tokio::time::sleep(Duration::from_millis(10)).await;
+			}
+			for down in [true, false] {
+				viewer.send(&[Input::Key {
+					scan: 0x64,
+					extended: false,
+					down,
+				}]);
+				let held: &[(u16, bool)] = if down { &[(0x64, false)] } else { &[] };
+				// What the desktop sends every 100 ms changes nothing.
+				for _ in 0..3 {
+					viewer.held(held, &[]);
+					tokio::time::sleep(Duration::from_millis(60)).await;
+				}
+			}
+			host.end();
+		});
+		drop(hook);
+		assert_eq!(*seen.lock().unwrap(), [true, false]);
+	}
 }
