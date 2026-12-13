@@ -14,7 +14,7 @@ pub struct KeyEvent {
 }
 
 #[cfg(target_os = "windows")]
-pub use windows_hook::{Hook, key_name};
+pub use windows_hook::{Hook, held, key_name};
 
 #[cfg(target_os = "windows")]
 mod windows_hook {
@@ -26,9 +26,9 @@ mod windows_hook {
 	use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 	use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 	use windows::Win32::System::Threading::{
-		GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+		GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
 	};
-	use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyNameTextW;
+	use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyNameTextW};
 	use windows::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_REMOVE, RegisterRawInputDevices};
 	use windows::Win32::UI::WindowsAndMessaging::{
 		CallNextHookEx, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED,
@@ -123,8 +123,9 @@ mod windows_hook {
 		// SAFETY: thread-local calls on this thread, a stack MSG, and a hook procedure that
 		// lives for the whole program.
 		let hook = unsafe {
-			// Every keystroke on the system waits for this thread; keep it ahead of busy work.
-			let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+			// Every keystroke on the system waits for this thread, and Windows drops a hook that
+			// keeps it waiting: ahead of everything, a game's load included.
+			let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
 			// Creates this thread's message queue, so Drop's WM_QUIT can always be posted.
 			let mut message = MSG::default();
 			let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
@@ -174,6 +175,12 @@ mod windows_hook {
 		unsafe { CallNextHookEx(None, code, wparam, lparam) }
 	}
 
+	/// Whether the key `vk` is down now. Windows does not count one a hook swallowed.
+	pub fn held(vk: u16) -> bool {
+		// SAFETY: plain query.
+		unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
+	}
+
 	/// Human name of a key for the UI ("F8", "Pause", "Right Ctrl"), from the keyboard layout.
 	pub fn key_name(scan: u16, extended: bool) -> String {
 		if scan == 0 || scan > 0xFF {
@@ -214,6 +221,12 @@ impl Hook {
 	) -> Result<Self, &'static str> {
 		Err("Keyboard hooks are available on Windows")
 	}
+}
+
+/// Whether the key `vk` is down now.
+#[cfg(not(target_os = "windows"))]
+pub fn held(_vk: u16) -> bool {
+	false
 }
 
 /// Human name of a key for the UI ("F8", "Pause", "Right Ctrl").

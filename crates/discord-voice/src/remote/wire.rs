@@ -37,6 +37,8 @@ pub(super) const HELD: u8 = 12;
 pub(super) const VIEW: u8 = 13;
 /// Host to viewer, with every state: its mouse's counts per inch, 0 when it does not know.
 pub(super) const MOUSE: u8 = 14;
+/// Makes up for a lost fragment of a picture. Viewers before 0.1.30 ignore it.
+pub(super) const REPAIR: u8 = 15;
 
 /// The viewer is in another window: nothing it holds or sends counts.
 pub(super) const VIEW_AWAY: u8 = 1;
@@ -230,6 +232,8 @@ pub(super) struct State {
 	pub(super) refused_elevated: bool,
 	pub(super) audio: bool,
 	pub(super) relative_mouse: bool,
+	/// Its pointer still shows while the motion is relative: a game holds it in place.
+	pub(super) pointer_shown: bool,
 	/// Host display in pixels.
 	pub(super) screen: (u16, u16),
 	/// Encoded picture size, and where the display sits inside it (x, y, width, height).
@@ -251,7 +255,8 @@ impl State {
 			| u8::from(self.relative_mouse) << 2
 			| u8::from(self.taken) << 3
 			| u8::from(self.refused_own) << 4
-			| u8::from(self.refused_elevated) << 5;
+			| u8::from(self.refused_elevated) << 5
+			| u8::from(self.pointer_shown) << 6;
 		let values = [
 			self.screen.0,
 			self.screen.1,
@@ -287,6 +292,7 @@ impl State {
 			taken: flags & 8 != 0,
 			refused_own: flags & 16 != 0,
 			refused_elevated: flags & 32 != 0,
+			pointer_shown: flags & 64 != 0,
 			screen: (value()?, value()?),
 			stream: (value()?, value()?),
 			content: [value()?, value()?, value()?, value()?],
@@ -306,6 +312,22 @@ pub(super) const MAX_FRAGMENT: usize = MAX_PAYLOAD - FRAGMENT_HEADER;
 /// Fragments of the largest access unit the encoder emits.
 pub(super) const MAX_FRAGMENTS: usize = crate::screen::MAX_ENCODED_BYTES.div_ceil(MAX_FRAGMENT);
 
+/// How many repairs a frame of `count` fragments gets. Repair `n` is every fragment whose index is
+/// `n` modulo that number, combined with XOR: it stands in for any one of them, and neighbours,
+/// which get lost together, are in different ones.
+pub(super) fn repairs(count: usize) -> usize {
+	count.div_ceil(8)
+}
+
+/// Adds `data` into the repair `sum`.
+pub(super) fn combine(sum: &mut [u8], data: &[u8]) {
+	for (sum, byte) in sum.iter_mut().zip(data) {
+		*sum ^= byte;
+	}
+}
+
+/// Also carries a repair: `index` is then its number and `timestamp` the length of the frame's
+/// last fragment.
 pub(super) struct Fragment<'a> {
 	pub(super) frame: u32,
 	pub(super) index: u16,
@@ -328,16 +350,32 @@ impl<'a> Fragment<'a> {
 		end
 	}
 
-	pub(super) fn read(payload: &'a [u8]) -> Option<Self> {
+	fn parse(payload: &'a [u8]) -> Option<Self> {
 		let mut reader = Reader(payload);
-		let fragment = Self {
+		Some(Self {
 			frame: reader.u32()?,
 			index: reader.u16()?,
 			count: reader.u16()?,
 			keyframe: reader.u8()? & 1 != 0,
 			timestamp: reader.u32()?,
 			data: reader.0,
-		};
+		})
+	}
+
+	/// Reads a [`REPAIR`].
+	pub(super) fn read_repair(payload: &'a [u8]) -> Option<Self> {
+		let repair = Self::parse(payload)?;
+		let (count, last) = (usize::from(repair.count), repair.timestamp as usize);
+		let length = if count == 1 { last } else { MAX_FRAGMENT };
+		(usize::from(repair.index) < repairs(count)
+			&& count <= MAX_FRAGMENTS
+			&& (1..=MAX_FRAGMENT).contains(&last)
+			&& repair.data.len() == length)
+			.then_some(repair)
+	}
+
+	pub(super) fn read(payload: &'a [u8]) -> Option<Self> {
+		let fragment = Self::parse(payload)?;
 		let last = u32::from(fragment.index) + 1 == u32::from(fragment.count);
 		let sized = if last {
 			!fragment.data.is_empty()
@@ -782,6 +820,7 @@ mod tests {
 			refused_elevated: true,
 			audio: false,
 			relative_mouse: true,
+			pointer_shown: true,
 			screen: (2560, 1080),
 			stream: (1920, 1080),
 			content: [0, 135, 1920, 810],

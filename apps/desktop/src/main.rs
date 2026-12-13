@@ -1086,6 +1086,8 @@ struct Desktop {
 	monitor_geometry: Option<(Option<egui::Rect>, Option<f32>, Option<egui::Vec2>)>,
 	monitor_period: Option<Duration>,
 	frame_metrics: FrameMetrics,
+	/// When the last frame of the controlled screen began; `None` while there is none.
+	remote_frame: Option<std::time::Instant>,
 	#[cfg(feature = "demo")]
 	rendering_demo: Option<rendering_demo::RenderingDemo>,
 	avatars: Option<avatars::AvatarWorker>,
@@ -2518,6 +2520,7 @@ impl Desktop {
 			monitor_geometry: None,
 			monitor_period: None,
 			frame_metrics: FrameMetrics::new(frame_sample),
+			remote_frame: None,
 			#[cfg(feature = "demo")]
 			rendering_demo: (demo && std::env::args().any(|arg| arg == "--demo-rendering"))
 				.then(rendering_demo::RenderingDemo::default),
@@ -6766,7 +6769,7 @@ impl Desktop {
 	/// Windows of Leech's own over the desktop: the remote control request, the other screen
 	/// growing to fullscreen and who watches the stream.
 	fn place_overlays(&mut self, ctx: &egui::Context) {
-		let remote = self.messaging.remote.active();
+		let remote = self.messaging.remote.active() || self.messaging.remote.shows_windows();
 		let viewers =
 			self.messaging.screen.show_viewers && self.messaging.stream_viewers.shows_windows();
 		if !remote && !viewers {
@@ -6800,6 +6803,7 @@ impl Desktop {
 		}
 		if remote {
 			platform::overlay_window::prepare(ui::overlay::OPENING, place, false, false);
+			platform::overlay_window::prepare(ui::overlay::REQUEST, None, false, false);
 		}
 		if viewers {
 			for title in ui::overlay::PRIVATE {
@@ -6830,6 +6834,43 @@ impl Desktop {
 			.then(|| Duration::from_secs_f64(1000.0 / f64::from(millihertz)))
 	}
 }
+impl Desktop {
+	/// While the other PC's screen fills the window, a picture shows with the display's next
+	/// refresh: frames replace each other instead of queueing for one refresh each, which kept
+	/// every picture back by up to that long. Other screens stay in step with the display.
+	fn pace_remote(&mut self, frame: &mut eframe::Frame) {
+		/// The least time between two frames then: a mouse asks for up to 8000 a second.
+		const GAP: Duration = Duration::from_millis(4);
+		use eframe::wgpu::{Backend, PresentMode};
+		let shown = self
+			.messaging
+			.remote
+			.viewing()
+			.is_some_and(|viewing| viewing.capturing)
+			// Others do not always have this mode.
+			&& frame
+				.wgpu_render_state()
+				.is_some_and(|render| render.adapter.get_info().backend == Backend::Dx12);
+		let was = self.remote_frame.is_some();
+		if let Some(last) = self.remote_frame.filter(|_| shown) {
+			std::thread::sleep(GAP.saturating_sub(last.elapsed()));
+		}
+		self.remote_frame = shown.then(std::time::Instant::now);
+		if shown != was
+			&& let Some(config) = frame.wgpu_surface_config()
+		{
+			frame.set_wgpu_surface_config(eframe::egui_wgpu::SurfaceConfig {
+				present_mode: if shown {
+					PresentMode::Mailbox
+				} else {
+					PresentMode::Fifo
+				},
+				..config
+			});
+		}
+	}
+}
+
 impl eframe::App for Desktop {
 	fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
 		if self.window_transparent {
@@ -6925,7 +6966,8 @@ impl eframe::App for Desktop {
 		}
 	}
 	/// One UI frame: pumps workers, expires challenges, renders and drains commands.
-	fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+	fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+		self.pace_remote(frame);
 		// Last frame's shapes are painted; video textures retired since then can go.
 		gpu_video::collect();
 		let search_focused = {

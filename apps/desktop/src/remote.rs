@@ -30,7 +30,12 @@ const NOTICE_EVERY: Duration = Duration::from_secs(30);
 const LEAVE_AFTER: Duration = Duration::from_secs(1);
 /// The mouse is asked for its DPI this often while remote control is in use: a button on it may
 /// change that, and a wireless one may have been asleep.
-const DPI_EVERY: Duration = Duration::from_secs(15);
+const DPI_EVERY: Duration = Duration::from_secs(5);
+/// The same while it does not say: it may be asleep, or just plugged in.
+const DPI_RETRY: Duration = Duration::from_secs(2);
+
+/// The keyboard hook is renewed at most this often when keys get past it.
+const HOOK_EVERY: Duration = Duration::from_secs(1);
 
 const VK_TAB: u16 = 0x09;
 const VK_ESCAPE: u16 = 0x1B;
@@ -230,6 +235,10 @@ struct Steer {
 	area: egui::Rect,
 	/// A game there captured the mouse: the pointer's place means nothing.
 	relative: bool,
+	/// For a while already, so not only because Windows hides a pointer while typing.
+	settled: bool,
+	/// Where the pointer was when the last button went down, or is now.
+	anchor: Option<(i32, i32)>,
 	scale: f32,
 	/// Parts of a count the scale left over.
 	carry: egui::Vec2,
@@ -245,6 +254,8 @@ impl Steer {
 		Self {
 			area,
 			relative: false,
+			settled: false,
+			anchor: None,
 			scale,
 			carry: egui::Vec2::ZERO,
 			held: Vec::new(),
@@ -253,10 +264,26 @@ impl Steer {
 		}
 	}
 
+	/// The pointer stays where it is in the window, as the one there does: a game turns the view
+	/// with it, at once while a button is held.
+	fn pinned(&self) -> Option<(i32, i32)> {
+		(self.relative && (self.settled || !self.held.is_empty()))
+			.then_some(self.anchor)
+			.flatten()
+	}
+
 	/// What `events` come to on the other PC, with the pointer now at `pointer` in the window.
 	/// Nothing while it is off the other screen, except in a game and while dragging.
 	fn inputs(&mut self, events: &[MouseEvent], pointer: Option<(i32, i32)>) -> Vec<net::Input> {
 		let mut inputs = Vec::with_capacity(events.len() + 1);
+		let pinned = self.pinned();
+		let pressed = events
+			.iter()
+			.any(|event| matches!(event, MouseEvent::Button { down: true, .. }));
+		if pinned.is_none() && (self.held.is_empty() || pressed) {
+			self.anchor = pointer;
+		}
+		let pointer = pinned.or(pointer);
 		let pointer = pointer.map(|(x, y)| egui::pos2(x as f32, y as f32));
 		let was_outside = self.outside;
 		self.outside = !pointer.is_some_and(|pointer| self.area.contains(pointer));
@@ -333,9 +360,9 @@ struct Shared {
 	taking: Option<((u16, bool), net::Hand)>,
 	/// When Escape went down on the other PC; held long enough, it leaves control.
 	escape_at: Option<Instant>,
-	/// Alt or the Windows key is switching windows on this PC: until it goes up, every key is
-	/// this PC's.
-	switching: Option<(u16, bool)>,
+	/// Alt or the Windows key (its virtual key) is switching windows on this PC: until it goes
+	/// up, every key is this PC's.
+	switching: Option<u16>,
 }
 
 /// The mouse's own thread and what it shares with the interface.
@@ -349,6 +376,8 @@ struct Mouse {
 pub struct Remote {
 	session: Option<Session>,
 	hook: Option<Hook>,
+	/// When it was last installed while this PC controls the other one's keyboard.
+	hooked: Option<Instant>,
 	shared: Arc<Mutex<Shared>>,
 	/// The hook could not start; it is not retried every frame.
 	hook_failed: bool,
@@ -357,7 +386,9 @@ pub struct Remote {
 	/// It could not start: the window's own pointer events steer until control is taken again.
 	mouse_failed: bool,
 	/// Asking the mouse for its DPI, since when.
-	asking_dpi: Option<(Instant, mpsc::Receiver<Option<u16>>)>,
+	asking_dpi: Option<(Instant, mpsc::Receiver<platform::mouse_dpi::Reading>)>,
+	/// The mouse the DPI belongs to.
+	dpi_of: Option<platform::mouse_dpi::MouseId>,
 	#[cfg(feature = "demo")]
 	demo: Option<egui::TextureHandle>,
 }
@@ -405,7 +436,7 @@ impl Remote {
 		self.notify_refusals(ui);
 		self.sync_hook(ui, ctx, state.demo);
 		self.sync_mouse(ui, state.demo);
-		self.read_dpi(ui, ctx, state.demo);
+		self.read_dpi(ui, state, ctx);
 		#[cfg(feature = "demo")]
 		self.demo(ui, state, ctx);
 		out
@@ -474,9 +505,10 @@ impl Remote {
 					since: ui::remote::clock(),
 					opened: false,
 				};
-				// They may be in a game that covers the notification.
-				if ui.notification_options.allows(Sound::IncomingRing) {
-					ui.notification_preview = Some(Sound::IncomingRing);
+				// They may be in a game that covers the notification. Not a call's ring: this is
+				// none.
+				if ui.notification_options.allows(Sound::Message) {
+					ui.notification_preview = Some(Sound::Message);
 				}
 				ctx.request_repaint();
 			}
@@ -744,6 +776,7 @@ impl Remote {
 					viewing.audio = status.audio;
 					viewing.screen = [status.screen.0, status.screen.1];
 					viewing.relative = status.relative_mouse;
+					viewing.pointer_shown = status.pointer_shown;
 					viewing.rtt_ms = status.rtt_ms;
 					viewing.content = status.content;
 					viewing.dpi = status.dpi;
@@ -835,19 +868,24 @@ impl Remote {
 	}
 
 	/// Keeps what the mouse itself says about its DPI current, off the interface's thread.
-	fn read_dpi(&mut self, ui: &mut ui::MessagingUi, ctx: &egui::Context, demo: bool) {
+	fn read_dpi(&mut self, ui: &mut ui::MessagingUi, state: &State, ctx: &egui::Context) {
 		if let Some((since, answer)) = &self.asking_dpi {
-			if let Ok(found) = answer.try_recv()
-				&& found.is_some()
+			// A mouse that is only asleep keeps what it said.
+			if let Ok(read) = answer.try_recv()
+				&& (read.dpi.is_some() || read.mouse != self.dpi_of)
 			{
-				ui.remote.mouse.found = found;
+				(ui.remote.mouse.found, self.dpi_of) = (read.dpi, read.mouse);
 			}
-			if since.elapsed() < DPI_EVERY {
+			let found = ui.remote.mouse.found.is_some();
+			if since.elapsed() < if found { DPI_EVERY } else { DPI_RETRY } {
 				return;
 			}
 		}
-		let wanted = ui.remote.active() || ui.remote.menu != ui::remote::Menu::None;
-		if demo || !wanted {
+		// Once as soon as there is someone to control, so the button knows before it shows.
+		let wanted = ui.remote.active()
+			|| ui.remote.menu != ui::remote::Menu::None
+			|| (self.asking_dpi.is_none() && !state.remote_peers().is_empty());
+		if state.demo || !wanted {
 			return;
 		}
 		let (send, answer) = mpsc::sync_channel(1);
@@ -914,7 +952,13 @@ impl Remote {
 					return;
 				}
 				let mut steer = lock(&shared);
-				let inputs = steer.inputs(events, raw_mouse::pointer());
+				let pointer = raw_mouse::pointer();
+				let inputs = steer.inputs(events, pointer);
+				if let Some(place) = steer.pinned()
+					&& pointer != Some(place)
+				{
+					raw_mouse::place(place);
+				}
 				let viewer = lock(&to);
 				// Motion repeats itself with the next; everything else has to arrive.
 				let motion = events
@@ -945,7 +989,9 @@ impl Remote {
 			let mut steer = lock(&mouse.steer);
 			steer.area = viewing.area;
 			steer.relative = viewing.relative;
+			steer.settled = viewing.settled;
 			steer.scale = viewing.scale;
+			viewing.dragging = !steer.held.is_empty();
 		}
 	}
 
@@ -1003,6 +1049,40 @@ impl Remote {
 			.map(input)
 			.collect::<Vec<_>>();
 		lock(viewer).send(&inputs);
+	}
+
+	/// Windows drops a keyboard hook without a word once it was too slow for it, which happens
+	/// while other programs start or a game loads. So it is renewed each time control comes back
+	/// to the front, and when a key reaches the window that the hook should have taken.
+	fn hook_is_stale(&mut self, ctx: &egui::Context) -> bool {
+		let (viewing, switching) = {
+			let shared = lock(&self.shared);
+			let viewing = matches!(shared.mode, Mode::View { keyboard: true, .. });
+			(viewing, shared.switching.is_some())
+		};
+		if !viewing {
+			self.hooked = None;
+			return false;
+		}
+		let Some(since) = self.hooked else {
+			self.hooked = Some(Instant::now());
+			return self.hook.is_some();
+		};
+		let missed = !switching
+			&& since.elapsed() >= HOOK_EVERY
+			&& raw_mouse::in_front()
+			&& ctx.input(|input| {
+				input.events.iter().any(|event| {
+					matches!(event, egui::Event::Key { key, pressed: true, .. }
+						// This PC gets these too.
+						if !matches!(key, egui::Key::Tab | egui::Key::AltLeft | egui::Key::AltRight))
+				})
+			});
+		if missed {
+			self.hooked = Some(Instant::now());
+			client_core::journal::note("remote", "keyboard hook renewed".to_owned());
+		}
+		missed
 	}
 
 	/// Keeps one keyboard hook while anything needs it, in the mode the phase calls for, and
@@ -1077,6 +1157,11 @@ impl Remote {
 			}
 			std::mem::take(&mut shared.caught)
 		};
+		if self.hook_is_stale(ctx) {
+			// Its thread may be waiting for the shared state: not under that lock.
+			self.hook = None;
+			lock(&self.shared).swallowed.clear();
+		}
 		if needed && self.hook.is_none() && !self.hook_failed {
 			let shared = self.shared.clone();
 			let wake = ctx.clone();
@@ -1167,6 +1252,11 @@ impl Remote {
 			std::env::args().find_map(|arg| arg.strip_prefix("--demo-remote=").map(str::to_owned))
 		else {
 			return;
+		};
+		// `waiting-red` and the like: a mouse that does not say its DPI.
+		let (which, silent) = match which.strip_suffix("-red") {
+			Some(which) => (which.to_owned(), true),
+			None => (which, false),
 		};
 		// Once the app has settled: one moves, the other may find the window minimized.
 		if matches!(which.as_str(), "opening" | "incoming") && ui::remote::clock() < 6.0 {
@@ -1300,7 +1390,7 @@ impl Remote {
 		}
 		ui.remote.phase = phase;
 		ui.remote.admin_apps = true;
-		ui.remote.mouse.found = Some(1600);
+		ui.remote.mouse.found = (!silent).then_some(1600);
 		ui.remote.dialog = dialog;
 		ui.remote.menu = menu;
 		ui.remote.windowed = true;
@@ -1311,7 +1401,8 @@ impl Remote {
 /// Runs on the hook thread for every key. Returns whether this PC must not see it.
 fn filter(shared: &Mutex<Shared>, wake: &egui::Context, event: KeyEvent) -> bool {
 	let mut shared = lock(shared);
-	let (swallow, inputs) = decide(&mut shared, &event, raw_mouse::in_front());
+	let held = platform::keyboard_hook::held;
+	let (swallow, inputs) = decide(&mut shared, &event, raw_mouse::in_front(), held);
 	if !shared.caught.is_empty() {
 		wake.request_repaint();
 	}
@@ -1324,8 +1415,13 @@ fn filter(shared: &Mutex<Shared>, wake: &egui::Context, event: KeyEvent) -> bool
 }
 
 /// Whether this PC must not see `event`, and what the other PC gets for it. `front` is whether
-/// a window of Leech's has the keyboard.
-fn decide(shared: &mut Shared, event: &KeyEvent, front: bool) -> (bool, Vec<net::Input>) {
+/// a window of Leech's has the keyboard, `held` whether a virtual key is down on this PC.
+fn decide(
+	shared: &mut Shared,
+	event: &KeyEvent,
+	front: bool,
+	held: impl Fn(u16) -> bool,
+) -> (bool, Vec<net::Input>) {
 	const PASS: (bool, Vec<net::Input>) = (false, Vec::new());
 	let press = |(scan, extended): (u16, bool), down| net::Input::Key {
 		scan,
@@ -1333,6 +1429,11 @@ fn decide(shared: &mut Shared, event: &KeyEvent, front: bool) -> (bool, Vec<net:
 		down,
 	};
 	let key = (event.scan, event.extended);
+	// Its up can pass the hook by: Windows calls none while a program running as administrator
+	// or the lock screen has the keyboard. Every later key would stay on this PC.
+	if shared.switching.is_some_and(|vk| !held(vk)) {
+		shared.switching = None;
+	}
 	if !event.down {
 		if shared.taking.as_ref().is_some_and(|(held, _)| *held == key)
 			&& let Some((_, hand)) = shared.taking.take()
@@ -1342,7 +1443,7 @@ fn decide(shared: &mut Shared, event: &KeyEvent, front: bool) -> (bool, Vec<net:
 		if event.vk == VK_ESCAPE {
 			shared.escape_at = None;
 		}
-		if shared.switching == Some(key) {
+		if shared.switching == Some(event.vk) {
 			shared.switching = None;
 		}
 		// Alt went to both PCs: its up is the other one's too, and still this one's.
@@ -1400,14 +1501,14 @@ fn decide(shared: &mut Shared, event: &KeyEvent, front: bool) -> (bool, Vec<net:
 		Mode::View { overlay, keyboard } => {
 			let alt = shared.forwarded.iter().position(|(scan, _)| *scan == ALT);
 			if event.vk == VK_LWIN || event.vk == VK_RWIN {
-				shared.switching = Some(key);
+				shared.switching = Some(event.vk);
 				return PASS;
 			} else if let Some(index) = alt
 				&& event.vk == VK_TAB
 			{
 				// Windows switch on this PC. Over there Alt goes up again, unnoticed.
 				let alt = shared.forwarded.swap_remove(index);
-				shared.switching = Some(alt);
+				shared.switching = Some(if alt.1 { VK_RMENU } else { VK_LMENU });
 				return (
 					false,
 					vec![
@@ -1631,7 +1732,7 @@ mod tests {
 	/// Presses (or lets go of) `key` and says whether this PC missed it and what the other
 	/// one got, as (scan code, down).
 	fn tap(shared: &mut Shared, key: KeyEvent, down: bool) -> (bool, Vec<(u16, bool)>) {
-		let (swallow, inputs) = decide(shared, &KeyEvent { down, ..key }, true);
+		let (swallow, inputs) = decide(shared, &KeyEvent { down, ..key }, true, |_| true);
 		let sent = inputs.iter().map(|input| match input {
 			net::Input::Key { scan, down, .. } => (*scan, *down),
 			_ => unreachable!("only keys come from keys"),
@@ -1684,10 +1785,15 @@ mod tests {
 		assert!(shared.caught.is_empty() && shared.swallowed.is_empty());
 		assert_eq!(tap(&mut shared, w, true), (true, vec![(0x11, true)]));
 		// Another window in front: the key is its own, but one already down there goes up.
-		let pressed = decide(&mut shared, &event(0x41, 0x1E, false), false);
+		let pressed = decide(&mut shared, &event(0x41, 0x1E, false), false, |_| true);
 		assert!(!pressed.0 && pressed.1.is_empty());
-		let up = decide(&mut shared, &KeyEvent { down: false, ..w }, false);
+		let up = decide(&mut shared, &KeyEvent { down: false, ..w }, false, |_| true);
 		assert!(up.0 && up.1.len() == 1 && shared.forwarded.is_empty());
+		// The Windows key went up where no hook hears it (an admin app): keys go there again.
+		tap(&mut shared, windows, true);
+		assert!(!tap(&mut shared, w, true).0);
+		let back = decide(&mut shared, &w, true, |_| false);
+		assert!(back.0 && back.1.len() == 1 && shared.switching.is_none());
 	}
 
 	#[test]
@@ -1738,6 +1844,41 @@ mod tests {
 			[at(0.0, 0.5, 0, 4)]
 		);
 		assert_eq!(steer.inputs(&button(true), None).len(), 2);
+	}
+
+	#[test]
+	fn turning_the_view_leaves_the_pointer_where_it_began() {
+		let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 500.0));
+		let mut steer = Steer::new(area, 1.0);
+		let button = |down| {
+			[MouseEvent::Button {
+				button: net::MouseButton::Right,
+				down,
+			}]
+		};
+		let moved = [MouseEvent::Motion { dx: 9, dy: 0 }];
+		let here = |x, dx| net::Input::Move {
+			x,
+			y: 0.5,
+			dx,
+			dy: 0,
+		};
+		steer.inputs(&moved, Some((100, 250)));
+		steer.inputs(&button(true), Some((500, 250)));
+		assert_eq!(steer.inputs(&moved, Some((600, 250))), [here(0.6, 9)]);
+		assert!(steer.pinned().is_none());
+		// The game there took the mouse: back to where the button went down, until it is up.
+		steer.relative = true;
+		assert_eq!(steer.pinned(), Some((500, 250)));
+		assert_eq!(steer.inputs(&moved, Some((700, 250))), [here(0.5, 9)]);
+		steer.inputs(&button(false), Some((500, 250)));
+		assert!(steer.pinned().is_none());
+		// Without a button only once it lasts, and then where the pointer was by then.
+		steer.inputs(&moved, Some((300, 250)));
+		steer.settled = true;
+		assert_eq!(steer.inputs(&moved, Some((400, 250))), [here(0.3, 9)]);
+		steer.relative = false;
+		assert_eq!(steer.inputs(&moved, Some((400, 250))), [here(0.4, 9)]);
 	}
 
 	#[test]

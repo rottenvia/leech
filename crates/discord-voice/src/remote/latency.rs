@@ -69,21 +69,29 @@ fn fill(window: HWND, bright: bool) {
 #[test]
 #[ignore = "blinks a small window on the primary display; run by hand on Windows"]
 fn picture_latency_on_this_pc() {
+	for moving in [false, true] {
+		measure(moving);
+	}
+}
+
+/// `moving` keeps the screen changing next to the square, as a game does.
+fn measure(moving: bool) {
 	let runtime = tokio::runtime::Builder::new_multi_thread()
 		.worker_threads(2)
 		.enable_all()
 		.build()
 		.unwrap();
 	let window = blinker(AT.0);
-	// A second one never stops, as a game never does: pictures flow all the time.
 	let done = Arc::new(AtomicBool::new(false));
 	let stop = done.clone();
 	let mover = std::thread::spawn(move || {
 		let other = blinker(AT.0 + 2 * SIZE);
 		let mut bright = false;
 		while !stop.load(Ordering::Acquire) {
-			bright = !bright;
-			fill(other, bright);
+			if moving {
+				bright = !bright;
+				fill(other, bright);
+			}
 			std::thread::sleep(Duration::from_millis(3));
 		}
 		// SAFETY: the window made above.
@@ -173,7 +181,8 @@ fn picture_latency_on_this_pc() {
 	waits.sort_by(f64::total_cmp);
 	let at = |share: f64| waits[((waits.len() - 1) as f64 * share) as usize];
 	println!(
-		"screen to decoded picture: {} changes, {missed} missed, mean {:.1} ms, median {:.1}, p90 {:.1}, worst {:.1}",
+		"screen to decoded picture, {}: {} changes, {missed} missed, mean {:.1} ms, median {:.1}, p90 {:.1}, worst {:.1}",
+		if moving { "moving" } else { "still" },
 		waits.len(),
 		waits.iter().sum::<f64>() / waits.len() as f64,
 		at(0.5),

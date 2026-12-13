@@ -1,5 +1,5 @@
-//! See-through windows over everything on the desktop: they show something and never take a
-//! click, the keyboard or a place in the taskbar. The desktop finishes them by their titles.
+//! See-through windows over everything on the desktop: they show something and never take the
+//! keyboard or a place in the taskbar. The desktop finishes them by their titles.
 
 /// The monitors the overlays go on, in points, as the desktop last saw them.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -66,6 +66,8 @@ pub(crate) fn window<R>(
 
 /// The other screen growing to fullscreen, which covers [`Monitors::current`] exactly.
 pub const OPENING: &str = crate::remote::OPENING_TITLE;
+/// Someone asks for remote control. Unlike the others it takes clicks, but not the keyboard.
+pub const REQUEST: &str = crate::remote::REQUEST_TITLE;
 /// Overlays only this PC's own screen shows: they tell a streamer about the stream and must not
 /// end up in it.
 pub const PRIVATE: [&str; 2] = [

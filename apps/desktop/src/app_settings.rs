@@ -104,7 +104,6 @@ impl Settings {
 					.map(|key| (key.scan, key.extended)),
 				skip_warning: ui.remote.keys.skip_warning,
 				dpi: ui.remote.mouse.dpi,
-				speed: ui.remote.mouse.speed,
 			},
 			hide_stream_viewers: !ui.screen.show_viewers,
 			loading_colors: ui.loading_colors,
@@ -172,7 +171,6 @@ impl Settings {
 			skip_warning: value.remote_keys.skip_warning,
 		};
 		ui.remote.mouse.dpi = value.remote_keys.dpi;
-		ui.remote.mouse.speed = value.remote_keys.speed;
 		ui.screen.show_viewers = !value.hide_stream_viewers;
 	}
 }

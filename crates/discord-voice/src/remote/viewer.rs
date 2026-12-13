@@ -32,6 +32,8 @@ pub struct ViewerStatus {
 	/// Host screen in pixels.
 	pub screen: (u32, u32),
 	pub relative_mouse: bool,
+	/// The host's pointer still shows then, held in place by a game.
+	pub pointer_shown: bool,
 	/// Counts per inch of the host's own mouse, once it says.
 	pub dpi: Option<u16>,
 	pub rtt_ms: u32,
@@ -319,6 +321,7 @@ impl View {
 			audio: state.audio,
 			screen: (u32::from(state.screen.0), u32::from(state.screen.1)),
 			relative_mouse: state.relative_mouse,
+			pointer_shown: state.pointer_shown,
 			content,
 			..*remote
 		};
@@ -332,7 +335,7 @@ impl View {
 				status.refused_elevated,
 				status.audio,
 				status.screen,
-				status.relative_mouse,
+				(status.relative_mouse, status.pointer_shown),
 				status.content,
 			)
 		};
@@ -380,10 +383,16 @@ async fn run(
 							wake();
 						}
 					}
-					wire::VIDEO => {
-						if let Some(fragment) = wire::Fragment::read(&payload)
-							&& let Some((data, keyframe)) = frames.push(&fragment, Instant::now())
-						{
+					wire::VIDEO | wire::REPAIR => {
+						let now = Instant::now();
+						let frame = if kind == wire::VIDEO {
+							wire::Fragment::read(&payload)
+								.and_then(|fragment| frames.push(&fragment, now))
+						} else {
+							wire::Fragment::read_repair(&payload)
+								.and_then(|repair| frames.repair(&repair, now))
+						};
+						if let Some((data, keyframe)) = frame {
 							let frame = Encoded { user: SOURCE, data, keyframe };
 							// The oldest one still inside counts, so a queue shows as a slow decoder.
 							view.decoding.lock().unwrap_or_else(PoisonError::into_inner).fed.get_or_insert_with(Instant::now);
@@ -448,6 +457,8 @@ struct Partial {
 	keyframe: bool,
 	received: Vec<bool>,
 	data: Vec<u8>,
+	/// Empty where a repair has not come or is used up.
+	repairs: Vec<Vec<u8>>,
 	len: usize,
 	started: Instant,
 }
@@ -468,8 +479,8 @@ impl Reassembly {
 		self.need_keyframe = true;
 	}
 
-	/// Adds one fragment; returns a complete frame to decode.
-	fn push(&mut self, fragment: &wire::Fragment, now: Instant) -> Option<(Vec<u8>, bool)> {
+	/// The frame `fragment` belongs to, unless that is over.
+	fn frame(&mut self, fragment: &wire::Fragment, now: Instant) -> Option<usize> {
 		if fragment.frame <= self.last {
 			return None;
 		}
@@ -495,15 +506,22 @@ impl Reassembly {
 					keyframe: false,
 					received: vec![false; count],
 					data: vec![0; count * wire::MAX_FRAGMENT],
+					repairs: vec![Vec::new(); wire::repairs(count)],
 					len: 0,
 					started: now,
 				});
 				self.partial.len() - 1
 			}
 		};
+		(self.partial[at].count == fragment.count).then_some(at)
+	}
+
+	/// Adds one fragment; returns a complete frame to decode.
+	fn push(&mut self, fragment: &wire::Fragment, now: Instant) -> Option<(Vec<u8>, bool)> {
+		let at = self.frame(fragment, now)?;
 		let partial = &mut self.partial[at];
 		let index = usize::from(fragment.index);
-		if partial.count != fragment.count || partial.received[index] {
+		if partial.received[index] {
 			return None;
 		}
 		let start = index * wire::MAX_FRAGMENT;
@@ -513,6 +531,40 @@ impl Reassembly {
 		partial.keyframe |= fragment.keyframe;
 		if index + 1 == usize::from(partial.count) {
 			partial.len = start + fragment.data.len();
+		}
+		self.complete(at, index % wire::repairs(usize::from(fragment.count)))
+	}
+
+	/// Adds a repair; returns the frame if that was all it took.
+	fn repair(&mut self, repair: &wire::Fragment, now: Instant) -> Option<(Vec<u8>, bool)> {
+		let at = self.frame(repair, now)?;
+		let partial = &mut self.partial[at];
+		let group = usize::from(repair.index);
+		partial.repairs[group] = repair.data.to_vec();
+		partial.keyframe |= repair.keyframe;
+		partial.len =
+			(usize::from(repair.count) - 1) * wire::MAX_FRAGMENT + repair.timestamp as usize;
+		self.complete(at, group)
+	}
+
+	/// Makes up for a missing fragment of `group` and returns the frame once it is whole.
+	fn complete(&mut self, at: usize, group: usize) -> Option<(Vec<u8>, bool)> {
+		let partial = &mut self.partial[at];
+		let members = (group..usize::from(partial.count)).step_by(partial.repairs.len());
+		let mut missing = members.clone().filter(|index| !partial.received[*index]);
+		if let (Some(lost), None, false) = (
+			missing.next(),
+			missing.next(),
+			partial.repairs[group].is_empty(),
+		) {
+			let mut found = std::mem::take(&mut partial.repairs[group]);
+			let place = |index: usize| index * wire::MAX_FRAGMENT..(index + 1) * wire::MAX_FRAGMENT;
+			for other in members.filter(|index| *index != lost) {
+				wire::combine(&mut found, &partial.data[place(other)]);
+			}
+			partial.data[place(lost)][..found.len()].copy_from_slice(&found);
+			partial.received[lost] = true;
+			partial.got += 1;
 		}
 		if partial.got < partial.count {
 			return None;
@@ -641,6 +693,61 @@ mod tests {
 	}
 
 	#[test]
+	fn a_lost_fragment_is_made_up_for() {
+		let now = Instant::now();
+		for count in [1, 2, 8, 9, 40] {
+			// Every byte different from its neighbours, and a short last fragment.
+			let data = (0..count * wire::MAX_FRAGMENT - 100)
+				.map(|at| (at * 31 % 251) as u8)
+				.collect::<Vec<_>>();
+			let groups = wire::repairs(count);
+			let mut sums = vec![vec![0; wire::MAX_FRAGMENT]; groups];
+			for (index, chunk) in data.chunks(wire::MAX_FRAGMENT).enumerate() {
+				wire::combine(&mut sums[index % groups], chunk);
+			}
+			let part = |index: usize, data: &[u8], timestamp: usize| {
+				let mut out = [0; wire::MAX_PAYLOAD];
+				let len = wire::Fragment {
+					frame: 1,
+					index: index as u16,
+					count: count as u16,
+					keyframe: true,
+					timestamp: timestamp as u32,
+					data,
+				}
+				.write(&mut out);
+				out[..len].to_vec()
+			};
+			// `lost` neighbours at `from` never arrive.
+			let receive = |from: usize, lost: usize| {
+				let mut frames = Reassembly::default();
+				let mut got = None;
+				for (index, chunk) in data.chunks(wire::MAX_FRAGMENT).enumerate() {
+					if !(from..from + lost).contains(&index) {
+						let sent = part(index, chunk, 0);
+						got = got.or(frames.push(&wire::Fragment::read(&sent).unwrap(), now));
+					}
+				}
+				let last = wire::MAX_FRAGMENT - 100;
+				for (index, sum) in sums.iter().enumerate() {
+					let sent = part(index, if count == 1 { &sum[..last] } else { sum }, last);
+					let repair = wire::Fragment::read_repair(&sent).unwrap();
+					got = got.or(frames.repair(&repair, now));
+				}
+				got
+			};
+			for from in 0..count {
+				let lost = groups.min(count - from);
+				assert!(
+					receive(from, lost) == Some((data.clone(), true)),
+					"{count} {from}"
+				);
+			}
+			assert!(count <= groups || receive(0, groups + 1).is_none());
+		}
+	}
+
+	#[test]
 	fn reassembly_bounds_frames_in_flight() {
 		let now = Instant::now();
 		let mut frames = Reassembly::default();
@@ -675,6 +782,7 @@ mod tests {
 				refused_elevated: false,
 				audio: true,
 				relative_mouse: false,
+				pointer_shown: false,
 				screen: (2560, 1080),
 				stream: (1920, 1080),
 				content: [0, 135, 1920, 810],

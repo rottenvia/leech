@@ -219,6 +219,11 @@ impl Encoder {
 			let _ = attributes.SetUINT32(&MF_LOW_LATENCY, 1);
 			let codec: ICodecAPI = transform.cast().map_err(|_| UNAVAILABLE)?;
 			let _ = codec.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
+			// Only remote control goes this fast: someone steers by these pictures, so speed
+			// comes first (3.9 to 2.7 ms each on an RTX 3060).
+			if config.fps > 60 {
+				let _ = codec.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &VARIANT::from(0_u32));
+			}
 			let _ = codec.SetValue(
 				&CODECAPI_AVEncCommonRateControlMode,
 				&VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32),

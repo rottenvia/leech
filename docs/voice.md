@@ -607,8 +607,8 @@ request could neither be seen nor expire, and every later one was refused as bus
 restarted. Requests now expire in the desktop's logic on a clock of their own
 (`ui::remote::clock`), the window is asked to draw while the notification shows, and someone who
 asks again replaces whatever is left of their older request. When both ask each other at once,
-the lower session id goes on, on both sides. The call ring plays once with a request, if the
-incoming-call sound is on. eframe also panics when a window is made and filled in the same frame
+the lower session id goes on, on both sides. A request plays the message sound once, if that is
+on (the call ring before 0.1.30). eframe also panics when a window is made and filled in the same frame
 while the main one is hidden, so every window beside the main one is made hidden first
 (`ui::overlay::viewport`).
 
@@ -708,8 +708,21 @@ right-click menu, returns to control. Before 0.1.25 a tap left and only Shift+Es
 through. While a game there hides its pointer, raw motion drives it and this pointer is
 confined and hidden (after a quarter second, so typing does not flicker it).
 
+**Turning the camera with a mouse button (0.1.30).** Some games keep the pointer visible and put it
+back where the button went down after every motion, as Roblox does with the right button. The
+host sent each motion as a place on the screen, which such a game reads as a jump, and the
+controller's pointer wandered off. The host now notices during a drag that the pointer is back at
+an earlier place although a later one had arrived, sends plain motion from then on and tells the
+controller (`pinned` in the state, at once instead of with the next 100 ms tick). The controller's
+pointer stays where the button went down, still visible, until the button is up.
+
 **Another window (0.1.29).** Alt+Tab and the Windows key switch windows on the controller's own
-PC, and control waits until they come back; before 0.1.29 the Windows key ended it. Alt goes to
+PC, and control waits until they come back; before 0.1.29 the Windows key ended it. Before 0.1.30
+keys could stay dead after that. Windows calls no hook while an admin app or the lock screen has the
+keyboard, so Leech missed Alt going up and kept every key to this PC: it now asks Windows whether
+that key is still down. Windows also drops a hook for good when its thread was kept waiting, as
+while a game loads. The hook is now installed again each time control comes back to the front, and
+whenever a key reaches Leech that the hook should have taken. Alt goes to
 both PCs, because Alt+F4 and the like are the other one's. When Tab follows, the hook taps F24
 and lets Alt go over there (so no menu opens) and leaves every key to this PC until Alt is up.
 The viewer tells the host (`VIEW`, on change and every 100 ms) whenever its fullscreen picture is
@@ -721,13 +734,35 @@ controller comes back to a screen the host paused.
 inch turned twice as far as the host's own at 800. Both sides now know their mouse's DPI, the
 host sends its own with every state (`MOUSE`), and the controller's motion is multiplied by
 theirs / own, with the rest of each division carried over. The same hand movement then turns
-the game as far as the owner's would. **Mouse speed on their PC** (25 to 400 %) adds to that.
-Only motion in a game is scaled: on the desktop the pointer maps onto the other screen directly.
-Windows does not know a mouse's DPI. Logitech mice are asked over HID++ 2.0 (features 0x2201 and
-0x2202, unofficial, as Solaar and libratbag describe them), every 15 s while remote control is in
-use, with questions only. Nobody has seen a real mouse answer yet: the owner's was asleep when it
-was tried. For every other mouse the person picks the number, in the request dialog, the setup or
-the right-click menu. Without both numbers nothing is scaled.
+the game as far as the owner's would. Only motion in a game is scaled: on the desktop the pointer
+maps onto the other screen directly. Without both numbers nothing is scaled.
+
+**Reading the DPI (0.1.30).** Windows does not know a mouse's DPI and there is no common way to ask
+for it, so `platform::mouse_dpi` asks each maker's mice in their own language. The exact number
+comes back, whatever it is. A small mouse button in the request dialog, the setup and the
+right-click menu is green once the mouse answered and shows the number beside it under the pointer.
+It is red for a mouse that does not say; a click then takes the number by hand.
+
+| Mice | How | Seen on a real mouse here |
+| --- | --- | --- |
+| Logitech (HID++ 2.0: G and MX since about 2010) | features 0x2201, 0x2202 | yes, 1600 |
+| Razer | 90-byte feature report, 0x04/0x85 | no |
+| Pulsar, VXE, ATK, Lamzu (Compx/Nordic) | 17-byte reports, settings read 0x08 | no |
+| Pulsar (Sonix) | 64-byte feature report, 05 82 05 | no |
+| Glorious Model O and D, others with SinoWealth 258A | feature reports 5 and 4 | no |
+| ASUS ROG and TUF models libratbag lists | 12 00, 12 04 | no |
+| Endgame Gear | feature reports A1 and A0 | no |
+
+All of it is unofficial and comes from open-source projects that read the same mice (openrazer,
+libratbag, Solaar, pulsar-mouse-linux, PulsarBattery, libatk, lamzu-cfg,
+egg-mouse-battery-indicator). Only questions are sent and only to devices known to understand them;
+answers must carry the question back and pass their checksum where the maker has one. Where the
+meaning depends on a sensor Leech cannot tell apart, it gives no number rather than a guess. Not
+read: SteelSeries, HyperX, Zowie, Microsoft and Finalmouse, where nobody has documented a way to
+ask, and Corsair and Roccat, which only give what is stored and not what is in use. With several
+mice connected, the one that moved last counts once control has started. The mouse is asked when
+someone is there to control, then every 5 s while remote control is in use (every 2 s while it does
+not answer), because a button on it may change the DPI.
 
 **Keys while controlling (0.1.28).** No key reached the other PC before 0.1.28. Windows does not
 call a process's low-level keyboard hook while one of its own windows has focus and it takes raw
@@ -789,7 +824,9 @@ Leech does not use.
 - **Video:** the primary display, captured and encoded like a Go Live share (1080p, or 720p for
   smaller displays, at 60 a second, or 120 as described under Latency, low-latency CBR without B-frames, no cursor drawn: the
   controller's own pointer is the cursor). Frames go in datagrams of at most 1200 bytes,
-  keyframes paced 32 fragments per millisecond. An incomplete frame is dropped after 150 ms
+  keyframes paced 32 fragments per millisecond. From 0.1.30 one repair (`REPAIR`, XOR) follows for
+  every eight fragments and makes up for any one of them. Neighbours belong to different repairs,
+  so a short run of losses is covered too. An incomplete frame is dropped after 150 ms
   or when a newer one completes, then frames wait for a keyframe, asked at most every 300 ms.
   Loss reports every 500 ms scale the bitrate ×0.75 above 3 % loss and ×1.08 below 1 %,
   between 1 Mbps and the share cap, from 8 Mbps.
@@ -834,6 +871,16 @@ before):
   cannot keep up, and so does the controller's side above 11 ms.
 
 The network between the two PCs comes on top and is not measured here.
+
+**Latency (0.1.30).** At 120 pictures a second the encoder runs in its fastest mode, which takes
+about 1.3 ms off a moving picture (17.0 to 15.7 ms, two runs each, one PC). Two things these
+numbers leave out:
+
+- A lost datagram cost a round trip and a whole new picture, seen as a short freeze. Repairs (see
+  Video) cover a single loss per eight fragments at once, for about an eighth more data.
+- A picture waited for the one before it to leave the display's queue, up to one refresh (7 ms at
+  144 Hz, 17 ms at 60 Hz). While the other screen fills the window, frames now replace each other
+  (`PresentMode::Mailbox`, Direct3D 12 only, at most 250 a second) instead of queueing.
 
 ## Who watches your stream — December 13, 2026
 

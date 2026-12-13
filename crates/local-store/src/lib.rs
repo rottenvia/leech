@@ -104,7 +104,7 @@ pub struct AppPreferences {
 	pub hide_stream_viewers: bool,
 }
 /// Remote control keys as a low-level keyboard hook reports them: scan code and extended flag.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct RemoteKeys {
 	/// Pauses the controller while this PC is controlled.
@@ -115,22 +115,8 @@ pub struct RemoteKeys {
 	pub overlay: Option<(u16, bool)>,
 	/// The pause key warning was dismissed for good.
 	pub skip_warning: bool,
-	/// Counts per inch of this PC's mouse, as its owner set it.
+	/// Counts per inch of this PC's mouse as its owner typed it, for one that cannot be asked.
 	pub dpi: Option<u16>,
-	/// How fast it moves another PC's mouse, in percent.
-	pub speed: u16,
-}
-impl Default for RemoteKeys {
-	fn default() -> Self {
-		Self {
-			pause: None,
-			take_over: None,
-			overlay: None,
-			skip_warning: false,
-			dpi: None,
-			speed: 100,
-		}
-	}
 }
 impl Default for AppPreferences {
 	fn default() -> Self {
@@ -212,8 +198,7 @@ impl AppPreferences {
 			.into_iter()
 			.flatten()
 			.all(|(scan, _)| scan != 0 && scan < 0x200)
-			&& (self.remote_keys.dpi).is_none_or(|dpi| (50..=32_000).contains(&dpi))
-			&& (25..=400).contains(&self.remote_keys.speed)
+			&& (self.remote_keys.dpi).is_none_or(|dpi| (50..=60_000).contains(&dpi))
 			&& [&self.voice_input, &self.voice_output]
 				.into_iter()
 				.all(|value| value.as_ref().is_none_or(|value| value.len() <= 1024))

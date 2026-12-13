@@ -26,6 +26,14 @@ use std::{ops::RangeInclusive, sync::LazyLock, time::Instant};
 
 /// How long the notification waits before it declines by itself.
 pub const NOTICE_SECS: f64 = 15.0;
+/// It slides in and out this fast.
+const NOTICE_ENTERS: f64 = 0.36;
+const NOTICE_LEAVES: f64 = 0.22;
+/// Its card, how far that stays from the edges of the screen, and the room around it for its
+/// shadow.
+const NOTICE_SIZE: egui::Vec2 = egui::vec2(356.0, 92.0);
+const NOTICE_EDGE: f32 = 16.0;
+const NOTICE_GAP: f32 = 24.0;
 /// How long the one who asked waits for an answer, the setup included.
 pub const ANSWER_SECS: f64 = 60.0;
 /// Control opens without the other screen's first picture after this long.
@@ -33,6 +41,7 @@ const PICTURE_SECS: f64 = 1.5;
 /// How long the other screen takes to grow to fullscreen.
 const GROW_SECS: f64 = 0.45;
 pub(crate) const OPENING_TITLE: &str = "Leech remote control";
+pub(crate) const REQUEST_TITLE: &str = "Leech remote control request";
 
 /// Seconds on a clock that also runs while nothing is drawn. egui's own stands still while the
 /// main window is hidden, and a request that came in then would look long expired.
@@ -42,44 +51,30 @@ pub fn clock() -> f64 {
 }
 
 /// This PC's mouse, as remote control uses it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct Mouse {
-	/// Counts per inch, as this person set it.
-	pub dpi: Option<u16>,
-	/// The same as the mouse itself says, where it can be asked.
+	/// Counts per inch, as the mouse itself says.
 	pub found: Option<u16>,
-	/// How fast it moves the other PC's mouse, in percent.
-	pub speed: u16,
-}
-
-impl Default for Mouse {
-	fn default() -> Self {
-		Self {
-			dpi: None,
-			found: None,
-			speed: 100,
-		}
-	}
+	/// The same as this person typed it, for a mouse that cannot be asked.
+	pub dpi: Option<u16>,
 }
 
 impl Mouse {
-	pub const DPI: RangeInclusive<u16> = 50..=32_000;
-	pub const SPEED: RangeInclusive<u16> = 25..=400;
+	pub const DPI: RangeInclusive<u16> = 50..=60_000;
 
 	pub fn counts(&self) -> Option<u16> {
-		self.dpi.or(self.found)
+		self.found.or(self.dpi)
 	}
 
 	/// What one count of this mouse is worth on a PC whose own mouse sends `theirs` per inch:
 	/// the same hand movement then means as many counts there as its owner's.
 	pub fn scale(&self, theirs: Option<u16>) -> f32 {
-		let matched = match (self.counts(), theirs) {
+		match (self.counts(), theirs) {
 			(Some(own), Some(theirs)) if own > 0 && theirs > 0 => {
 				f32::from(theirs) / f32::from(own)
 			}
 			_ => 1.0,
-		};
-		matched * f32::from(self.speed) / 100.0
+		}
 	}
 }
 
@@ -224,6 +219,12 @@ pub struct Viewing {
 	pub audio: bool,
 	/// A game there captured the mouse: motion goes as raw deltas and the pointer is locked.
 	pub relative: bool,
+	/// Its pointer still shows then, held in place.
+	pub pointer_shown: bool,
+	/// `relative` for a while already: Windows also hides a pointer for a moment while typing.
+	pub settled: bool,
+	/// A button is held down there, read by the desktop itself ([`Self::direct`]).
+	pub dragging: bool,
 	pub rtt_ms: u32,
 	/// The part of each picture that shows the other screen (x, y, width, height as
 	/// fractions); the rest is the encoder's black bars.
@@ -280,6 +281,9 @@ impl Viewing {
 			taken: false,
 			audio: false,
 			relative: false,
+			pointer_shown: false,
+			settled: false,
+			dragging: false,
 			rtt_ms: 0,
 			content: [0.0, 0.0, 1.0, 1.0],
 			inputs: Vec::new(),
@@ -367,6 +371,19 @@ pub enum Phase {
 	Viewing(Box<Viewing>),
 }
 
+/// The notification of a request, which stays after the request while it slides away.
+struct Notice {
+	peer: Id,
+	name: String,
+	give: bool,
+	/// When the request came in, for the countdown.
+	since: f64,
+	/// When it first showed: it slides in from there.
+	shown: Option<f64>,
+	/// When the request was answered or gave up.
+	gone: Option<f64>,
+}
+
 /// The call bar button's popover.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub enum Menu {
@@ -406,8 +423,9 @@ pub struct Remote {
 	pub windowed: bool,
 	/// The window's fullscreen state before the controlled screen filled it.
 	fullscreen_from: Option<bool>,
-	/// The controller's pointer is confined and hidden over the controlled screen.
-	pointer_locked: bool,
+	/// The controller's pointer is confined to the controlled screen, and hidden there.
+	pointer_locked: (bool, bool),
+	notice: Option<Notice>,
 }
 
 impl Remote {
@@ -417,11 +435,12 @@ impl Remote {
 
 	/// A window of its own is up: the notification, or the other screen growing.
 	pub fn shows_windows(&self) -> bool {
-		match &self.phase {
-			Phase::Incoming { opened, .. } => !opened,
-			Phase::Viewing(viewing) => viewing.opening(),
-			_ => false,
-		}
+		self.notice.is_some()
+			|| match &self.phase {
+				Phase::Incoming { opened, .. } => !opened,
+				Phase::Viewing(viewing) => viewing.opening(),
+				_ => false,
+			}
 	}
 
 	/// Gives up on a request nobody answered in time, on either side, and says so. The
@@ -811,40 +830,27 @@ impl crate::MessagingUi {
 		{
 			remote.keys_changed = true;
 		}
-		menu_heading(ui, "Mouse", None, &colors);
-		let theirs = match &remote.phase {
-			Phase::Viewing(viewing) => Some((viewing.name.as_str(), viewing.dpi)),
-			_ => None,
-		};
-		let detail = match (theirs, remote.mouse.counts()) {
-			(Some((name, Some(theirs))), Some(_)) => format!("Matched to {name}'s {theirs} DPI"),
-			(Some((name, None)), _) => format!("{name} has not set theirs"),
-			_ => "Matches your aim to the other PC".to_owned(),
-		};
-		egui::Frame::new()
-			.inner_margin(egui::Margin::symmetric(10, 2))
-			.show(ui, |ui| mouse_dpi(ui, &mut remote.mouse, &detail));
-		if !hosting {
-			design::menu_slider(
-				ui,
-				"Mouse speed on their PC",
-				&mut remote.mouse.speed,
-				Mouse::SPEED,
-				"%",
-			);
-		}
 		if matches!(remote.phase, Phase::Hosting { .. } | Phase::Viewing(_)) {
 			ui.add_space(4.0);
 			ui.horizontal(|ui| {
 				ui.add_space(10.0);
 				ui.label(
-					egui::RichText::new("Left click on the button ends control")
+					egui::RichText::new("Left click on the remote control button ends it")
 						.size(12.0)
 						.color(colors.muted),
 				);
 			});
-			ui.add_space(2.0);
 		}
+		ui.add_space(4.0);
+		ui.separator();
+		egui::Frame::new()
+			.inner_margin(egui::Margin {
+				left: 10,
+				right: 10,
+				top: 4,
+				bottom: 4,
+			})
+			.show(ui, |ui| mouse_button(ui, &mut remote.mouse));
 	}
 
 	/// Pause first, then what the controller may do: access changes only while paused.
@@ -1110,9 +1116,9 @@ impl crate::MessagingUi {
 			}
 			_ => {}
 		}
-		if !full && self.remote.pointer_locked {
-			self.remote.pointer_locked = false;
-			lock_pointer(ctx, false);
+		if !full && self.remote.pointer_locked != (false, false) {
+			self.remote.pointer_locked = (false, false);
+			lock_pointer(ctx, (false, false));
 		}
 	}
 
@@ -1204,16 +1210,10 @@ impl crate::MessagingUi {
 			let response = dialog::Dialog::new("remote-waiting", "Asking for access")
 				.width(400.0)
 				.show(ctx, |body| {
-					body.content(|ui| {
-						waiting_scene(ui, &name, elapsed, wait);
-						ui.add_space(12.0);
-						ui.separator();
-						ui.add_space(8.0);
-						let detail = format!("So your aim feels the same on {name}'s PC");
-						mouse_dpi(ui, &mut remote.mouse, &detail);
-					});
+					body.content(|ui| waiting_scene(ui, &name, elapsed, wait));
 					body.footer(|ui| {
 						cancel = dialog::action(ui, "Cancel", dialog::Action::Neutral).clicked();
+						footer_mouse(ui, &mut remote.mouse);
 					});
 				});
 			// Closing only hides the window; the call bar button brings it back.
@@ -1310,9 +1310,7 @@ impl crate::MessagingUi {
 					.width(460.0)
 					.show(ctx, |body| {
 						body.content(|ui| match step {
-							Step::Permission => {
-								permission_step(ui, grant, &mut remote.mouse, name);
-							}
+							Step::Permission => permission_step(ui, grant, name),
 							Step::Key => {
 								key_step(ui, remote.keys.pause.as_ref(), &mut remote.binding, name)
 							}
@@ -1338,6 +1336,7 @@ impl crate::MessagingUi {
 								"Back"
 							};
 							back = dialog::action(ui, label, dialog::Action::Neutral).clicked();
+							footer_mouse(ui, &mut remote.mouse);
 						});
 					});
 				if *step == Step::Key && remote.binding.is_none() && remote.keys.pause.is_none() {
@@ -1382,51 +1381,65 @@ impl crate::MessagingUi {
 	/// Our own notification, bottom right above the taskbar: who asks, a countdown, and a
 	/// click that opens the answer in Leech. It declines when the countdown runs out.
 	fn remote_notification(&mut self, ctx: &egui::Context, state: &client_core::State) {
-		let Phase::Incoming {
-			peer,
-			name,
-			give,
-			since,
-			opened: false,
-		} = &self.remote.phase
-		else {
+		let now = clock();
+		let slot = &mut self.remote.notice;
+		match &self.remote.phase {
+			Phase::Incoming {
+				peer,
+				name,
+				give,
+				since,
+				opened: false,
+			} => {
+				// Another one takes the place of one still leaving.
+				if slot.as_ref().is_none_or(|notice| notice.since != *since) {
+					*slot = Some(Notice {
+						peer: *peer,
+						name: name.clone(),
+						give: *give,
+						since: *since,
+						shown: None,
+						gone: None,
+					});
+				}
+			}
+			_ => {
+				if let Some(notice) = slot {
+					notice.gone.get_or_insert(now);
+				}
+				// Over, or answered before it was up.
+				slot.take_if(|notice| {
+					notice.shown.is_none()
+						|| notice.gone.is_some_and(|gone| now - gone > NOTICE_LEAVES)
+				});
+			}
+		}
+		let Some(notice) = slot else {
 			return;
 		};
-		let (peer, name, give, since) = (*peer, name.clone(), *give, *since);
-		let now = clock();
-		let size = egui::vec2(372.0, 104.0);
+		let size = NOTICE_SIZE + egui::vec2(NOTICE_GAP + NOTICE_EDGE, 2.0 * NOTICE_GAP);
+		// It reaches the edge of the screen, where the card slides in from.
 		// ponytail: assumes a 48 point taskbar at the bottom; the work area would be exact.
-		let position = self.monitors.primary.max - size - egui::vec2(16.0, 16.0 + 48.0);
-		let builder = egui::ViewportBuilder::default()
-			.with_title(format!("{name} · remote control"))
-			.with_position(position)
-			.with_inner_size(size)
-			.with_resizable(false)
-			.with_transparent(true)
-			.with_decorations(false)
-			.with_taskbar(false)
-			.with_active(false)
-			.with_window_level(egui::WindowLevel::AlwaysOnTop);
-		let user = state_user(state, peer).cloned();
+		let corner = self.monitors.primary.max - egui::vec2(0.0, 48.0 + NOTICE_EDGE - NOTICE_GAP);
+		let user = state_user(state, notice.peer).cloned();
 		let mut clicked = None;
-		overlay::viewport(
+		overlay::window(
 			ctx,
-			egui::ViewportId::from_hash_of("remote-notification"),
-			builder,
+			overlay::REQUEST,
+			egui::Rect::from_min_size(corner - size, size),
 			|ui| {
 				clicked = notification_card(
 					ui,
 					&mut self.avatars,
 					user.as_ref(),
 					state.demo,
-					&name,
-					give,
-					now - since,
+					notice,
+					now,
 				);
 			},
 		);
 		ctx.request_repaint();
-		match clicked {
+		match clicked.filter(|_| notice.gone.is_none()) {
 			Some(true) => {
 				if let Phase::Incoming { opened, .. } = &mut self.remote.phase {
 					*opened = true;
@@ -1455,7 +1468,7 @@ impl crate::MessagingUi {
 		}
 		let screen = ctx.content_rect();
 		let id = egui::Id::unique("remote-fullscreen");
-		let mut lock = false;
+		let mut lock = (false, false);
 		let overlay = egui::Modal::new(id)
 			.area(
 				egui::Modal::default_area(id)
@@ -1475,7 +1488,7 @@ impl crate::MessagingUi {
 			viewing.full = false;
 			viewing.release();
 		}
-		let lock = lock && viewing.full;
+		let lock = if viewing.full { lock } else { (false, false) };
 		if lock != self.remote.pointer_locked {
 			self.remote.pointer_locked = lock;
 			lock_pointer(ctx, lock);
@@ -1484,8 +1497,8 @@ impl crate::MessagingUi {
 	}
 }
 
-/// Confines and hides the main window's pointer for a game that captured the other mouse.
-fn lock_pointer(ctx: &egui::Context, lock: bool) {
+/// Confines (and hides) the main window's pointer for a game that captured the other mouse.
+fn lock_pointer(ctx: &egui::Context, (lock, hide): (bool, bool)) {
 	ctx.send_viewport_cmd_to(
 		egui::ViewportId::ROOT,
 		egui::ViewportCommand::CursorGrab(if lock {
@@ -1496,7 +1509,7 @@ fn lock_pointer(ctx: &egui::Context, lock: bool) {
 	);
 	ctx.send_viewport_cmd_to(
 		egui::ViewportId::ROOT,
-		egui::ViewportCommand::CursorVisible(!lock),
+		egui::ViewportCommand::CursorVisible(!hide),
 	);
 }
 
@@ -2188,46 +2201,52 @@ fn notification_card(
 	avatars: &mut crate::avatars::Avatars,
 	user: Option<&model::User>,
 	demo: bool,
-	name: &str,
-	give: bool,
-	elapsed: f64,
+	notice: &mut Notice,
+	now: f64,
 ) -> Option<bool> {
 	let colors = design::palette(ui);
-	let full = ui.max_rect();
-	// Slides in from the right and fades, like the system's own.
-	let enter = egui::emath::easing::cubic_out((elapsed / 0.32).clamp(0.0, 1.0) as f32);
-	let rect = full
-		.shrink(6.0)
-		.translate(egui::vec2(40.0 * (1.0 - enter), 0.0));
-	ui.set_opacity(enter);
+	let (name, elapsed) = (notice.name.as_str(), now - notice.since);
+	// Slides in from the edge of the screen and back out there, like the system's own. The
+	// window itself shows a moment after its first frame.
+	let shown = *notice.shown.get_or_insert(now + 0.05);
+	let part = |since: f64, takes: f64| ((now - since) / takes).clamp(0.0, 1.0) as f32;
+	let enter = egui::emath::easing::cubic_out(part(shown, NOTICE_ENTERS));
+	let leave = notice.gone.map_or(0.0, |gone| {
+		egui::emath::easing::quadratic_in(part(gone, NOTICE_LEAVES))
+	});
+	let aside = 96.0 * (1.0 - enter) + 64.0 * leave;
+	let rect = egui::Rect::from_min_size(
+		ui.max_rect().min + egui::vec2(NOTICE_GAP + aside, NOTICE_GAP),
+		NOTICE_SIZE,
+	);
+	ui.set_opacity(enter * (1.0 - leave));
 	let surface = ui.interact(
-		full,
+		rect,
 		egui::Id::unique("remote-notification-card"),
 		egui::Sense::click(),
 	);
 	let hover = design::hover_motion(ui, &surface);
-	ui.painter().add(
-		egui::epaint::RectShape::filled(rect, 14, colors.chat.to_opaque()).with_blur_width(0.0),
-	);
-	ui.painter().rect_stroke(
+	let shadow = egui::epaint::Shadow {
+		offset: [0, 4],
+		blur: 18,
+		spread: 0,
+		color: egui::Color32::from_black_alpha(110),
+	};
+	ui.painter().add(shadow.as_shape(rect, 14));
+	ui.painter().rect(
 		rect,
 		14,
+		colors
+			.raised
+			.to_opaque()
+			.lerp_to_gamma(colors.hover.to_opaque(), 0.35 * hover),
 		egui::Stroke::new(
 			1.0,
 			colors
 				.border
-				.lerp_to_gamma(colors.accent, 0.5 + 0.5 * hover),
+				.lerp_to_gamma(colors.accent, 0.25 + 0.5 * hover),
 		),
 		egui::StrokeKind::Inside,
-	);
-	// The accent edge on the left names it as Leech's.
-	ui.painter().rect_filled(
-		egui::Rect::from_min_size(
-			rect.min + egui::vec2(0.0, 18.0),
-			egui::vec2(3.0, rect.height() - 36.0),
-		),
-		2,
-		colors.accent,
 	);
 	let avatar_rect =
 		egui::Rect::from_min_size(rect.min + egui::vec2(18.0, 22.0), egui::Vec2::splat(48.0));
@@ -2237,7 +2256,7 @@ fn notification_card(
 	let ring_center = egui::pos2(rect.right() - 40.0, rect.center().y + 4.0);
 	let wrap = ring_center.x - 30.0 - text_left;
 	let title = ui.painter().layout(
-		if give {
+		if notice.give {
 			format!("{name} offers you control of their PC")
 		} else {
 			format!("{name} wants to control your PC")
@@ -2324,7 +2343,7 @@ fn notification_card(
 }
 
 /// Step one: keyboard, mouse or both, and the sound.
-fn permission_step(ui: &mut egui::Ui, grant: &mut Grant, mouse: &mut Mouse, name: &str) {
+fn permission_step(ui: &mut egui::Ui, grant: &mut Grant, name: &str) {
 	let colors = design::palette(ui);
 	ui.label(
 		egui::RichText::new(format!("Choose what {name} can do. To change it later, pause their control, then right-click the remote control button."))
@@ -2408,70 +2427,184 @@ fn permission_step(ui: &mut egui::Ui, grant: &mut Grant, mouse: &mut Mouse, name
 		Some("They hear what your PC plays"),
 		&mut grant.audio,
 	);
-	ui.add_space(8.0);
-	let detail = format!("So {name}'s mouse moves here like your own");
-	mouse_dpi(ui, mouse, &detail);
 }
 
-/// How many counts per inch this PC's mouse sends: the usual settings, or any other number.
-/// `detail` says what it is for, or how it stands.
-fn mouse_dpi(ui: &mut egui::Ui, mouse: &mut Mouse, detail: &str) {
-	const USUAL: [u16; 4] = [400, 800, 1600, 3200];
-	let colors = design::palette(ui);
-	ui.horizontal(|ui| {
-		ui.label(
-			egui::RichText::new("Your mouse DPI")
-				.font(egui::FontId::new(14.0, design::medium_family(ui.ctx())))
-				.color(colors.text_strong),
-		);
-		if mouse.dpi.is_none() && mouse.found.is_some() {
-			ui.label(
-				egui::RichText::new("read from your mouse")
-					.size(12.0)
-					.color(colors.positive),
-			);
-		}
-	});
-	ui.label(egui::RichText::new(detail).size(12.5).color(colors.muted));
-	ui.add_space(4.0);
-	// The text field is the tallest of them; the others center on it.
-	let row = egui::vec2(ui.available_width(), 34.0);
+/// [`mouse_button`] at the left end of a dialog's buttons.
+fn footer_mouse(ui: &mut egui::Ui, mouse: &mut Mouse) {
 	let layout = egui::Layout::left_to_right(egui::Align::Center);
-	ui.allocate_ui_with_layout(row, layout, |ui| {
-		ui.spacing_mut().item_spacing.x = 4.0;
-		let counts = mouse.counts();
-		for dpi in USUAL {
-			if crate::screen::segment(ui, &dpi.to_string(), counts == Some(dpi)).clicked() {
-				mouse.dpi = Some(dpi);
-			}
-		}
-		// Any other number, shown while it is the one in use.
-		let id = egui::Id::unique("remote-mouse-dpi");
-		let other = counts.filter(|dpi| !USUAL.contains(dpi));
-		let mut text = match ui.memory(|memory| memory.has_focus(id)) {
-			true => ui
-				.data(|data| data.get_temp::<String>(id))
-				.unwrap_or_default(),
-			false => other.map_or_else(String::new, |dpi| dpi.to_string()),
+	ui.with_layout(layout, |ui| mouse_button(ui, mouse));
+}
+
+/// This PC's mouse: green while it says its own DPI, red where it cannot. Its number slides out
+/// beside it under the pointer; a red one takes the number from a click, then Enter.
+fn mouse_button(ui: &mut egui::Ui, mouse: &mut Mouse) {
+	let colors = design::palette(ui);
+	let id = egui::Id::unique("remote-mouse");
+	let field = id.with("field");
+	let found = mouse.found.is_some();
+	let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(28.0), egui::Sense::hover());
+	let sense = if found {
+		egui::Sense::hover()
+	} else {
+		egui::Sense::click()
+	};
+	let response = ui.interact(rect, id, sense);
+	let hovered = response.hovered();
+	// What is typed, and whether the field still has to take the keyboard.
+	let mut typed = ui
+		.data(|data| data.get_temp::<(String, bool)>(field))
+		.filter(|_| !found);
+	let toggled = response.clicked();
+	if toggled {
+		typed = match typed {
+			Some(_) => None,
+			None => Some((
+				mouse.dpi.map_or_else(String::new, |dpi| dpi.to_string()),
+				true,
+			)),
 		};
-		let response = design::input(
-			ui,
-			egui::TextEdit::singleline(&mut text)
-				.id(id)
-				.hint_text("Other")
-				.font(egui::FontId::new(13.0, design::medium_family(ui.ctx())))
-				.char_limit(5),
-		);
-		if response.changed() {
-			text.retain(|c| c.is_ascii_digit());
-			if let Ok(dpi) = text.parse()
-				&& Mouse::DPI.contains(&dpi)
-			{
-				mouse.dpi = Some(dpi);
+	}
+	let (hover, press) = (
+		design::hover_motion(ui, &response),
+		design::press_motion(ui, &response),
+	);
+	let good = ui
+		.ctx()
+		.animate_bool_with_time(id.with("found"), found, 0.25);
+	let tint = colors.danger.lerp_to_gamma(colors.positive, good);
+	ui.painter().rect_filled(
+		egui::Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.1 * press)),
+		8,
+		tint.gamma_multiply(0.14 + 0.12 * hover + 0.1 * press),
+	);
+	let glyph = egui::Vec2::splat(16.0 * (1.0 - 0.14 * press));
+	paint_mouse(
+		ui.painter(),
+		egui::Rect::from_center_size(rect.center(), glyph),
+		tint,
+	);
+	response.widget_info(|| {
+		let label = match (mouse.counts(), found) {
+			(Some(dpi), true) => format!("Mouse: {dpi} DPI, read from it"),
+			(Some(dpi), false) => format!("Mouse: {dpi} DPI, change"),
+			(None, _) => "Mouse: type its DPI".to_owned(),
+		};
+		egui::WidgetInfo::labeled(egui::Role::Button, !found, label)
+	});
+
+	let shown = ui.ctx().animate_bool_with_time_and_easing(
+		id.with("shown"),
+		hovered || typed.is_some(),
+		0.2,
+		egui::emath::easing::cubic_out,
+	);
+	if shown > 0.0 {
+		let font = egui::FontId::new(12.5, design::medium_family(ui.ctx()));
+		let label = |text: String| ui.painter().layout_no_wrap(text, font.clone(), colors.text);
+		let (before, after) = match (&typed, mouse.counts()) {
+			(Some(_), _) => (label("\u{2013}".to_owned()), Some(label("dpi".to_owned()))),
+			(None, Some(dpi)) => (label(format!("\u{2013} {dpi} dpi")), None),
+			(None, None) => (label("\u{2013} set your dpi".to_owned()), None),
+		};
+		const FIELD: f32 = 56.0;
+		let width = before.size().x
+			+ after
+				.as_ref()
+				.map_or(0.0, |text| 12.0 + FIELD + text.size().x);
+		// Out from behind the button, and back.
+		let left = rect.right() + 8.0 - (1.0 - shown) * (width + 8.0);
+		let mut beside = ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
+			egui::pos2(rect.right() + 4.0, rect.top()),
+			egui::vec2(width + 8.0, rect.height()),
+		)));
+		beside.shrink_clip_rect(beside.max_rect().expand2(egui::vec2(0.0, 2.0)));
+		beside.set_opacity(shown);
+		let at = |x, height: f32| egui::pos2(x, rect.center().y - height / 2.0);
+		let mut x = left + before.size().x + 6.0;
+		let height = before.size().y;
+		beside
+			.painter()
+			.galley(at(left, height), before, colors.text);
+		if let (Some(after), Some((text, fresh))) = (after, &mut typed) {
+			let row = egui::Rect::from_min_size(at(x, 24.0), egui::vec2(FIELD, 24.0));
+			x += FIELD + 6.0;
+			beside
+				.painter()
+				.galley(at(x, after.size().y), after, colors.text);
+			let done = dpi_field(&mut beside, row, field, text, mouse);
+			// Not with the click itself: egui takes the focus of whatever that did not hit.
+			if *fresh && !toggled {
+				*fresh = false;
+				ui.memory_mut(|memory| memory.request_focus(field));
+			}
+			if done {
+				typed = None;
 			}
 		}
-		ui.data_mut(|data| data.insert_temp(id, text));
+	}
+	ui.data_mut(|data| match typed {
+		Some(typed) => {
+			data.insert_temp(field, typed);
+		}
+		None => {
+			data.remove::<(String, bool)>(field);
+		}
 	});
+}
+
+/// The number for a mouse that does not say it. Whether it is done: Enter and a click elsewhere
+/// take it, Escape leaves it.
+fn dpi_field(
+	ui: &mut egui::Ui,
+	rect: egui::Rect,
+	id: egui::Id,
+	text: &mut String,
+	mouse: &mut Mouse,
+) -> bool {
+	let colors = design::palette(ui);
+	if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+		return true;
+	}
+	let valid = |text: &str| text.parse().ok().filter(|dpi| Mouse::DPI.contains(dpi));
+	ui.painter().rect(
+		rect,
+		6,
+		colors.hover,
+		egui::Stroke::new(
+			1.0,
+			if text.is_empty() || valid(text).is_some() {
+				colors.accent
+			} else {
+				colors.danger
+			},
+		),
+		egui::StrokeKind::Inside,
+	);
+	// As high as the theme makes any field, which is more than the box around it.
+	let size = egui::vec2(rect.width() - 12.0, ui.spacing().interact_size.y);
+	let response = ui.put(
+		egui::Rect::from_center_size(rect.center(), size),
+		egui::TextEdit::singleline(text)
+			.id(id)
+			.frame(egui::Frame::NONE)
+			.margin(egui::Margin::ZERO)
+			.font(egui::FontId::new(12.5, design::medium_family(ui.ctx())))
+			.align(egui::Align2::CENTER_CENTER)
+			.char_limit(5),
+	);
+	text.retain(|c| c.is_ascii_digit());
+	if !response.lost_focus() {
+		return false;
+	}
+	let dpi = valid(text);
+	if dpi.is_some() || text.is_empty() {
+		mouse.dpi = dpi;
+	} else if ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+		// Not a number a mouse can have: it stays open for another.
+		response.request_focus();
+		return false;
+	}
+	true
 }
 
 /// Step two: one key that pauses the controller from anywhere.
@@ -2697,15 +2830,15 @@ pub(crate) fn paint_status_card(
 	);
 }
 
-/// The controlled screen filling the window. Returns true when the pointer should be locked
-/// (a game there captured the mouse).
+/// The controlled screen filling the window. Returns whether the pointer should be locked (a
+/// game there captured the mouse), and hidden.
 fn controlled_screen(
 	ui: &mut egui::Ui,
 	viewing: &mut Viewing,
 	rect: egui::Rect,
 	overlay_hidden: bool,
 	now: f64,
-) -> bool {
+) -> (bool, bool) {
 	ui.painter().rect_filled(rect, 0, egui::Color32::BLACK);
 	// The screen fills the window whether or not Windows made it fullscreen, so control never
 	// waits on that.
@@ -2723,7 +2856,8 @@ fn controlled_screen(
 			viewing.permission,
 			Some(Permission::Mouse | Permission::Full)
 		);
-	// A pointer hidden for a moment (Windows hides it while typing) does not lock this one.
+	// A pointer hidden for a moment (Windows hides it while typing) does not lock this one,
+	// but one hidden or held in place by a drag turns the view in a game.
 	let since_id = egui::Id::unique("remote-relative-since");
 	let since = if viewing.relative {
 		ui.data_mut(|data| *data.get_temp_mut_or_insert_with(since_id, || now))
@@ -2731,11 +2865,14 @@ fn controlled_screen(
 		ui.data_mut(|data| data.remove::<f64>(since_id));
 		now
 	};
-	if viewing.relative && now - since < 0.25 {
+	viewing.settled = viewing.relative && now - since >= 0.25;
+	if viewing.relative && !viewing.settled {
 		ui.ctx()
 			.request_repaint_after(std::time::Duration::from_millis(260));
 	}
-	let lock = mouse && viewing.relative && now - since >= 0.25;
+	let dragging = viewing.dragging || !viewing.held.is_empty();
+	let lock = mouse && (viewing.settled || viewing.relative && dragging);
+	let hide = lock && !viewing.pointer_shown;
 	if mouse && !viewing.direct {
 		collect_pointer(ui, viewing, content);
 	}
@@ -2810,7 +2947,7 @@ fn controlled_screen(
 		);
 		ui.ctx().request_repaint();
 	}
-	lock
+	(lock, hide)
 }
 
 /// Turns the window's pointer events into input for the other screen. Motion is merged into
@@ -3027,21 +3164,77 @@ mod tests {
 	#[test]
 	fn the_mouse_is_worth_what_theirs_is() {
 		let mouse = Mouse {
-			dpi: Some(1600),
-			..Mouse::default()
+			found: Some(1600),
+			dpi: Some(400),
 		};
 		// Twice the counts per inch here: each is worth half there, and the other way round.
 		assert_eq!(mouse.scale(Some(800)), 0.5);
 		assert_eq!(mouse.scale(Some(3200)), 2.0);
-		// Nothing to match: as it is, and the speed counts on top.
+		// Nothing to match: as it is. What its owner typed counts where the mouse says nothing.
 		assert_eq!(mouse.scale(None), 1.0);
 		assert_eq!(Mouse::default().scale(Some(800)), 1.0);
-		let faster = Mouse {
-			speed: 150,
-			found: Some(800),
-			..Mouse::default()
+		let typed = Mouse {
+			found: None,
+			..mouse
 		};
-		assert_eq!(faster.scale(Some(1600)), 3.0);
+		assert_eq!(typed.scale(Some(1600)), 4.0);
+	}
+
+	#[test]
+	fn a_mouse_that_does_not_say_takes_a_typed_number() {
+		let ctx = egui::Context::default();
+		let frame = |mouse: &mut Mouse, events| {
+			let input = egui::RawInput {
+				events,
+				focused: true,
+				..Default::default()
+			};
+			let output = ctx.run_ui(input, |ui| {
+				mouse_button(ui, mouse);
+				// Others ask about whatever has the keyboard, also in the frame of the click.
+				if let Some(id) = ui.memory(|memory| memory.focused()) {
+					let _ = ui.ctx().read_response(id);
+				}
+			});
+			output.drop_without_applying_deltas();
+		};
+		let enter = |mouse: &mut Mouse, text: &str| {
+			let pos = egui::pos2(14.0, 14.0);
+			frame(mouse, vec![egui::Event::PointerMoved(pos)]);
+			for pressed in [true, false] {
+				let (button, modifiers) = (egui::PointerButton::Primary, egui::Modifiers::NONE);
+				let event = egui::Event::PointerButton {
+					pos,
+					button,
+					pressed,
+					modifiers,
+				};
+				frame(mouse, vec![event]);
+			}
+			frame(mouse, vec![]);
+			frame(mouse, vec![egui::Event::Text(text.into())]);
+			for key in [egui::Key::Enter, egui::Key::Escape] {
+				let event = egui::Event::Key {
+					key,
+					physical_key: None,
+					pressed: true,
+					repeat: false,
+					modifiers: egui::Modifiers::NONE,
+				};
+				frame(mouse, vec![event]);
+			}
+		};
+		let mut mouse = Mouse::default();
+		enter(&mut mouse, "1238");
+		assert_eq!(mouse.counts(), Some(1238));
+		// No mouse has this many: the number before stays.
+		mouse.dpi = None;
+		enter(&mut mouse, "7");
+		assert_eq!(mouse.counts(), None);
+		// A mouse that says its own cannot be set.
+		mouse.found = Some(1600);
+		enter(&mut mouse, "1238");
+		assert_eq!((mouse.counts(), mouse.dpi), (Some(1600), None));
 	}
 
 	#[test]
