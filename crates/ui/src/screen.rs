@@ -45,6 +45,8 @@ pub struct ScreenUi {
 	fps: u32,
 	cursor: bool,
 	audio: bool,
+	/// Who watches the share shows over the desktop while it runs.
+	pub show_viewers: bool,
 	pub tab: Tab,
 	/// Opened by a right click while live: Stream to yourself alone, without tabs.
 	local_only: bool,
@@ -72,6 +74,7 @@ impl Default for ScreenUi {
 			fps: 30,
 			cursor: true,
 			audio: cfg!(target_os = "macos"),
+			show_viewers: true,
 			tab: Tab::GoLive,
 			local_only: false,
 			local_selected: None,
@@ -490,6 +493,13 @@ impl ScreenUi {
 				&mut self.audio,
 			);
 		}
+		ui.add_space(6.0);
+		crate::design::switch(
+			ui,
+			"Show who is watching",
+			Some("Their avatars at the left edge of your screen. Viewers never see them."),
+			&mut self.show_viewers,
+		);
 		ui.add_space(4.0);
 		ui.add(
 			egui::Label::new(
@@ -745,7 +755,7 @@ fn status_note(ui: &mut egui::Ui, text: &str) {
 }
 
 /// Compact segmented choice used by the quality and frame-rate rows.
-fn segment(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
+pub(crate) fn segment(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
 	let label = crate::i18n::translate_if_key(label);
 	let colors = crate::design::palette(ui);
 	let galley = ui.painter().layout_no_wrap(

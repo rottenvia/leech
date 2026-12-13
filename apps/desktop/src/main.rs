@@ -81,6 +81,18 @@ const SIGN_IN_HEADER_HEIGHT: f32 = if cfg!(target_os = "windows") {
 	60.0
 };
 
+/// How far below the desktop `--demo-offscreen` puts the main window and its overlays.
+#[cfg(feature = "demo")]
+const DEMO_OFFSCREEN: f32 = 9000.0;
+/// `--demo-offscreen`: the preview draws out of sight and never takes focus, for screenshots
+/// beside other work.
+#[cfg(feature = "demo")]
+fn demo_offscreen() -> bool {
+	static ASKED: std::sync::LazyLock<bool> =
+		std::sync::LazyLock::new(|| std::env::args().any(|arg| arg == "--demo-offscreen"));
+	*ASKED
+}
+
 /// Run explicit offline checks before native startup, or launch the configured desktop client.
 fn main() -> eframe::Result {
 	// Remote control's administrator helper, started by Leech through the UAC prompt: it only
@@ -525,6 +537,14 @@ fn main() -> eframe::Result {
 				.with_transparent(transparency_available || cfg!(target_os = "windows"))
 				.with_active(!start_minimized)
 				.with_app_id("io.github.rottenvia.leech");
+			#[cfg(feature = "demo")]
+			let builder = if demo_offscreen() {
+				builder
+					.with_position([0.0, DEMO_OFFSCREEN])
+					.with_active(false)
+			} else {
+				builder
+			};
 			let builder = if splash {
 				builder
 					.with_inner_size(splash::SIZE)
@@ -6743,6 +6763,57 @@ impl Desktop {
 			window_blur.set_enabled(transparent && effects.2 > 0);
 		}
 	}
+	/// Windows of Leech's own over the desktop: the remote control request, the other screen
+	/// growing to fullscreen and who watches the stream.
+	fn place_overlays(&mut self, ctx: &egui::Context) {
+		let remote = self.messaging.remote.active();
+		let viewers =
+			self.messaging.screen.show_viewers && self.messaging.stream_viewers.shows_windows();
+		if !remote && !viewers {
+			return;
+		}
+		let current = self.window.current_monitor();
+		let primary = self.window.primary_monitor().or_else(|| current.clone());
+		let zoom = ctx.zoom_factor();
+		let points = |monitor: &winit::monitor::MonitorHandle| {
+			let (at, size) = (monitor.position(), monitor.size());
+			egui::Rect::from_min_size(
+				egui::pos2(at.x as f32, at.y as f32),
+				egui::vec2(size.width as f32, size.height as f32),
+			) / (monitor.scale_factor() as f32 * zoom)
+		};
+		let mut place = None;
+		if let (Some(primary), Some(current)) = (&primary, &current) {
+			self.messaging.monitors = ui::overlay::Monitors {
+				primary: points(primary),
+				current: points(current),
+			};
+			let (at, size) = (current.position(), current.size());
+			place = Some([at.x, at.y, size.width as i32, size.height as i32]);
+		}
+		#[cfg(feature = "demo")]
+		if demo_offscreen() {
+			let away = egui::vec2(0.0, DEMO_OFFSCREEN);
+			self.messaging.monitors.primary = self.messaging.monitors.primary.translate(away);
+			self.messaging.monitors.current = self.messaging.monitors.current.translate(away);
+			place = None;
+		}
+		if remote {
+			platform::overlay_window::prepare(ui::overlay::OPENING, place, false, false);
+		}
+		if viewers {
+			for title in ui::overlay::PRIVATE {
+				// The offline preview's show up in its screenshots.
+				platform::overlay_window::prepare(title, None, true, !self.state.demo);
+			}
+		}
+		// They show while Leech is minimized or in the tray, where nothing is drawn otherwise.
+		if (self.tray_window.hidden || self.window.is_minimized() == Some(true))
+			&& (viewers || self.messaging.remote.shows_windows())
+		{
+			ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+		}
+	}
 	/// Frame period of the display the window is on; egui otherwise assumes 60 Hz.
 	fn frame_period(&self) -> Option<Duration> {
 		self.monitor_period
@@ -7083,10 +7154,7 @@ impl eframe::App for Desktop {
 		if remote.focus {
 			self.tray_window.show(ctx);
 		}
-		// The notification and the controller's window show while Leech sits in the tray.
-		if self.tray_window.hidden && self.messaging.remote.shows_windows() {
-			ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
-		}
+		self.place_overlays(ctx);
 		let audio = self.audio.poll();
 		let player = self.messaging.audio();
 		player.position = audio.position.as_secs_f64();
@@ -7174,6 +7242,7 @@ impl eframe::App for Desktop {
 			self.messaging.show_voice_pip(&ctx, &mut self.state);
 			self.messaging.self_views.show(&ctx);
 			self.messaging.show_remote(&ctx, &self.state);
+			self.messaging.show_stream_viewers(&ctx, &self.state);
 			return;
 		}
 		let title_bar_height = if self.login.is_some() || self.login_preview {
@@ -7565,6 +7634,7 @@ impl eframe::App for Desktop {
 			}
 			let mut commands = self.messaging.show(ui, &mut self.state);
 			self.messaging.show_remote(&ctx, &self.state);
+			self.messaging.show_stream_viewers(&ctx, &self.state);
 			self.extensions.cancel_stale_message_events(&self.state);
 			self.choose_interaction_files(&ctx);
 			if let Some(command) = self.captcha.sync(

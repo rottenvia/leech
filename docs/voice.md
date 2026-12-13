@@ -600,6 +600,18 @@ along, and one pause key, then a warning to remember it ("don't warn me again" s
 time). The asker's dialog follows along (connecting, then "choosing what you can do") and
 can be closed; left click on the button brings it back. The asker gives up after 60 seconds.
 
+**Requests that got lost (0.1.29).** With Leech minimized or in the tray nothing is drawn, and
+two things went wrong there before 0.1.29. The notification only showed (and ran out) where the
+interface draws, and times were measured on egui's clock, which stands still meanwhile: a
+request could neither be seen nor expire, and every later one was refused as busy until Leech
+restarted. Requests now expire in the desktop's logic on a clock of their own
+(`ui::remote::clock`), the window is asked to draw while the notification shows, and someone who
+asks again replaces whatever is left of their older request. When both ask each other at once,
+the lower session id goes on, on both sides. The call ring plays once with a request, if the
+incoming-call sound is on. eframe also panics when a window is made and filled in the same frame
+while the main one is hidden, so every window beside the main one is made hidden first
+(`ui::overlay::viewport`).
+
 **While controlled.** The pause key works from anywhere (a low-level keyboard hook) and
 pauses or resumes the controller at once; the controller is told. Right click shows
 Pause/Resume, the permission (full, keyboard, mouse, or Disable, which ends control) and
@@ -680,20 +692,42 @@ per-user install keeps `leech.exe` in a folder its user can write, as every self
 per-user app does. Demo builds never start the helper; `--demo --demo-call
 --demo-remote=answer` shows the acknowledgement and `=access` the menu.
 
-**Controlling.** When the other side finishes the setup, their screen fills Leech's window,
-which goes fullscreen, the way a watched screen share does (0.1.22 opened a separate black
-window). Nothing is over it but a small label at the top right ("Full control · Name's PC"),
+**Controlling.** When the other side finishes the setup, their screen grows out of the request
+dialog to fullscreen (0.1.29; `=opening` previews it). That happens in a see-through window of
+its own over a darkening desktop, with the first picture already in it, and Leech's window goes
+fullscreen underneath once everything is covered. Until then the dialog is all there is: the
+call shows the other screen only after it was fullscreen once. Nothing is over it but a small label at the top right ("Full control · Name's PC"),
 which the key chosen with right click on the button hides, and, for the first seconds, how
 to get out. The picture keeps the other screen's shape: a smaller monitor here sees it scaled
 down, the encoder's black bars never show, and the pointer maps exactly onto the other
 screen. A tap on Escape goes to the other PC like any key; holding it for a second is a
 pause for yourself only: Leech comes back, the held keys there are let go, and the other
-side is not paused (with the keyboard not allowed, a tap is enough). Their screen stays
+side waits (with the keyboard not allowed, a tap is enough). Their screen stays
 first on the call stage ("Name's PC"); a double-click on it, or Take control in the
 right-click menu, returns to control. Before 0.1.25 a tap left and only Shift+Escape went
-through. The Windows key stops control. While a game there hides its
-pointer, raw motion drives it and this pointer is confined and hidden (after a quarter
-second, so typing does not flicker it).
+through. While a game there hides its pointer, raw motion drives it and this pointer is
+confined and hidden (after a quarter second, so typing does not flicker it).
+
+**Another window (0.1.29).** Alt+Tab and the Windows key switch windows on the controller's own
+PC, and control waits until they come back; before 0.1.29 the Windows key ended it. Alt goes to
+both PCs, because Alt+F4 and the like are the other one's. When Tab follows, the hook taps F24
+and lets Alt go over there (so no menu opens) and leaves every key to this PC until Alt is up.
+The viewer tells the host (`VIEW`, on change and every 100 ms) whenever its fullscreen picture is
+not in front, holding Escape included. The host then lets go of everything, drops input and says
+"Paused · they are in another window". This is separate from the host's own pause: with both, the
+controller comes back to a screen the host paused.
+
+**Mouse feel (0.1.29).** A game turns by the counts a mouse sends, so one set to 1600 counts per
+inch turned twice as far as the host's own at 800. Both sides now know their mouse's DPI, the
+host sends its own with every state (`MOUSE`), and the controller's motion is multiplied by
+theirs / own, with the rest of each division carried over. The same hand movement then turns
+the game as far as the owner's would. **Mouse speed on their PC** (25 to 400 %) adds to that.
+Only motion in a game is scaled: on the desktop the pointer maps onto the other screen directly.
+Windows does not know a mouse's DPI. Logitech mice are asked over HID++ 2.0 (features 0x2201 and
+0x2202, unofficial, as Solaar and libratbag describe them), every 15 s while remote control is in
+use, with questions only. Nobody has seen a real mouse answer yet: the owner's was asleep when it
+was tried. For every other mouse the person picks the number, in the request dialog, the setup or
+the right-click menu. Without both numbers nothing is scaled.
 
 **Keys while controlling (0.1.28).** No key reached the other PC before 0.1.28. Windows does not
 call a process's low-level keyboard hook while one of its own windows has focus and it takes raw
@@ -752,8 +786,8 @@ not). It never records an address. Two PCs whose NATs both pick random ports per
 without a router port or IPv6 on either side, still cannot connect: that needs a relay, which
 Leech does not use.
 
-- **Video:** the primary display, captured and encoded like a Go Live share (1080p60, or
-  720p60 for smaller displays, low-latency CBR without B-frames, no cursor drawn: the
+- **Video:** the primary display, captured and encoded like a Go Live share (1080p, or 720p for
+  smaller displays, at 60 a second, or 120 as described under Latency, low-latency CBR without B-frames, no cursor drawn: the
   controller's own pointer is the cursor). Frames go in datagrams of at most 1200 bytes,
   keyframes paced 32 fragments per millisecond. An incomplete frame is dropped after 150 ms
   or when a newer one completes, then frames wait for a keyframe, asked at most every 300 ms.
@@ -784,6 +818,39 @@ the last one, and the encoder dropped one it got early, so the last change befor
 went still (a window let go, a menu opening) could stay unseen until something else moved.
 Now an early picture is kept and sent when its frame time comes; only the newest one waits.
 The duplication fallback still drops early pictures.
+
+**Latency (0.1.29).** Measured on the owner's PC over loopback, from a change on the screen to
+the decoded picture (`picture_latency_on_this_pc`, on request): about 16 ms while the screen
+moves all the time, as in a game (32 ms before), and about 31 ms for a change on a still one (48 ms
+before):
+
+- Decoded pictures are read back through one reused staging texture. Media Foundation's own
+  read-back made a texture and a copy per picture and took most of the time.
+- The controller's mouse is read on a thread of its own (`platform/src/raw_mouse.rs`) and leaves
+  within about 2 ms, instead of with the window's next frame. Motion goes out once per datagram,
+  since the next one repeats it; presses still go twice.
+- Up to 120 pictures a second when the host's display shows at least 90 and the controller's
+  decoder takes under about 9 ms per picture. The host falls back to 60 for good when its encoder
+  cannot keep up, and so does the controller's side above 11 ms.
+
+The network between the two PCs comes on top and is not measured here.
+
+## Who watches your stream — December 13, 2026
+
+While this device shares its screen, the avatars of the people watching stand in a column at the
+left edge of the primary display, over the game, for as long as they watch (up to eight, then a
+count). When someone comes or goes, "X joined your stream" or "X left your stream" drops in at
+the top centre for about three seconds. Both are click-through windows that never take focus
+(`ui::stream_viewers`, `ui::overlay`, `platform::overlay_window`), and Windows leaves them out of
+every screen capture (`WDA_EXCLUDEFROMCAPTURE`), so viewers never see them. They also show while
+Leech is minimized. A game in exclusive fullscreen covers them, as it does every other window.
+**Show who is watching** in the share dialog, or Show Who Watches My Stream in the call options,
+turns them off.
+
+Who watches comes from the stream's own voice connection: opcode 11 names who is connected and
+opcode 13 who left (unofficial, already used for DAVE). `--demo --demo-voice --demo-viewers`
+previews it; add `--demo-offscreen` to keep the preview out of sight. Not verified in a live
+stream yet.
 
 ## Screen sharing
 

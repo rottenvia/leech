@@ -37,7 +37,7 @@ impl Settings {
 			&& matches!(
 				(self.width, self.height),
 				(854, 480) | (1280, 720) | (1920, 1080)
-			) && matches!(self.fps, 15 | 30 | 60)
+			) && matches!(self.fps, 15 | 30 | 60 | 120)
 	}
 
 	pub fn bit_rate(self) -> u32 {
@@ -49,6 +49,12 @@ impl Settings {
 		// Hardware encoders run without B-frames or lookahead for low latency, so a moving game
 		// at 1080p60 needs about 12 Mbps to stay sharp. Congestion control lowers it on slower
 		// links, and viewers repair the odd lost packet.
-		(base * if self.fps == 60 { 2 } else { 1 }).min(12_000_000)
+		match self.fps {
+			// Only remote control, straight between two PCs: half the time per picture, and
+			// somewhat more bits so each stays as sharp.
+			120 => base * 2,
+			60 => (base * 2).min(12_000_000),
+			_ => base,
+		}
 	}
 }

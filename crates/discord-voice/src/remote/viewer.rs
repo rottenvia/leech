@@ -8,7 +8,7 @@ use crate::video_receive::{self, DecoderQueue, Encoded, VideoSink};
 use platform::video::Picture;
 use std::sync::{
 	Arc, Mutex, PoisonError,
-	atomic::{AtomicU32, Ordering},
+	atomic::{AtomicU8, AtomicU32, Ordering},
 };
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -32,6 +32,8 @@ pub struct ViewerStatus {
 	/// Host screen in pixels.
 	pub screen: (u32, u32),
 	pub relative_mouse: bool,
+	/// Counts per inch of the host's own mouse, once it says.
+	pub dpi: Option<u16>,
 	pub rtt_ms: u32,
 	/// The part of each picture that shows the host screen, as fractions of the picture
 	/// (x, y, width, height); the rest is letterbox. Draw this part and map the pointer over
@@ -48,6 +50,13 @@ const TICK: Duration = Duration::from_millis(50);
 /// Loss reports every tenth tick, once enough datagrams arrived to judge.
 const LOSS_TICKS: u32 = 10;
 const LOSS_SAMPLE: u64 = 20;
+/// What this side is up to goes out every other tick, and at once when it changes.
+const VIEW_TICKS: u32 = 2;
+/// 120 pictures a second once this many came back from the decoder in under [`FAST_DECODE`] on
+/// average; back to 60 for good above [`SLOW_DECODE`], where they would pile up.
+const FAST_AFTER: u32 = 60;
+const FAST_DECODE: f32 = 0.0075;
+const SLOW_DECODE: f32 = 0.011;
 /// The decoder keys its state by user; remote control has one source.
 const SOURCE: u64 = 1;
 
@@ -68,6 +77,37 @@ struct Inputs {
 struct View {
 	remote: Mutex<ViewerStatus>,
 	volume: Arc<AtomicU32>,
+	/// [`wire::VIEW_AWAY`] and [`wire::VIEW_FAST`].
+	flags: AtomicU8,
+	decoding: Mutex<Decoding>,
+}
+
+/// How long pictures take through the decoder, to ask for as many as it can do.
+#[derive(Default)]
+struct Decoding {
+	fed: Option<Instant>,
+	pictures: u32,
+	average: f32,
+	/// It fell behind at 120 a second once.
+	slow: bool,
+}
+
+impl Decoding {
+	/// A picture came out `now`; whether 120 a second are fine.
+	fn done(&mut self, now: Instant) -> bool {
+		if let Some(fed) = self.fed.take() {
+			// A lost picture holds the next ones back; that says little about the decoder.
+			let took = now.duration_since(fed).as_secs_f32().min(0.05);
+			self.pictures += 1;
+			self.average += (took - self.average) / self.pictures.min(FAST_AFTER) as f32;
+		}
+		if self.pictures >= FAST_AFTER && self.average > SLOW_DECODE {
+			self.slow = true;
+		}
+		self.pictures >= FAST_AFTER
+			&& !self.slow
+			&& self.average < (FAST_DECODE + SLOW_DECODE) / 2.0
+	}
 }
 
 impl Viewer {
@@ -84,14 +124,30 @@ impl Viewer {
 		let Some(inbox) = link.inbox.take() else {
 			return Err("Remote control link already in use");
 		};
+		let view = Arc::new(View {
+			remote: Mutex::new(ViewerStatus {
+				content: [0.0, 0.0, 1.0, 1.0],
+				..ViewerStatus::default()
+			}),
+			volume: Arc::new(AtomicU32::new(1f32.to_bits())),
+			flags: AtomicU8::new(0),
+			decoding: Mutex::new(Decoding::default()),
+		});
 		let picture = Arc::new(Mutex::new(None));
 		let slot = picture.clone();
 		let picture_wake = wake.clone();
+		let decoded = view.clone();
 		let sink: VideoSink = Arc::new(move |frame: video_receive::RemoteFrame| {
 			if frame.picture.is_valid() {
 				store(&slot, frame.picture);
 				picture_wake();
 			}
+			let fast = decoded
+				.decoding
+				.lock()
+				.unwrap_or_else(PoisonError::into_inner)
+				.done(Instant::now());
+			decoded.flag(wire::VIEW_FAST, fast);
 		});
 		let (decoder, lost) = match video_receive::spawn_decoder(sink) {
 			Ok(decoder) => decoder,
@@ -100,13 +156,6 @@ impl Viewer {
 				return Err(error);
 			}
 		};
-		let view = Arc::new(View {
-			remote: Mutex::new(ViewerStatus {
-				content: [0.0, 0.0, 1.0, 1.0],
-				..ViewerStatus::default()
-			}),
-			volume: Arc::new(AtomicU32::new(1f32.to_bits())),
-		});
 		shared.runtime.spawn(run(
 			shared.clone(),
 			inbox,
@@ -134,6 +183,16 @@ impl Viewer {
 	/// Sends inputs at once. Each datagram goes out twice and repeats the previous batch, so
 	/// neither a lost datagram nor a short burst of loss drops a key press.
 	pub fn send(&self, inputs: &[Input]) {
+		self.transmit(inputs, 2);
+	}
+
+	/// Sends pointer motion at once, each datagram a single time: the next one, milliseconds
+	/// later, repeats it. Whoever sends follows the last motion with [`Self::send`].
+	pub fn send_motion(&self, inputs: &[Input]) {
+		self.transmit(inputs, 1);
+	}
+
+	fn transmit(&self, inputs: &[Input], times: usize) {
 		if inputs.is_empty() || !self.view.started() {
 			return;
 		}
@@ -151,8 +210,9 @@ impl Viewer {
 			payload.extend_from_slice(&first.to_le_bytes());
 			payload.extend_from_slice(&state.previous);
 			payload.extend_from_slice(&encoded);
-			self.link.shared.try_send(wire::INPUT, &payload);
-			self.link.shared.try_send(wire::INPUT, &payload);
+			for _ in 0..times {
+				self.link.shared.try_send(wire::INPUT, &payload);
+			}
 			state.previous = encoded;
 		}
 	}
@@ -170,6 +230,15 @@ impl Viewer {
 		self.link
 			.shared
 			.try_send(wire::HELD, &wire::Held::encode(sequence, keys, buttons));
+	}
+
+	/// The one in control is in another window: the host lets go of everything and waits.
+	pub fn set_away(&self, away: bool) {
+		if self.view.flag(wire::VIEW_AWAY, away) && self.view.started() {
+			let flags = self.view.flags.load(Ordering::Relaxed);
+			self.link.shared.try_send(wire::VIEW, &[flags]);
+			self.link.shared.try_send(wire::VIEW, &[flags]);
+		}
 	}
 
 	/// Host audio playback gain, 0 to 2.
@@ -209,6 +278,16 @@ impl View {
 			.lock()
 			.unwrap_or_else(PoisonError::into_inner)
 			.started
+	}
+
+	/// Sets or clears one flag; true when that changed it.
+	fn flag(&self, flag: u8, on: bool) -> bool {
+		let before = if on {
+			self.flags.fetch_or(flag, Ordering::Relaxed)
+		} else {
+			self.flags.fetch_and(!flag, Ordering::Relaxed)
+		};
+		(before & flag != 0) != on
 	}
 
 	/// Applies a host state; true when anything visible changed.
@@ -306,9 +385,16 @@ async fn run(
 							&& let Some((data, keyframe)) = frames.push(&fragment, Instant::now())
 						{
 							let frame = Encoded { user: SOURCE, data, keyframe };
+							// The oldest one still inside counts, so a queue shows as a slow decoder.
+							view.decoding.lock().unwrap_or_else(PoisonError::into_inner).fed.get_or_insert_with(Instant::now);
 							if !matches!(video_receive::offer(&decoder, frame), Ok(true)) {
 								frames.lose();
 							}
+						}
+					}
+					wire::MOUSE => {
+						if let Some(dpi) = wire::Reader(&payload).u16() {
+							view.remote.lock().unwrap_or_else(PoisonError::into_inner).dpi = (dpi > 0).then_some(dpi);
 						}
 					}
 					wire::AUDIO => player
@@ -324,6 +410,9 @@ async fn run(
 					frames.lose();
 				}
 				ticks = ticks.wrapping_add(1);
+				if ticks.is_multiple_of(VIEW_TICKS) && view.started() {
+					shared.send(wire::VIEW, &[view.flags.load(Ordering::Relaxed)]).await;
+				}
 				if ticks.is_multiple_of(LOSS_TICKS) && view.started() {
 					let now = (shared.highest.load(Ordering::Relaxed), shared.received.load(Ordering::Relaxed));
 					let expected = now.0.saturating_sub(sampled.0);

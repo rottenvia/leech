@@ -179,12 +179,9 @@ impl MessagingUi {
 			} else {
 				egui::WindowLevel::AlwaysOnTop
 			});
-		let action = ctx.show_viewport_immediate(
-			egui::ViewportId::from_hash_of("voice-pip"),
-			builder,
-			|ui, _| self.voice_pip_ui(ui),
-		);
-		match action {
+		let id = egui::ViewportId::from_hash_of("voice-pip");
+		let action = crate::overlay::viewport(ctx, id, builder, |ui| self.voice_pip_ui(ui));
+		match action.flatten() {
 			Some(PipAction::Back) => {
 				self.voice_pip = None;
 				self.voice_focus = Some(StageFocus::Stream(user));
@@ -1800,7 +1797,7 @@ impl MessagingUi {
 			);
 		}
 		if response.double_clicked() && viewing.started {
-			viewing.full = true;
+			viewing.open(Some(content));
 		}
 		if ready {
 			response
@@ -4243,6 +4240,11 @@ impl MessagingUi {
 		if design::menu_check(ui, "Show Non-Video Participants", &mut non_video).changed() {
 			self.call_hide_non_video = !non_video;
 		}
+		design::menu_check(
+			ui,
+			"Show Who Watches My Stream",
+			&mut self.screen.show_viewers,
+		);
 		ui.separator();
 		if design::menu_item(
 			ui,

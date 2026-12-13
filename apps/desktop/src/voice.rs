@@ -1128,6 +1128,8 @@ impl Voice {
 							status_wake.request_repaint();
 							return Ok(());
 						}
+						// Only a share of this device's own says who watches.
+						Status::Viewers(_) => return Ok(()),
 					};
 					status.try_send(notice).map_err(|_| ())?;
 					status_wake.request_repaint();

@@ -127,10 +127,13 @@ async fn exchange(rekey_timeout: bool) {
 		ready: ready.clone(),
 		keyframe: keyframe.clone(),
 		bitrate: Arc::new(std::sync::atomic::AtomicU32::new(4_000_000)),
+		pace: Arc::new(std::sync::atomic::AtomicU32::new(30)),
 		audio: Some(audio),
 		audio_epoch: epoch.clone(),
 	};
 	let sender_url = url.clone();
+	let watched = Arc::new(std::sync::Mutex::new(Vec::new()));
+	let watching = watched.clone();
 	let mut sender = tokio::spawn(async move {
 		run_stream_inner(
 			credentials(1),
@@ -138,7 +141,12 @@ async fn exchange(rekey_timeout: bool) {
 			Some(video),
 			None,
 			None,
-			|_| Ok(()),
+			move |status| {
+				if let crate::Status::Viewers(viewers) = status {
+					watching.lock().unwrap().push(viewers);
+				}
+				Ok(())
+			},
 			sender_url,
 			true,
 		)
@@ -399,6 +407,8 @@ async fn exchange(rekey_timeout: bool) {
 		assert!(!ready.load(Ordering::Acquire));
 		return;
 	}
+	// The sharer hears who watches, and that they left.
+	event(&mut send_ws, json!({"op":13,"d":{"user_id":"2"}})).await;
 	send_ws.close(None).await.unwrap();
 	view_ws.close(None).await.unwrap();
 	assert_eq!(
@@ -409,4 +419,5 @@ async fn exchange(rekey_timeout: bool) {
 		viewer.await.unwrap(),
 		Err("Discord stream connection closed")
 	);
+	assert_eq!(*watched.lock().unwrap(), [vec![2], vec![]]);
 }

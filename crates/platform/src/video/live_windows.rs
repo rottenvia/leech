@@ -1,7 +1,7 @@
 //! Windows live H.264 decoding through the Media Foundation H.264 decoder transform. A DXGI
 //! device manager enables DXVA hardware decoding when the GPU offers it; without one the
-//! decoder runs in software. Output samples are read back through Media Foundation, so both
-//! paths deliver the same NV12 pictures, cropped here and converted to RGB by the renderer.
+//! decoder runs in software. Both paths deliver the same NV12 pictures, cropped here and
+//! converted to RGB by the renderer.
 #![allow(unsafe_code)]
 
 use super::{
@@ -12,7 +12,14 @@ use super::{
 pub use super::{LiveFrame as Frame, LiveSink as Sink, MAX_ACCESS_UNIT};
 use windows::{
 	Win32::{
-		Graphics::Direct3D11::ID3D11Device,
+		Graphics::{
+			Direct3D11::{
+				D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+				D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, ID3D11Device, ID3D11DeviceContext,
+				ID3D11Texture2D,
+			},
+			Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC},
+		},
 		Media::MediaFoundation::*,
 		System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
 	},
@@ -26,6 +33,7 @@ const TICKS_PER_PICTURE: i64 = 333_333;
 // Field order: COM objects release before the runtime shuts down.
 pub struct H264Decoder {
 	transform: IMFTransform,
+	read_back: Option<ReadBack>,
 	_manager: Option<IMFDXGIDeviceManager>,
 	_device: Option<ID3D11Device>,
 	_runtime: Runtime,
@@ -95,6 +103,7 @@ impl H264Decoder {
 				.map_err(|_| UNSUPPORTED)?;
 			let mut decoder = Self {
 				transform,
+				read_back: None,
 				_manager: manager,
 				_device: device,
 				_runtime: runtime,
@@ -237,6 +246,80 @@ impl H264Decoder {
 		}
 	}
 
+	/// The cropped picture of a sample in video memory, or `None` when it is not there or the
+	/// GPU refuses; Media Foundation then copies it.
+	fn read_back(&mut self, sample: &IMFSample, format: OutputFormat) -> Option<Frame> {
+		let device = self._device.as_ref()?;
+		// SAFETY: The texture belongs to this decoder's device and is only read; the staging
+		// texture is mapped once, read within its mapped size and unmapped.
+		unsafe {
+			if sample.GetBufferCount().ok()? != 1 {
+				return None;
+			}
+			let buffer: IMFDXGIBuffer = sample.GetBufferByIndex(0).ok()?.cast().ok()?;
+			let mut texture: Option<ID3D11Texture2D> = None;
+			buffer
+				.GetResource(&ID3D11Texture2D::IID, (&raw mut texture).cast())
+				.ok()?;
+			let texture = texture?;
+			let index = buffer.GetSubresourceIndex().ok()?;
+			let mut source = D3D11_TEXTURE2D_DESC::default();
+			texture.GetDesc(&mut source);
+			if source.Format != DXGI_FORMAT_NV12
+				|| source.Width < format.width
+				|| source.Height < format.height
+			{
+				return None;
+			}
+			let size = (
+				format.width.next_multiple_of(2),
+				format.height.next_multiple_of(2),
+			);
+			if self.read_back.as_ref().is_none_or(|old| old.size != size) {
+				self.read_back = Some(ReadBack::new(device, size).ok()?);
+			}
+			let read = self.read_back.as_ref()?;
+			read.context.CopySubresourceRegion(
+				&read.staging,
+				0,
+				0,
+				0,
+				0,
+				&texture,
+				index,
+				Some(&D3D11_BOX {
+					left: 0,
+					top: 0,
+					front: 0,
+					right: size.0,
+					bottom: size.1,
+					back: 1,
+				}),
+			);
+			let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+			read.context
+				.Map(&read.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+				.ok()?;
+			let (stride, height) = (mapped.RowPitch as usize, size.1 as usize);
+			let picture = (!mapped.pData.is_null() && stride >= size.0 as usize)
+				.then(|| {
+					let bytes = std::slice::from_raw_parts(
+						mapped.pData.cast::<u8>(),
+						stride * height * 3 / 2,
+					);
+					let format = OutputFormat {
+						stride: mapped.RowPitch,
+						height: size.1,
+						..format
+					};
+					crop_nv12(bytes, format).ok()
+				})
+				.flatten();
+			read.context.Unmap(&read.staging, 0);
+			picture
+		}
+	}
+
 	/// Pull every available picture; a format change renegotiates NV12 and continues.
 	fn drain(&mut self) -> Result<(), &'static str> {
 		loop {
@@ -284,8 +367,53 @@ impl H264Decoder {
 			let Some(sample) = sample else {
 				return Ok(());
 			};
-			let bytes = sample_bytes(&sample)?;
-			(self.sink)(crop_nv12(&bytes, format)?);
+			let picture = match self.read_back(&sample, format) {
+				Some(picture) => picture,
+				None => crop_nv12(&sample_bytes(&sample)?, format)?,
+			};
+			(self.sink)(picture);
+		}
+	}
+}
+
+/// Decoded pictures come back through one reused staging texture. Media Foundation's own
+/// read-back makes a new one and an extra copy for every picture, which took most of the time
+/// between a picture's arrival and its display.
+struct ReadBack {
+	context: ID3D11DeviceContext,
+	staging: ID3D11Texture2D,
+	size: (u32, u32),
+}
+
+impl ReadBack {
+	fn new(device: &ID3D11Device, (width, height): (u32, u32)) -> windows::core::Result<Self> {
+		let mut staging = None;
+		// SAFETY: A fully initialized descriptor; the device returns owned objects.
+		unsafe {
+			device.CreateTexture2D(
+				&D3D11_TEXTURE2D_DESC {
+					Width: width,
+					Height: height,
+					MipLevels: 1,
+					ArraySize: 1,
+					Format: DXGI_FORMAT_NV12,
+					SampleDesc: DXGI_SAMPLE_DESC {
+						Count: 1,
+						Quality: 0,
+					},
+					Usage: D3D11_USAGE_STAGING,
+					BindFlags: 0,
+					CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+					MiscFlags: 0,
+				},
+				None,
+				Some(&mut staging),
+			)?;
+			Ok(Self {
+				context: device.GetImmediateContext()?,
+				staging: staging.ok_or_else(windows::core::Error::empty)?,
+				size: (width, height),
+			})
 		}
 	}
 }

@@ -9,6 +9,8 @@
 //! session, counter) authenticated as AAD, ChaCha20-Poly1305 with one key per direction from
 //! the X25519 secret, and a 64-packet replay window. Unverified against real NATs.
 mod host;
+#[cfg(all(test, target_os = "windows"))]
+mod latency;
 mod playback;
 mod upnp;
 mod viewer;
@@ -1208,6 +1210,7 @@ mod tests {
 					permission: Some(Permission::Keyboard),
 					paused: true,
 					audio: false,
+					dpi: None,
 				},
 				&handle,
 				|| {},
@@ -1267,6 +1270,7 @@ mod tests {
 					permission: Some(Permission::Full),
 					paused: false,
 					audio: false,
+					dpi: None,
 				},
 				&handle,
 				|| {},

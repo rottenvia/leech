@@ -115,6 +115,8 @@ struct Flags {
 	pending: Arc<AtomicBool>,
 	next_frame: Instant,
 	interval: Duration,
+	/// Shortest time between two pictures from Windows, whose own is about 16 ms.
+	gap: Option<Duration>,
 	/// Shared with the encoder: send GPU pictures while set.
 	gpu: Arc<AtomicBool>,
 	/// GPU pictures have no pixels for the encoder thread to preview, so capture publishes it.
@@ -999,6 +1001,8 @@ impl Capture {
 			pending,
 			next_frame: Instant::now(),
 			interval: Duration::from_secs_f64(1.0 / f64::from(settings.fps)),
+			// Remote control: whoever steers waits on every picture.
+			gap: (settings.fps > 60).then_some(Duration::from_millis(4)),
 			gpu,
 			preview,
 			next_preview: Instant::now(),
@@ -1141,7 +1145,14 @@ where
 			DrawBorderSettings::Default
 		},
 		SecondaryWindowSettings::Default,
-		MinimumUpdateIntervalSettings::Default,
+		match flags.gap {
+			Some(gap)
+				if GraphicsCaptureApi::is_minimum_update_interval_supported().unwrap_or(false) =>
+			{
+				MinimumUpdateIntervalSettings::Custom(gap)
+			}
+			_ => MinimumUpdateIntervalSettings::Default,
+		},
 		DirtyRegionSettings::Default,
 		ColorFormat::Bgra8,
 		flags,
@@ -1200,6 +1211,7 @@ mod tests {
 			pending: pending.clone(),
 			next_frame: Instant::now(),
 			interval: Duration::from_millis(16),
+			gap: None,
 			gpu: Arc::new(AtomicBool::new(true)),
 			preview: Arc::new(Mutex::new(None)),
 			next_preview: Instant::now(),
