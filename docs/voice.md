@@ -137,6 +137,15 @@ Mute/deafen, saved input/output selection and focused V push-to-talk are impleme
 
 One-to-one DM calls accept only their expected peer. Group DM and server calls support up to 64 total participants, with independent bounded decoder/jitter state and mixed mono playback. Only DAVE version 1 is accepted; encryption downgrades and group identities outside the authenticated participant roster fail closed. Stage channels and recording are unsupported. Outgoing screen sharing and macOS camera support is described below. Voice WebSocket resumption has a finite retry budget; after that the call reconnects as described under Call lifecycle. Voice credentials, ephemeral DAVE identities and audio stay in bounded session memory. The displayed privacy code applies to the current group epoch; identities are not remembered across calls. Comparing codes does not establish long-term identity verification or text-message encryption.
 
+Discord's voice endpoint is bounded to 256 bytes after trimming. Since December 2026 Discord
+routes calls with a path (`seas.discord.media:443/<route>`); before, it sent a bare
+`host:port`, and Leech 0.1.25 and older refuse the routed form ("Invalid Discord voice
+endpoint", every call stuck reconnecting). The transport now accepts bare authorities, `wss://`
+URLs and scheme-relative ones, keeps the path and adds protocol version 8. The host must stay
+under `discord.media`; other schemes, user information, queries, fragments, backslashes and
+whitespace or control characters are refused, and the journal notes the refused endpoint's
+shape with letters and digits masked. Ported from upstream Serein (ViceVerse-cz/Serein#1361).
+
 ## Group DM calls
 
 Connected one-to-one and group DM stages also show recipients who have not joined,

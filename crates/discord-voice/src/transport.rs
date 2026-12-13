@@ -60,21 +60,56 @@ fn negotiation_timeout(
 	}
 }
 
+/// The voice WebSocket for Discord's `endpoint`. Since December 2026 Discord routes calls with a
+/// path (`host:443/<route>`), which must be kept; before, it sent a bare `host:port`.
 fn endpoint(raw: &str) -> Result<String, &'static str> {
-	if raw.len() > 256
-		|| raw.contains('/')
+	let url = parse_endpoint(raw);
+	if url.is_err() {
+		// Digits and letters masked: the shape tells a format change apart, without the route.
+		let shape: String = raw
+			.chars()
+			.take(96)
+			.map(|c| match c {
+				'0'..='9' => '0',
+				c if c.is_alphabetic() => 'a',
+				c => c,
+			})
+			.collect();
+		client_core::journal::note("voice", format!("voice endpoint refused: {shape}"));
+	}
+	url
+}
+fn parse_endpoint(raw: &str) -> Result<String, &'static str> {
+	let raw = raw.trim();
+	if raw.is_empty()
+		|| raw.len() > 256
+		|| raw
+			.bytes()
+			.any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
 		|| raw.contains('@')
 		|| raw.contains('?')
 		|| raw.contains('#')
+		|| raw.contains('\\')
 	{
 		return Err("Invalid Discord voice endpoint");
 	}
-	let url = url::Url::parse(&format!("wss://{raw}/?v=8"))
-		.map_err(|_| "Invalid Discord voice endpoint")?;
+	let address = if raw.contains("://") {
+		raw.to_owned()
+	} else if raw.starts_with("//") {
+		format!("wss:{raw}")
+	} else {
+		format!("wss://{raw}")
+	};
+	let mut url = url::Url::parse(&address).map_err(|_| "Invalid Discord voice endpoint")?;
 	let host = url.host_str().ok_or("Missing Discord voice host")?;
-	if !host.ends_with(".discord.media") || url.username() != "" || url.password().is_some() {
+	if url.scheme() != "wss"
+		|| !host.ends_with(".discord.media")
+		|| url.username() != ""
+		|| url.password().is_some()
+	{
 		return Err("Voice endpoint is outside Discord media");
 	}
+	url.set_query(Some("v=8"));
 	Ok(url.into())
 }
 fn public_ip(ip: IpAddr) -> bool {
@@ -1873,16 +1908,52 @@ mod tests {
 	}
 	#[test]
 	fn validated_endpoints_discovery_and_real_opus() {
-		assert!(endpoint("voice-1.discord.media:443").is_ok());
+		for (raw, url) in [
+			(
+				"voice-1.discord.media:443",
+				"wss://voice-1.discord.media/?v=8",
+			),
+			(
+				"wss://voice-1.discord.media:443/",
+				"wss://voice-1.discord.media/?v=8",
+			),
+			(
+				"//voice-1.discord.media:443/",
+				"wss://voice-1.discord.media/?v=8",
+			),
+			(
+				"c-ams14-1a2b.discord.media:2087",
+				"wss://c-ams14-1a2b.discord.media:2087/?v=8",
+			),
+			// The routed form Discord sends since December 2026; the route must survive.
+			(
+				"seas.discord.media:443/1366761515549462609",
+				"wss://seas.discord.media/1366761515549462609?v=8",
+			),
+			(
+				"wss://voice-1.discord.media:8443/voice%2Fsession",
+				"wss://voice-1.discord.media:8443/voice%2Fsession?v=8",
+			),
+		] {
+			assert_eq!(endpoint(raw).as_deref(), Ok(url), "{raw}");
+		}
 		for bad in [
+			"",
 			"127.0.0.1",
 			"voice.discord.media.evil.test",
-			"voice.discord.media/path",
+			"evil.test/voice.discord.media",
+			"//voice.discord.media.evil.test/voice",
+			"ws://voice.discord.media/voice",
+			"https://voice.discord.media/voice",
+			"voice.dis\ncord.media/voice",
+			"voice.discord.media\\voice",
 			"token@voice.discord.media",
 			"voice.discord.media?token=x",
+			"voice.discord.media/voice#fragment",
 		] {
-			assert!(endpoint(bad).is_err());
+			assert!(endpoint(bad).is_err(), "{bad:?}");
 		}
+		assert!(endpoint(&format!("voice.discord.media/{}", "a".repeat(256))).is_err());
 		assert!(!public_ip("127.0.0.1".parse().unwrap()));
 		assert!(!public_ip("192.168.1.1".parse().unwrap()));
 		let mut reply = [0; 74];
@@ -1928,6 +1999,12 @@ mod tests {
 		use tokio::net::TcpListener;
 		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let address = listener.local_addr().unwrap();
+		// The real normalizer's path and query, with only the authority pointed at loopback.
+		let mut routed =
+			url::Url::parse(&endpoint("seas.discord.media:443/synthetic-route").unwrap()).unwrap();
+		routed.set_scheme("ws").unwrap();
+		routed.set_host(Some("127.0.0.1")).unwrap();
+		routed.set_port(Some(address.port())).unwrap();
 		let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 		let port = udp.local_addr().unwrap().port();
 		let (done_tx, done_rx) = tokio::sync::oneshot::channel();
@@ -1936,8 +2013,17 @@ mod tests {
 		let (heard_tx, heard_rx) = tokio::sync::oneshot::channel();
 		let (resumed_tx, resumed_rx) = tokio::sync::oneshot::channel();
 		let server = tokio::spawn(async move {
+			#[allow(clippy::result_large_err)] // Tungstenite fixes this callback's error type.
+			let route = |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+			    response: tokio_tungstenite::tungstenite::handshake::server::Response| {
+				assert_eq!(request.uri().path(), "/synthetic-route");
+				assert_eq!(request.uri().query(), Some("v=8"));
+				Ok(response)
+			};
 			let (tcp, _) = listener.accept().await.unwrap();
-			let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+			let mut ws = tokio_tungstenite::accept_hdr_async(tcp, route)
+				.await
+				.unwrap();
 			let identify = ws.next().await.unwrap().unwrap().into_text().unwrap();
 			let identify: Value = serde_json::from_str(&identify).unwrap();
 			assert_eq!(identify["op"], 0);
@@ -2186,7 +2272,9 @@ mod tests {
 			}
 			drop(ws);
 			let (tcp, _) = listener.accept().await.unwrap();
-			let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+			let mut ws = tokio_tungstenite::accept_hdr_async(tcp, route)
+				.await
+				.unwrap();
 			let resume: Value =
 				serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
 			assert_eq!(resume["op"], 7);
@@ -2253,7 +2341,7 @@ mod tests {
 			None,
 			move |status| status_tx.try_send(status).map_err(|_| ()),
 			Identity::generate(),
-			format!("ws://{address}"),
+			routed.into(),
 			true,
 		));
 		let pcm = timeout(Duration::from_secs(10), async {
