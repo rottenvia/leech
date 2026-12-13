@@ -144,11 +144,8 @@ impl SelfViews {
 				} else {
 					egui::WindowLevel::AlwaysOnTop
 				});
-			!ctx.show_viewport_immediate(
-				egui::ViewportId::from_hash_of(("self-view", view.id)),
-				builder,
-				|ui, _| view.ui(ui),
-			)
+			let id = egui::ViewportId::from_hash_of(("self-view", view.id));
+			crate::overlay::viewport(ctx, id, builder, |ui| view.ui(ui)) != Some(true)
 		});
 	}
 }

@@ -353,6 +353,11 @@ impl Dave {
 	pub fn alone(&self) -> bool {
 		self.announced.len() == 1
 	}
+	/// Everyone the voice server says is connected besides this device.
+	pub fn others(&self) -> Vec<u64> {
+		let others = self.announced.iter().filter(|user| **user != self.own);
+		others.copied().collect()
+	}
 	/// A sole announced member with no pending transition has nobody to negotiate with.
 	/// Discord does not always announce a transition for a fresh sole member or after
 	/// departures; waiting must not depend on it.

@@ -82,6 +82,7 @@ mod profiles;
 mod slash_builtin;
 mod slash_commands;
 mod stickers;
+pub mod stream_viewers;
 /// Synthetic global profile used exclusively by the desktop's offline command adapter.
 #[cfg(any(test, feature = "demo"))]
 pub fn synthetic_own_profile(user: &model::User) -> model::UserProfile {
@@ -92,6 +93,7 @@ pub mod dialog;
 mod join_server;
 mod keybinds;
 mod onboarding;
+pub mod overlay;
 mod polls;
 mod profile_edit;
 mod reactions;
@@ -424,6 +426,10 @@ pub struct MessagingUi {
 	pub self_views: self_view::SelfViews,
 	/// Remote control of another Leech user's PC in the call, or of this one.
 	pub remote: remote::Remote,
+	/// Who watches this device's share, over the desktop.
+	pub stream_viewers: stream_viewers::StreamViewers,
+	/// The monitors those windows of Leech's own go on; the desktop keeps them current.
+	pub monitors: overlay::Monitors,
 	/// The main window is minimized, hidden to the tray or closing: nothing in it shows.
 	pub window_hidden: bool,
 	pub voice_camera_available: bool,

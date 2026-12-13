@@ -32,6 +32,8 @@ struct Live {
 	worker: Worker,
 	task: JoinHandle<()>,
 	events: watch::Receiver<Option<Notice>>,
+	/// Who watches, from the stream's own connection.
+	viewers: watch::Receiver<Vec<model::Id>>,
 	reported: Option<Notice>,
 	/// The share's system-audio warning has been toasted.
 	warned: bool,
@@ -132,6 +134,27 @@ impl Screen {
 		ui.screen.preview = None;
 		ui.screen.capture_status = None;
 		self.show_state(state, ui);
+		// `--demo-viewers`: everyone else in the call watches a share of this device's. The
+		// first one comes a little later and goes again.
+		#[cfg(feature = "demo")]
+		if std::env::args().any(|arg| arg == "--demo-viewers")
+			&& let Some(channel) = state.voice.active.as_ref().map(|call| call.channel)
+		{
+			ui.screen.live = true;
+			let own = state.user.as_ref().map(|user| user.id);
+			let mut watching = state
+				.voice
+				.roster
+				.iter()
+				.filter(|entry| entry.channel == channel)
+				.map(|entry| entry.participant.user)
+				.filter(|user| Some(*user) != own)
+				.collect::<Vec<_>>();
+			if !(5.0..12.0).contains(&ui::remote::clock()) && !watching.is_empty() {
+				watching.remove(0);
+			}
+			ui.stream_viewers.watching = watching;
+		}
 	}
 
 	pub fn poll(
@@ -206,6 +229,9 @@ impl Screen {
 				ui.toasts.push(ui::design::Level::Warning, warning);
 			}
 			ui.screen.capture_status = live.worker.capture_status().or(warning);
+			if live.viewers.has_changed().unwrap_or(false) {
+				ui.stream_viewers.watching = live.viewers.borrow_and_update().clone();
+			}
 			if notice.is_some() && notice != live.reported {
 				live.reported = notice;
 				let id = live.id;
@@ -223,6 +249,7 @@ impl Screen {
 		} else {
 			ui.screen.preview = None;
 			ui.screen.capture_status = None;
+			ui.stream_viewers.watching.clear();
 		}
 		self.show_state(state, ui);
 	}
@@ -316,6 +343,7 @@ impl Screen {
 		let wake = ctx.clone();
 		let (worker, video) = Worker::start(settings, move || wake.request_repaint())?;
 		let (send, events) = watch::channel(None);
+		let (viewers_send, viewers) = watch::channel(Vec::new());
 		let wake = ctx.clone();
 		let task = runtime.spawn(async move {
 			let (status_send, status_wake) = (send.clone(), wake.clone());
@@ -328,6 +356,11 @@ impl Screen {
 					}
 					// Alone in the call the share is already live; nobody is watching yet.
 					Status::WaitingForPeer | Status::Ready { .. } => Notice::Live,
+					Status::Viewers(users) => {
+						viewers_send.send_replace(users.into_iter().map(model::Id).collect());
+						status_wake.request_repaint();
+						return Ok(());
+					}
 					Status::RemoteAudio | Status::Speaking(_) | Status::CameraAvailable(_) => {
 						return Ok(());
 					}
@@ -349,6 +382,7 @@ impl Screen {
 			worker,
 			task,
 			events,
+			viewers,
 			reported: None,
 			warned: false,
 		});

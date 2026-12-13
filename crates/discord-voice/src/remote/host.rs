@@ -17,6 +17,8 @@ pub struct HostConfig {
 	pub permission: Option<Permission>,
 	pub paused: bool,
 	pub audio: bool,
+	/// Counts per inch of this PC's own mouse, for the viewer to match its own to.
+	pub dpi: Option<u16>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -25,12 +27,19 @@ pub struct HostStatus {
 	pub ended: Option<End>,
 	pub rtt_ms: u32,
 	pub kbps: u32,
+	/// The viewer is in another window and controls nothing for now.
+	pub away: bool,
 	/// The administrator helper replays the input (from the moment it is handed over).
 	pub admin: bool,
 }
 
 const START_BITRATE: u32 = 8_000_000;
 const MIN_BITRATE: u32 = 1_000_000;
+/// Pictures per second at first, and once the viewer says it keeps up, when this display shows
+/// more than [`FAST_DISPLAY`] itself.
+const PACE: u32 = 60;
+const FAST_PACE: u32 = 120;
+const FAST_DISPLAY: u32 = 90;
 const AUDIO_BITRATE: i32 = 96_000;
 /// 20 ms of 48 kHz stereo.
 const AUDIO_FRAME: usize = 960 * 2;
@@ -66,6 +75,7 @@ pub struct Host {
 	inject: mpsc::WeakSender<Command>,
 	/// The administrator helper runs; the input thread clears it when it is gone.
 	admin: Arc<AtomicBool>,
+	away: Arc<AtomicBool>,
 }
 
 /// The host taking its PC back while a key is held: the controller's input is ignored and
@@ -105,7 +115,15 @@ impl Host {
 		let kbps = Arc::new(AtomicU32::new(0));
 		let hand = Hand(Arc::new(watch::channel(false).0));
 		let admin = Arc::new(AtomicBool::new(false));
-		match launch(&mut link, config, kbps.clone(), &hand, admin.clone()) {
+		let away = Arc::new(AtomicBool::new(false));
+		match launch(
+			&mut link,
+			config,
+			kbps.clone(),
+			&hand,
+			admin.clone(),
+			away.clone(),
+		) {
 			Ok((config, inject)) => Ok(Self {
 				link,
 				config,
@@ -113,6 +131,7 @@ impl Host {
 				hand,
 				inject,
 				admin,
+				away,
 			}),
 			Err(error) => {
 				shared.finish(End::Failed(error), Some(wire::BYE_FAILED));
@@ -136,6 +155,7 @@ impl Host {
 			ended: shared.ended(),
 			rtt_ms: shared.rtt(),
 			kbps: self.kbps.load(Ordering::Relaxed),
+			away: self.away.load(Ordering::Relaxed),
 			admin: self.admin.load(Ordering::Relaxed),
 		}
 	}
@@ -180,6 +200,7 @@ fn launch(
 	kbps: Arc<AtomicU32>,
 	hand: &Hand,
 	admin: Arc<AtomicBool>,
+	away: Arc<AtomicBool>,
 ) -> Result<(watch::Sender<HostConfig>, mpsc::WeakSender<Command>), &'static str> {
 	let shared = link.shared.clone();
 	let mut inbox = link
@@ -201,14 +222,19 @@ fn launch(
 		source: display.source(),
 		width: stream.0,
 		height: stream.1,
-		fps: 60,
+		fps: FAST_PACE,
 		cursor: false,
 		audio: true,
 	};
 	let (worker, mut video) = Worker::start(settings, || {})?;
 	// No call encryption gates this capture; the link is already secure.
 	video.ready.store(true, Ordering::Release);
-	let max_bitrate = settings.bit_rate();
+	video.pace.store(PACE, Ordering::Release);
+	let max_bitrate = Settings {
+		fps: PACE,
+		..settings
+	}
+	.bit_rate();
 	video
 		.bitrate
 		.store(START_BITRATE.min(max_bitrate), Ordering::Release);
@@ -238,6 +264,12 @@ fn launch(
 		keyframe: video.keyframe,
 		bitrate: video.bitrate,
 		max_bitrate,
+		pace: video.pace,
+		fast: display
+			.refresh()
+			.is_some_and(|hertz| hertz >= FAST_DISPLAY)
+			.then(|| settings.bit_rate()),
+		away,
 		audio,
 		display,
 		screen,
@@ -318,6 +350,10 @@ struct Control {
 	keyframe: Arc<AtomicBool>,
 	bitrate: Arc<AtomicU32>,
 	max_bitrate: u32,
+	pace: Arc<AtomicU32>,
+	/// The bit rate for [`FAST_PACE`], until it was tried.
+	fast: Option<u32>,
+	away: Arc<AtomicBool>,
 	audio: Arc<AtomicBool>,
 	display: Display,
 	screen: (u32, u32),
@@ -397,7 +433,7 @@ impl Control {
 
 	fn allowed(&self) -> (bool, bool) {
 		match (
-			self.config.paused || *self.taken.borrow(),
+			self.config.paused || *self.taken.borrow() || self.away.load(Ordering::Relaxed),
 			self.config.permission,
 		) {
 			(false, Some(permission)) => (permission.keyboard(), permission.mouse()),
@@ -434,6 +470,22 @@ impl Control {
 						Command::Sync(held.keys, held.buttons, keyboard, mouse),
 						false,
 					);
+				}
+			}
+			wire::VIEW => {
+				let Some(flags) = wire::Reader(payload).u8() else {
+					return;
+				};
+				let away = flags & wire::VIEW_AWAY != 0;
+				if self.away.swap(away, Ordering::Relaxed) != away {
+					self.command(Command::ReleaseAll, true);
+					self.shared.wake();
+				}
+				if flags & wire::VIEW_FAST == 0 {
+					self.pace.fetch_min(PACE, Ordering::AcqRel);
+				} else if let Some(bitrate) = self.fast.take() {
+					self.max_bitrate = bitrate;
+					self.pace.store(FAST_PACE, Ordering::Release);
 				}
 			}
 			wire::KEYFRAME => {
@@ -504,6 +556,8 @@ impl Control {
 		};
 		self.report = 0;
 		self.shared.send(wire::STATE, &state.encode()).await;
+		let dpi = self.config.dpi.unwrap_or(0);
+		self.shared.send(wire::MOUSE, &dpi.to_le_bytes()).await;
 	}
 }
 
@@ -625,6 +679,13 @@ impl Display {
 		SourceId::Display(self.0 as u64)
 	}
 
+	/// Pictures per second the display shows.
+	fn refresh(&self) -> Option<u32> {
+		windows_capture::monitor::Monitor::from_raw_hmonitor(self.0 as *mut _)
+			.refresh_rate()
+			.ok()
+	}
+
 	/// Current mode in physical pixels.
 	fn size(&self) -> Option<(u32, u32)> {
 		let monitor = windows_capture::monitor::Monitor::from_raw_hmonitor(self.0 as *mut _);
@@ -643,6 +704,9 @@ impl Display {
 	}
 	fn source(&self) -> SourceId {
 		SourceId::SystemPicker
+	}
+	fn refresh(&self) -> Option<u32> {
+		None
 	}
 	fn size(&self) -> Option<(u32, u32)> {
 		None

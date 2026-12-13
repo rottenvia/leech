@@ -3,12 +3,16 @@
 //! The call bar button offers **Access**: ask someone in the call to control their PC. They
 //! see a notification of their own with a 15 second countdown, answer in Leech, and choose
 //! keyboard, mouse or both, whether their PC's sound goes along, and one pause key. The one
-//! in control then sees the other screen fullscreen over Leech, like a watched screen share.
-//! Holding Escape gives them Leech back without pausing anyone (a tap goes to the other PC);
-//! the screen stays in the call, and a double-click on it takes control again. A left click
-//! on the button ends control on either side; a right click holds the keys and, for the one
-//! controlled, what the other may do. Holding the take-over key gives the one controlled
-//! their own mouse and keyboard back for as long as it is held.
+//! in control only sees the request until then; the other screen grows out of it to
+//! fullscreen over Leech. Switching to another window (Alt+Tab, the Windows key) pauses their
+//! control until they come back, and holding Escape gives them Leech back the same way (a tap
+//! goes to the other PC): the screen stays in the call, and a double-click on it takes control
+//! again. A left click on the button ends control on either side; a right click holds the keys,
+//! the mouse and, for the one controlled, what the other may do. Holding the take-over key
+//! gives the one controlled their own mouse and keyboard back for as long as it is held.
+//!
+//! Both sides can say how many counts per inch their mouse sends. The controller's motion is
+//! then scaled to the other mouse's, so a game there turns as far as it does for its owner.
 //!
 //! The answer says that the controller gets this PC's mouse and keyboard in every app; accepting
 //! acknowledges it. Programs running as administrator are included unless "Admin apps too" is
@@ -16,13 +20,68 @@
 //!
 //! The interface only draws; the desktop signals, connects, captures, injects and fills in
 //! [`Phase`] as the session moves on.
-use crate::{design, dialog, icons::Icon};
+use crate::{design, dialog, icons::Icon, overlay};
 use model::Id;
+use std::{ops::RangeInclusive, sync::LazyLock, time::Instant};
 
 /// How long the notification waits before it declines by itself.
 pub const NOTICE_SECS: f64 = 15.0;
 /// How long the one who asked waits for an answer, the setup included.
 pub const ANSWER_SECS: f64 = 60.0;
+/// Control opens without the other screen's first picture after this long.
+const PICTURE_SECS: f64 = 1.5;
+/// How long the other screen takes to grow to fullscreen.
+const GROW_SECS: f64 = 0.45;
+pub(crate) const OPENING_TITLE: &str = "Leech remote control";
+
+/// Seconds on a clock that also runs while nothing is drawn. egui's own stands still while the
+/// main window is hidden, and a request that came in then would look long expired.
+pub fn clock() -> f64 {
+	static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+	START.elapsed().as_secs_f64()
+}
+
+/// This PC's mouse, as remote control uses it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Mouse {
+	/// Counts per inch, as this person set it.
+	pub dpi: Option<u16>,
+	/// The same as the mouse itself says, where it can be asked.
+	pub found: Option<u16>,
+	/// How fast it moves the other PC's mouse, in percent.
+	pub speed: u16,
+}
+
+impl Default for Mouse {
+	fn default() -> Self {
+		Self {
+			dpi: None,
+			found: None,
+			speed: 100,
+		}
+	}
+}
+
+impl Mouse {
+	pub const DPI: RangeInclusive<u16> = 50..=32_000;
+	pub const SPEED: RangeInclusive<u16> = 25..=400;
+
+	pub fn counts(&self) -> Option<u16> {
+		self.dpi.or(self.found)
+	}
+
+	/// What one count of this mouse is worth on a PC whose own mouse sends `theirs` per inch:
+	/// the same hand movement then means as many counts there as its owner's.
+	pub fn scale(&self, theirs: Option<u16>) -> f32 {
+		let matched = match (self.counts(), theirs) {
+			(Some(own), Some(theirs)) if own > 0 && theirs > 0 => {
+				f32::from(theirs) / f32::from(own)
+			}
+			_ => 1.0,
+		};
+		matched * f32::from(self.speed) / 100.0
+	}
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Permission {
@@ -177,12 +236,33 @@ pub struct Viewing {
 	pointer: Option<(f32, f32)>,
 	/// Filling the window, focused and allowed to steer: the keyboard goes there too.
 	pub capturing: bool,
+	/// The desktop reads the mouse itself while steering; this side leaves the pointer alone.
+	pub direct: bool,
+	/// Where the other screen shows in the window, in its physical pixels, while steering.
+	pub area: egui::Rect,
+	/// Counts per inch of the mouse on the other PC, once it says.
+	pub dpi: Option<u16>,
+	/// What one count of this PC's mouse is worth there ([`Mouse::scale`]).
+	pub scale: f32,
+	/// The other screen is on its way to fullscreen.
+	opening: Option<Opening>,
+	/// It filled the window once: from then on the call shows it too.
+	pub shown: bool,
 	/// When the session began, for the waiting dialog's seconds.
 	since: f64,
 	/// When control last went fullscreen, for the hint that fades out.
 	full_since: f64,
-	/// The call stage enlarged this screen once.
-	staged: bool,
+}
+
+/// The other screen growing to fullscreen, in a window of its own over the desktop.
+struct Opening {
+	/// Where in the main window it starts; `None` is the dialog's place.
+	from: Option<egui::Rect>,
+	asked: f64,
+	/// When the first picture of it was up.
+	since: Option<f64>,
+	/// When it covered everything and the main window began to fill the screen underneath.
+	landed: Option<f64>,
 }
 
 impl Viewing {
@@ -206,14 +286,37 @@ impl Viewing {
 			held: Vec::new(),
 			pointer: None,
 			capturing: false,
-			since: f64::NAN,
+			direct: false,
+			area: egui::Rect::NOTHING,
+			dpi: None,
+			scale: 1.0,
+			opening: None,
+			shown: false,
+			since: clock(),
 			full_since: f64::NAN,
-			staged: false,
 		}
 	}
 
+	/// Takes control: the other screen grows to fullscreen from `from` in the main window, or
+	/// from the request dialog.
+	pub fn open(&mut self, from: Option<egui::Rect>) {
+		if !self.full && self.opening.is_none() {
+			self.opening = Some(Opening {
+				from,
+				asked: clock(),
+				since: None,
+				landed: None,
+			});
+		}
+	}
+
+	/// On its way to fullscreen.
+	pub fn opening(&self) -> bool {
+		self.opening.is_some()
+	}
+
 	/// Not steering: nothing is captured and every button held there goes up.
-	fn release(&mut self) {
+	pub fn release(&mut self) {
 		self.capturing = false;
 		for button in std::mem::take(&mut self.held) {
 			self.inputs.push(MouseInput::Button {
@@ -258,6 +361,8 @@ pub enum Phase {
 		name: String,
 		grant: Grant,
 		connected: bool,
+		/// The controller is in another window of their own PC and controls nothing for now.
+		away: bool,
 	},
 	Viewing(Box<Viewing>),
 }
@@ -286,6 +391,7 @@ pub struct Remote {
 	pub keys: Keys,
 	/// The keys changed and should be saved.
 	pub keys_changed: bool,
+	pub mouse: Mouse,
 	/// A key is being bound; the desktop's keyboard hook answers through [`Remote::bound`].
 	pub binding: Option<Bind>,
 	/// A key pressed in Leech while binding, as (scan code, extended), for the desktop to
@@ -309,9 +415,46 @@ impl Remote {
 		!matches!(self.phase, Phase::Idle)
 	}
 
-	/// A window of its own is up: the notification.
+	/// A window of its own is up: the notification, or the other screen growing.
 	pub fn shows_windows(&self) -> bool {
-		matches!(self.phase, Phase::Incoming { opened: false, .. })
+		match &self.phase {
+			Phase::Incoming { opened, .. } => !opened,
+			Phase::Viewing(viewing) => viewing.opening(),
+			_ => false,
+		}
+	}
+
+	/// Gives up on a request nobody answered in time, on either side, and says so. The
+	/// desktop's logic calls this, which also runs while the window is hidden.
+	pub fn expire(&mut self) -> Option<String> {
+		let now = clock();
+		let (request, text) = match &self.phase {
+			Phase::Waiting {
+				name,
+				since,
+				connecting: false,
+				..
+			} if now - since > ANSWER_SECS => (
+				Request::Cancel,
+				format!("{name} did not answer the remote control request"),
+			),
+			Phase::Incoming {
+				name,
+				since,
+				opened: false,
+				..
+			} if now - since > NOTICE_SECS => (
+				Request::Answer(false),
+				format!("Remote control from {name} declined: no answer in 15 seconds"),
+			),
+			Phase::Incoming { name, since, .. } if now - since > ANSWER_SECS => (
+				Request::Answer(false),
+				format!("{name}'s request for remote control ran out"),
+			),
+			_ => return None,
+		};
+		self.end(request);
+		Some(text)
 	}
 
 	/// The hook caught a key for the binding in progress.
@@ -346,7 +489,7 @@ impl Remote {
 	/// Whose screen this device shows in the call while it controls one.
 	pub(crate) fn viewing_peer(&self) -> Option<Id> {
 		match &self.phase {
-			Phase::Viewing(viewing) => Some(viewing.peer),
+			Phase::Viewing(viewing) if viewing.shown => Some(viewing.peer),
 			_ => None,
 		}
 	}
@@ -367,12 +510,12 @@ impl Remote {
 		Some(text)
 	}
 
-	fn ask(&mut self, peer: Id, name: String, now: f64) {
+	fn ask(&mut self, peer: Id, name: String) {
 		self.requests.push(Request::Ask(peer));
 		self.phase = Phase::Waiting {
 			peer,
 			name,
-			since: now,
+			since: clock(),
 			connecting: false,
 		};
 		self.menu = Menu::None;
@@ -402,7 +545,7 @@ impl crate::MessagingUi {
 	pub(crate) fn remote_control(&mut self, ui: &mut egui::Ui, state: &client_core::State) {
 		let peers = state.remote_peers();
 		let colors = design::palette(ui);
-		let now = ui.input(|input| input.time);
+		let now = clock();
 		let response = {
 			let remote = &mut self.remote;
 			let pending = match &remote.phase {
@@ -429,10 +572,10 @@ impl crate::MessagingUi {
 					Some(colors.accent),
 					0.5 + 0.5 * (now * std::f64::consts::TAU / 1.6).sin() as f32,
 				),
-				Phase::Hosting { grant, .. } => (
+				Phase::Hosting { grant, away, .. } => (
 					"End remote control",
 					"End control · right-click to pause or change access",
-					Some(if grant.paused {
+					Some(if grant.paused || *away {
 						colors.warning
 					} else {
 						colors.accent
@@ -554,9 +697,9 @@ impl crate::MessagingUi {
 				.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
 				.open_bool(&mut open)
 				.show(|ui| match menu {
-					Menu::Access => self.remote_access_menu(ui, state, &peers, now),
-					Menu::Who => self.remote_who_menu(ui, state, &peers, now),
-					Menu::Manage => self.remote_manage_menu(ui),
+					Menu::Access => self.remote_access_menu(ui, state, &peers),
+					Menu::Who => self.remote_who_menu(ui, state, &peers),
+					Menu::Manage => design::window_menu(ui, |ui| self.remote_manage_menu(ui)),
 					Menu::None => {}
 				});
 			if !open && self.remote.menu == menu {
@@ -579,13 +722,7 @@ impl crate::MessagingUi {
 
 	/// Left click: only Access. With one other person it asks them at once; with more, whose
 	/// PC comes next, in a menu of its own.
-	fn remote_access_menu(
-		&mut self,
-		ui: &mut egui::Ui,
-		state: &client_core::State,
-		peers: &[Id],
-		now: f64,
-	) {
+	fn remote_access_menu(&mut self, ui: &mut egui::Ui, state: &client_core::State, peers: &[Id]) {
 		let detail = match peers {
 			[peer] => format!("Ask to control {}'s PC", peer_name(state, *peer)),
 			_ => "Ask to control someone's PC".to_owned(),
@@ -603,20 +740,14 @@ impl crate::MessagingUi {
 		ui.set_width((text + 72.0).clamp(272.0, 380.0));
 		if access_row(ui, &detail).clicked() {
 			match peers {
-				[peer] => self.remote.ask(*peer, peer_name(state, *peer), now),
+				[peer] => self.remote.ask(*peer, peer_name(state, *peer)),
 				_ => self.remote.menu = Menu::Who,
 			}
 		}
 	}
 
 	/// Whose PC: everyone else in the call, by avatar and name.
-	fn remote_who_menu(
-		&mut self,
-		ui: &mut egui::Ui,
-		state: &client_core::State,
-		peers: &[Id],
-		now: f64,
-	) {
+	fn remote_who_menu(&mut self, ui: &mut egui::Ui, state: &client_core::State, peers: &[Id]) {
 		ui.set_width(248.0);
 		let colors = design::palette(ui);
 		menu_heading(ui, "Access · whose PC?", None, &colors);
@@ -624,7 +755,7 @@ impl crate::MessagingUi {
 			let name = peer_name(state, peer);
 			let user = state_user(state, peer);
 			if person_row(ui, &mut self.avatars, user, state.demo, &name).clicked() {
-				self.remote.ask(peer, name, now);
+				self.remote.ask(peer, name);
 			}
 		}
 	}
@@ -632,7 +763,7 @@ impl crate::MessagingUi {
 	/// Right click: for the one controlled, pause and what the other may do; for the
 	/// controller, taking control again; for everyone, the keys.
 	fn remote_manage_menu(&mut self, ui: &mut egui::Ui) {
-		ui.set_width(292.0);
+		ui.set_width(316.0);
 		let (hosting, viewing) = (
 			matches!(self.remote.phase, Phase::Hosting { .. }),
 			matches!(self.remote.phase, Phase::Viewing(_)),
@@ -680,6 +811,28 @@ impl crate::MessagingUi {
 		{
 			remote.keys_changed = true;
 		}
+		menu_heading(ui, "Mouse", None, &colors);
+		let theirs = match &remote.phase {
+			Phase::Viewing(viewing) => Some((viewing.name.as_str(), viewing.dpi)),
+			_ => None,
+		};
+		let detail = match (theirs, remote.mouse.counts()) {
+			(Some((name, Some(theirs))), Some(_)) => format!("Matched to {name}'s {theirs} DPI"),
+			(Some((name, None)), _) => format!("{name} has not set theirs"),
+			_ => "Matches your aim to the other PC".to_owned(),
+		};
+		egui::Frame::new()
+			.inner_margin(egui::Margin::symmetric(10, 2))
+			.show(ui, |ui| mouse_dpi(ui, &mut remote.mouse, &detail));
+		if !hosting {
+			design::menu_slider(
+				ui,
+				"Mouse speed on their PC",
+				&mut remote.mouse.speed,
+				Mouse::SPEED,
+				"%",
+			);
+		}
 		if matches!(remote.phase, Phase::Hosting { .. } | Phase::Viewing(_)) {
 			ui.add_space(4.0);
 			ui.horizontal(|ui| {
@@ -706,12 +859,16 @@ impl crate::MessagingUi {
 			.as_ref()
 			.map(|key| key.name.clone());
 		let remote = &mut self.remote;
-		let Phase::Hosting { name, grant, .. } = &mut remote.phase else {
+		let Phase::Hosting {
+			name, grant, away, ..
+		} = &mut remote.phase
+		else {
 			return;
 		};
 		let before = *grant;
 		let state = match (grant.paused, grant.permission) {
 			(true, _) => "Paused · they can only watch".to_owned(),
+			_ if *away => "Paused · they are in another window".to_owned(),
 			(false, Some(permission)) => format!(
 				"{} · {}",
 				permission.label(),
@@ -727,7 +884,7 @@ impl crate::MessagingUi {
 			ui,
 			&format!("{name} controls your PC"),
 			&state,
-			if grant.paused {
+			if grant.paused || *away {
 				colors.warning
 			} else {
 				colors.positive
@@ -832,7 +989,7 @@ impl crate::MessagingUi {
 			&& !viewing.full
 			&& design::menu_item(ui, Some(Icon::Fullscreen), "Take control", false).clicked()
 		{
-			viewing.full = true;
+			viewing.open(None);
 			self.remote.menu = Menu::None;
 		}
 	}
@@ -840,44 +997,90 @@ impl crate::MessagingUi {
 	/// The dialogs in the main window, the notification, and the controlled screen's
 	/// fullscreen state.
 	pub fn show_remote(&mut self, ctx: &egui::Context, state: &client_core::State) {
-		let now = ctx.input(|input| input.time);
-		if let Phase::Waiting {
-			name,
-			since,
-			connecting: false,
-			..
-		} = &self.remote.phase
-			&& now - since > ANSWER_SECS
+		if let Phase::Viewing(viewing) = &mut self.remote.phase
+			&& !viewing.full
 		{
-			let name = name.clone();
-			self.remote.end(Request::Cancel);
-			self.toasts.push(
-				design::Level::Info,
-				format!("{name} did not answer the remote control request"),
-			);
+			viewing.release();
+			viewing.full_since = f64::NAN;
 		}
-		if matches!(self.remote.phase, Phase::Waiting { .. }) {
-			ctx.request_repaint_after(std::time::Duration::from_millis(500));
-		}
-		if let Phase::Viewing(viewing) = &mut self.remote.phase {
-			if viewing.since.is_nan() {
-				viewing.since = now;
-			}
-			if !viewing.staged {
-				viewing.staged = true;
-				self.voice_focus = Some(crate::voice::StageFocus::Remote(viewing.peer));
-			}
-			if !viewing.full {
-				viewing.release();
-				viewing.full_since = f64::NAN;
-			}
-		}
+		self.show_remote_opening(ctx);
 		self.sync_remote_fullscreen(ctx);
 		self.remote_notification(ctx, state);
 		if self.window_hidden || !self.remote.dialog {
 			return;
 		}
 		self.remote_dialog(ctx, state);
+	}
+
+	/// Control begins: the other screen grows out of the dialog (or its tile) over a darkening
+	/// desktop, in a see-through window of its own. Once that covers everything, the main
+	/// window goes fullscreen underneath and takes over: its own jump never shows.
+	fn show_remote_opening(&mut self, ctx: &egui::Context) {
+		let monitor = self.monitors.current;
+		let windowed = self.remote.windowed;
+		let Phase::Viewing(viewing) = &mut self.remote.phase else {
+			return;
+		};
+		let Some(mut opening) = viewing.opening.take() else {
+			return;
+		};
+		let now = clock();
+		if viewing.texture.is_none()
+			&& opening.since.is_none()
+			&& now - opening.asked < PICTURE_SECS
+		{
+			viewing.opening = Some(opening);
+			ctx.request_repaint_after(std::time::Duration::from_millis(50));
+			return;
+		}
+		let (window, fullscreen) = ctx.input(|input| {
+			let viewport = input.viewport();
+			(viewport.inner_rect, viewport.fullscreen == Some(true))
+		});
+		let whole = egui::Rect::from_min_size(egui::Pos2::ZERO, monitor.size());
+		let from = *opening.from.get_or_insert_with(|| {
+			egui::Rect::from_center_size(ctx.content_rect().center(), egui::vec2(400.0, 225.0))
+		});
+		// Where that is on the monitor. A window just restored may not know its place yet.
+		let from = window
+			.map(|window| from.translate(window.min - monitor.min))
+			.filter(|from| whole.intersects(*from))
+			.unwrap_or_else(|| egui::Rect::from_center_size(whole.center(), from.size()));
+		let time = opening
+			.since
+			.map_or(0.0, |since| ((now - since) / GROW_SECS).clamp(0.0, 1.0)) as f32;
+		if time >= 1.0 {
+			viewing.full = true;
+			let landed = now - *opening.landed.get_or_insert(now);
+			// A few frames of the filled window, so nothing blinks when this one goes.
+			if landed > 1.5 || landed > 0.15 && (fullscreen || windowed) {
+				viewing.shown = true;
+				self.voice_focus = Some(crate::voice::StageFocus::Remote(viewing.peer));
+				return;
+			}
+		}
+		let grown = egui::emath::easing::cubic_in_out(time);
+		let rect = egui::Rect::from_min_max(
+			from.min.lerp(whole.min, grown),
+			from.max.lerp(whole.max, grown),
+		);
+		let drawn = overlay::window(ctx, OPENING_TITLE, monitor, |ui| {
+			ui.painter().rect_filled(
+				ui.max_rect(),
+				0,
+				egui::Color32::from_black_alpha((255.0 * grown).round() as u8),
+			);
+			ui.set_opacity((time * 6.0).min(1.0));
+			paint_screen(ui, viewing, rect, (14.0 * (1.0 - grown)) as u8);
+		});
+		// The clock starts with the first picture on screen: making the window takes a moment.
+		if opening.since.is_some() {
+			self.remote.dialog = false;
+		} else if drawn.is_some() {
+			opening.since = Some(clock());
+		}
+		viewing.opening = Some(opening);
+		ctx.request_repaint();
 	}
 
 	/// Fills the window while the controlled screen is fullscreen, and gives the window, its
@@ -896,8 +1099,8 @@ impl crate::MessagingUi {
 				self.remote.fullscreen_from = Some(was);
 				if !self.remote.windowed {
 					self.voice_fullscreen_request = Some(true);
+					ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
 				}
-				ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
 			}
 			(false, Some(was)) => {
 				self.remote.fullscreen_from = None;
@@ -968,7 +1171,7 @@ impl crate::MessagingUi {
 	}
 
 	fn remote_dialog(&mut self, ctx: &egui::Context, state: &client_core::State) {
-		let now = ctx.input(|input| input.time);
+		let now = clock();
 		let remote = &mut self.remote;
 		let waiting = match &remote.phase {
 			Phase::Waiting {
@@ -985,7 +1188,7 @@ impl crate::MessagingUi {
 					Wait::Asking
 				},
 			)),
-			Phase::Viewing(viewing) if !viewing.started => Some((
+			Phase::Viewing(viewing) if !viewing.full => Some((
 				viewing.name.clone(),
 				now - viewing.since,
 				if viewing.connected {
@@ -1001,7 +1204,14 @@ impl crate::MessagingUi {
 			let response = dialog::Dialog::new("remote-waiting", "Asking for access")
 				.width(400.0)
 				.show(ctx, |body| {
-					body.content(|ui| waiting_scene(ui, &name, elapsed, wait));
+					body.content(|ui| {
+						waiting_scene(ui, &name, elapsed, wait);
+						ui.add_space(12.0);
+						ui.separator();
+						ui.add_space(8.0);
+						let detail = format!("So your aim feels the same on {name}'s PC");
+						mouse_dpi(ui, &mut remote.mouse, &detail);
+					});
 					body.footer(|ui| {
 						cancel = dialog::action(ui, "Cancel", dialog::Action::Neutral).clicked();
 					});
@@ -1100,7 +1310,9 @@ impl crate::MessagingUi {
 					.width(460.0)
 					.show(ctx, |body| {
 						body.content(|ui| match step {
-							Step::Permission => permission_step(ui, grant, name),
+							Step::Permission => {
+								permission_step(ui, grant, &mut remote.mouse, name);
+							}
 							Step::Key => {
 								key_step(ui, remote.keys.pause.as_ref(), &mut remote.binding, name)
 							}
@@ -1152,6 +1364,7 @@ impl crate::MessagingUi {
 								name,
 								grant,
 								connected: false,
+								away: false,
 							};
 							remote.dialog = false;
 						}
@@ -1180,25 +1393,13 @@ impl crate::MessagingUi {
 			return;
 		};
 		let (peer, name, give, since) = (*peer, name.clone(), *give, *since);
-		let now = ctx.input(|input| input.time);
-		if now - since > NOTICE_SECS {
-			self.remote.end(Request::Answer(false));
-			self.toasts.push(
-				design::Level::Info,
-				format!("Remote control from {name} declined: no answer in 15 seconds"),
-			);
-			return;
-		}
+		let now = clock();
 		let size = egui::vec2(372.0, 104.0);
-		// ponytail: assumes the main window's monitor starts at the desktop origin with a
-		// 48 point taskbar below; a work-area query would place it exactly on other monitors.
-		let monitor = ctx
-			.input(|input| input.viewport().monitor_size)
-			.unwrap_or(egui::vec2(1920.0, 1080.0));
-		let position = monitor - size - egui::vec2(16.0, 16.0 + 48.0);
+		// ponytail: assumes a 48 point taskbar at the bottom; the work area would be exact.
+		let position = self.monitors.primary.max - size - egui::vec2(16.0, 16.0 + 48.0);
 		let builder = egui::ViewportBuilder::default()
 			.with_title(format!("{name} · remote control"))
-			.with_position(position.to_pos2())
+			.with_position(position)
 			.with_inner_size(size)
 			.with_resizable(false)
 			.with_transparent(true)
@@ -1208,10 +1409,11 @@ impl crate::MessagingUi {
 			.with_window_level(egui::WindowLevel::AlwaysOnTop);
 		let user = state_user(state, peer).cloned();
 		let mut clicked = None;
-		ctx.show_viewport_immediate(
+		overlay::viewport(
+			ctx,
 			egui::ViewportId::from_hash_of("remote-notification"),
 			builder,
-			|ui, _| {
+			|ui| {
 				clicked = notification_card(
 					ui,
 					&mut self.avatars,
@@ -1247,7 +1449,7 @@ impl crate::MessagingUi {
 		if !viewing.full {
 			return false;
 		}
-		let now = ctx.input(|input| input.time);
+		let now = clock();
 		if viewing.full_since.is_nan() {
 			viewing.full_since = now;
 		}
@@ -1887,7 +2089,7 @@ fn initial(name: &str) -> String {
 		.map_or_else(|| "?".to_owned(), |c| c.to_uppercase().collect())
 }
 
-fn avatar(
+pub(crate) fn avatar(
 	ui: &mut egui::Ui,
 	avatars: &mut crate::avatars::Avatars,
 	user: Option<&model::User>,
@@ -1935,7 +2137,7 @@ fn answer_card(
 			));
 			ui.label(
 				egui::RichText::new(if admin_apps.is_none() {
-					"You will see their screen fullscreen and steer it. Holding Escape gives Leech back to you; the Windows key stops."
+					"You will see their screen fullscreen and steer it. Alt+Tab takes you to your own PC, holding Escape to Leech."
 				} else {
 					"Next you choose keyboard, mouse or both, and a key that pauses them at once."
 				})
@@ -2122,7 +2324,7 @@ fn notification_card(
 }
 
 /// Step one: keyboard, mouse or both, and the sound.
-fn permission_step(ui: &mut egui::Ui, grant: &mut Grant, name: &str) {
+fn permission_step(ui: &mut egui::Ui, grant: &mut Grant, mouse: &mut Mouse, name: &str) {
 	let colors = design::palette(ui);
 	ui.label(
 		egui::RichText::new(format!("Choose what {name} can do. To change it later, pause their control, then right-click the remote control button."))
@@ -2206,6 +2408,70 @@ fn permission_step(ui: &mut egui::Ui, grant: &mut Grant, name: &str) {
 		Some("They hear what your PC plays"),
 		&mut grant.audio,
 	);
+	ui.add_space(8.0);
+	let detail = format!("So {name}'s mouse moves here like your own");
+	mouse_dpi(ui, mouse, &detail);
+}
+
+/// How many counts per inch this PC's mouse sends: the usual settings, or any other number.
+/// `detail` says what it is for, or how it stands.
+fn mouse_dpi(ui: &mut egui::Ui, mouse: &mut Mouse, detail: &str) {
+	const USUAL: [u16; 4] = [400, 800, 1600, 3200];
+	let colors = design::palette(ui);
+	ui.horizontal(|ui| {
+		ui.label(
+			egui::RichText::new("Your mouse DPI")
+				.font(egui::FontId::new(14.0, design::medium_family(ui.ctx())))
+				.color(colors.text_strong),
+		);
+		if mouse.dpi.is_none() && mouse.found.is_some() {
+			ui.label(
+				egui::RichText::new("read from your mouse")
+					.size(12.0)
+					.color(colors.positive),
+			);
+		}
+	});
+	ui.label(egui::RichText::new(detail).size(12.5).color(colors.muted));
+	ui.add_space(4.0);
+	// The text field is the tallest of them; the others center on it.
+	let row = egui::vec2(ui.available_width(), 34.0);
+	let layout = egui::Layout::left_to_right(egui::Align::Center);
+	ui.allocate_ui_with_layout(row, layout, |ui| {
+		ui.spacing_mut().item_spacing.x = 4.0;
+		let counts = mouse.counts();
+		for dpi in USUAL {
+			if crate::screen::segment(ui, &dpi.to_string(), counts == Some(dpi)).clicked() {
+				mouse.dpi = Some(dpi);
+			}
+		}
+		// Any other number, shown while it is the one in use.
+		let id = egui::Id::unique("remote-mouse-dpi");
+		let other = counts.filter(|dpi| !USUAL.contains(dpi));
+		let mut text = match ui.memory(|memory| memory.has_focus(id)) {
+			true => ui
+				.data(|data| data.get_temp::<String>(id))
+				.unwrap_or_default(),
+			false => other.map_or_else(String::new, |dpi| dpi.to_string()),
+		};
+		let response = design::input(
+			ui,
+			egui::TextEdit::singleline(&mut text)
+				.id(id)
+				.hint_text("Other")
+				.font(egui::FontId::new(13.0, design::medium_family(ui.ctx())))
+				.char_limit(5),
+		);
+		if response.changed() {
+			text.retain(|c| c.is_ascii_digit());
+			if let Ok(dpi) = text.parse()
+				&& Mouse::DPI.contains(&dpi)
+			{
+				mouse.dpi = Some(dpi);
+			}
+		}
+		ui.data_mut(|data| data.insert_temp(id, text));
+	});
 }
 
 /// Step two: one key that pauses the controller from anywhere.
@@ -2339,16 +2605,10 @@ pub(crate) fn paint_screen(
 /// Why the other screen cannot be steered yet, as a title and a detail, with a spinner while
 /// something is still on its way.
 pub(crate) fn screen_status(viewing: &Viewing) -> Option<(String, String, bool)> {
-	if !viewing.connected && viewing.texture.is_none() {
+	if viewing.texture.is_none() {
 		Some((
 			"Connecting…".to_owned(),
 			format!("Reaching {}'s PC", viewing.name),
-			true,
-		))
-	} else if !viewing.started {
-		Some((
-			format!("{} is setting up", viewing.name),
-			"Control starts when they finish".to_owned(),
 			true,
 		))
 	} else if viewing.taken {
@@ -2454,6 +2714,7 @@ fn controlled_screen(
 	let steering = focused && viewing.started && !viewing.paused && viewing.permission.is_some();
 	if steering {
 		viewing.capturing = true;
+		viewing.area = content * ui.ctx().pixels_per_point();
 	} else {
 		viewing.release();
 	}
@@ -2475,7 +2736,7 @@ fn controlled_screen(
 			.request_repaint_after(std::time::Duration::from_millis(260));
 	}
 	let lock = mouse && viewing.relative && now - since >= 0.25;
-	if mouse {
+	if mouse && !viewing.direct {
 		collect_pointer(ui, viewing, content);
 	}
 	let colors = design::palette(ui);
@@ -2527,7 +2788,7 @@ fn controlled_screen(
 	let since = (now - viewing.full_since) as f32;
 	if since < 6.0 {
 		let fade = (1.0 - (since - 4.5).max(0.0) / 1.5).clamp(0.0, 1.0);
-		let text = "Hold Esc to return to Leech · Windows key ends control";
+		let text = "Alt+Tab to your own PC · hold Esc for Leech";
 		let galley = ui.painter().layout_no_wrap(
 			text.to_owned(),
 			egui::FontId::proportional(13.0),
@@ -2581,7 +2842,7 @@ fn collect_pointer(ui: &egui::Ui, viewing: &mut Viewing, content: egui::Rect) {
 					viewing.pointer = Some(to_screen(*pos));
 					moved = true;
 				}
-				egui::Event::MouseMoved(delta) => motion += *delta,
+				egui::Event::MouseMoved(delta) => motion += *delta * viewing.scale,
 				egui::Event::PointerButton {
 					pos,
 					button,
@@ -2764,6 +3025,56 @@ mod tests {
 	}
 
 	#[test]
+	fn the_mouse_is_worth_what_theirs_is() {
+		let mouse = Mouse {
+			dpi: Some(1600),
+			..Mouse::default()
+		};
+		// Twice the counts per inch here: each is worth half there, and the other way round.
+		assert_eq!(mouse.scale(Some(800)), 0.5);
+		assert_eq!(mouse.scale(Some(3200)), 2.0);
+		// Nothing to match: as it is, and the speed counts on top.
+		assert_eq!(mouse.scale(None), 1.0);
+		assert_eq!(Mouse::default().scale(Some(800)), 1.0);
+		let faster = Mouse {
+			speed: 150,
+			found: Some(800),
+			..Mouse::default()
+		};
+		assert_eq!(faster.scale(Some(1600)), 3.0);
+	}
+
+	#[test]
+	fn a_request_runs_out_without_the_window() {
+		let mut remote = Remote {
+			phase: Phase::Incoming {
+				peer: Id(7),
+				name: "mafaka".into(),
+				give: false,
+				since: clock(),
+				opened: false,
+			},
+			..Remote::default()
+		};
+		assert!(remote.expire().is_none() && remote.shows_windows());
+		if let Phase::Incoming { since, .. } = &mut remote.phase {
+			*since -= NOTICE_SECS + 0.1;
+		}
+		assert!(remote.expire().is_some() && !remote.active());
+		assert!(matches!(remote.requests[..], [Request::Answer(false)]));
+		// Opened, they have as long as the one who asked waits.
+		remote.ask(Id(7), "mafaka".into());
+		if let Phase::Waiting { since, .. } = &mut remote.phase {
+			*since -= ANSWER_SECS - 1.0;
+		}
+		assert!(remote.expire().is_none());
+		if let Phase::Waiting { since, .. } = &mut remote.phase {
+			*since -= 1.1;
+		}
+		assert!(remote.expire().is_some() && !remote.active());
+	}
+
+	#[test]
 	fn pause_flips_and_tells_the_other_side() {
 		let mut remote = Remote::default();
 		assert!(remote.toggle_pause().is_none() && remote.requests.is_empty());
@@ -2772,6 +3083,7 @@ mod tests {
 			name: "mafaka".into(),
 			grant: Grant::default(),
 			connected: true,
+			away: false,
 		};
 		assert_eq!(
 			remote.toggle_pause().as_deref(),

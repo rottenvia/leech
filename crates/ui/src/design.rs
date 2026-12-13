@@ -3292,6 +3292,8 @@ pub fn window_menu<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -
 	let room = (ui.ctx().content_rect().height() - frame).max(48.0);
 	egui::ScrollArea::vertical()
 		.max_height(room)
+		// A popup offers less than the window has.
+		.min_scrolled_height(room)
 		.show(ui, add)
 		.inner
 }

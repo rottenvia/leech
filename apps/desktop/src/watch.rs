@@ -200,7 +200,10 @@ impl Watch {
 						Status::TransportReady | Status::Securing => "Securing the stream…",
 						Status::WaitingForPeer => "Waiting for the streamer…",
 						Status::Ready { .. } => "Stream secured · waiting for video",
-						Status::RemoteAudio | Status::Speaking(_) | Status::CameraAvailable(_) => {
+						Status::RemoteAudio
+						| Status::Speaking(_)
+						| Status::Viewers(_)
+						| Status::CameraAvailable(_) => {
 							return Ok(());
 						}
 					};

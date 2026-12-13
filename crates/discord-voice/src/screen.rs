@@ -181,6 +181,9 @@ pub struct Video {
 	pub keyframe: Arc<AtomicBool>,
 	/// Transport feedback target in bits per second, bounded by the selected quality.
 	pub bitrate: Arc<AtomicU32>,
+	/// Pictures per second now, up to the settings' own. The worker lowers it when the encoder
+	/// cannot keep up above 60.
+	pub pace: Arc<AtomicU32>,
 	/// Interleaved 48 kHz stereo system audio, present only when the share requested it.
 	pub audio: Option<tokio::sync::mpsc::Receiver<AudioChunk>>,
 	pub audio_epoch: Arc<AtomicU64>,
@@ -245,6 +248,9 @@ impl Worker {
 		let keyframe = Arc::new(AtomicBool::new(true));
 		let bitrate = Arc::new(AtomicU32::new(settings.bit_rate()));
 		let worker_bitrate = bitrate.clone();
+		let pace = Arc::new(AtomicU32::new(settings.fps));
+		#[cfg(not(target_os = "linux"))]
+		let worker_pace = pace.clone();
 		let preview = Arc::new(Mutex::new(None));
 		let worker_preview = preview.clone();
 		let audio_warning = Arc::new(OnceLock::new());
@@ -298,6 +304,7 @@ impl Worker {
 					worker_ready,
 					worker_keyframe,
 					worker_bitrate,
+					worker_pace,
 					send,
 					audio_send,
 					worker_audio_epoch,
@@ -336,6 +343,7 @@ impl Worker {
 				ready,
 				keyframe,
 				bitrate,
+				pace,
 				audio,
 				audio_epoch,
 			},
@@ -571,6 +579,7 @@ fn encode_loop(
 	ready: Arc<AtomicBool>,
 	keyframe: Arc<AtomicBool>,
 	bitrate: Arc<AtomicU32>,
+	pace: Arc<AtomicU32>,
 	send: tokio::sync::mpsc::Sender<EncodedFrame>,
 	audio: Option<tokio::sync::mpsc::Sender<AudioChunk>>,
 	audio_epoch: Arc<AtomicU64>,
@@ -627,7 +636,10 @@ fn encode_loop(
 	let mut latest_frame = None;
 	// A picture (or a keyframe request) waits for its turn: pacing delays it, never drops it.
 	let mut waiting = false;
-	let interval = Duration::from_secs_f64(1.0 / f64::from(settings.fps));
+	let mut settings = settings;
+	let mut interval = Duration::from_secs_f64(1.0 / f64::from(settings.fps));
+	// How long one picture takes to encode, averaged over about twenty.
+	let mut busy = 0.0;
 
 	while !stop.load(Ordering::Acquire) && !send.is_closed() {
 		#[cfg(target_os = "windows")]
@@ -695,6 +707,15 @@ fn encode_loop(
 			keyframe.store(true, Ordering::Release);
 			continue;
 		}
+		let fps = pace.load(Ordering::Acquire);
+		if fps != settings.fps && fps > 0 {
+			// The encoder spends its bits per picture: it starts over for another pace.
+			settings.fps = fps;
+			interval = Duration::from_secs_f64(1.0 / f64::from(fps));
+			encoding = None;
+			busy = 0.0;
+			keyframe.store(true, Ordering::Release);
+		}
 		// Pace on an accumulating schedule with tolerance, so capture's delivery jitter never
 		// skips a picture. One that comes early waits (the loop wakes for it) and is replaced
 		// by any newer one meanwhile. A stalled encoder resumes from now instead of bursting.
@@ -745,6 +766,13 @@ fn encode_loop(
 			latest_frame.as_ref().expect("latest screen frame"),
 			force_keyframe,
 		)?;
+		busy += (started.elapsed().as_secs_f64() - busy) * 0.05;
+		if settings.fps > 60
+			&& (encoding.as_ref().is_some_and(ScreenEncoder::overtaxed)
+				|| busy > interval.as_secs_f64() * 0.9)
+		{
+			pace.store(60, Ordering::Release);
+		}
 		if !data.is_empty() {
 			use crate::stream_log::{Count, add, max};
 			let micros = started.elapsed().as_micros() as u64;
@@ -828,6 +856,9 @@ struct ScreenEncoder {
 	bitrate: u32,
 	#[cfg_attr(target_os = "macos", allow(dead_code))]
 	gpu: GpuPath,
+	/// The hardware encoder refused pictures this fast; 60 a second is worth a try.
+	#[cfg(target_os = "windows")]
+	refused: bool,
 	/// The capture device whose surfaces the hardware encoder reads, when it reads them.
 	#[cfg(target_os = "windows")]
 	device: Option<windows::Win32::Graphics::Direct3D11::ID3D11Device>,
@@ -849,6 +880,8 @@ impl ScreenEncoder {
 			bitrate,
 			gpu,
 			#[cfg(target_os = "windows")]
+			refused: false,
+			#[cfg(target_os = "windows")]
 			device: None,
 			#[cfg(target_os = "windows")]
 			gpu_failures: Vec::new(),
@@ -861,6 +894,16 @@ impl ScreenEncoder {
 		}
 		encoder.open()?;
 		Ok(encoder)
+	}
+
+	/// This encoder cannot do more than 60 pictures a second: the hardware refused, or the CPU
+	/// encodes.
+	fn overtaxed(&self) -> bool {
+		#[cfg(target_os = "windows")]
+		if self.refused {
+			return true;
+		}
+		self.software.is_some()
 	}
 
 	fn config(&self) -> crate::video_encode::Config {
@@ -1030,6 +1073,10 @@ impl ScreenEncoder {
 					self.device = Some(surface.device.clone());
 					self.diagnostics.set(Some(true));
 					force_keyframe = true;
+				}
+				Err(_) if self.settings.fps > 60 => {
+					self.refused = true;
+					return (Vec::new(), false);
 				}
 				Err(_) => {
 					crate::stream_log::event(

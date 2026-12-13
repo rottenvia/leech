@@ -64,6 +64,8 @@ pub enum Status {
 	RemoteAudio,
 	/// Latest active user IDs, zero-padded to the 64-participant limit.
 	Speaking(Box<[u64; 64]>),
+	/// This device's own share: who is connected to it, at most 64.
+	Viewers(Vec<u64>),
 }
 
 #[cfg(test)]

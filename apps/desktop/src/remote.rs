@@ -10,7 +10,9 @@ use discord_voice::remote::{
 	self as net, End, Endpoint, Host, HostConfig, HostStatus, Link, Offer, Viewer,
 };
 use model::Id;
+use model::notification_preferences::Sound;
 use platform::keyboard_hook::{Hook, KeyEvent};
+use platform::raw_mouse::{self, MouseEvent, RawMouse};
 use platform::remote_input::helper::{self, Helper, HostKey};
 use std::{
 	sync::{Arc, Mutex, mpsc},
@@ -26,13 +28,24 @@ const HELD_EVERY: Duration = Duration::from_millis(100);
 const NOTICE_EVERY: Duration = Duration::from_secs(30);
 /// Escape held this long gives Leech back; a shorter press goes to the other PC.
 const LEAVE_AFTER: Duration = Duration::from_secs(1);
+/// The mouse is asked for its DPI this often while remote control is in use: a button on it may
+/// change that, and a wireless one may have been asleep.
+const DPI_EVERY: Duration = Duration::from_secs(15);
 
+const VK_TAB: u16 = 0x09;
 const VK_ESCAPE: u16 = 0x1B;
 const VK_LWIN: u16 = 0x5B;
 const VK_RWIN: u16 = 0x5C;
 const VK_PAUSE: u16 = 0x13;
 const VK_NUMLOCK: u16 = 0x90;
 const VK_RSHIFT: u16 = 0xA1;
+const VK_LMENU: u16 = 0xA4;
+const VK_RMENU: u16 = 0xA5;
+/// F24, which nothing uses: pressed between Alt's down and up on the other PC, it keeps that
+/// from opening a menu there.
+const F24: u16 = 0x76;
+/// Alt's scan code, on either side.
+const ALT: u16 = 0x38;
 
 type Gathered = mpsc::Receiver<Result<Endpoint, &'static str>>;
 type Connected = mpsc::Receiver<Result<Link, &'static str>>;
@@ -64,6 +77,8 @@ struct Session {
 	theirs: Option<Offer>,
 	/// The host's setup finished with this grant.
 	grant: Option<Grant>,
+	/// What the running host last got.
+	config: Option<HostConfig>,
 	texture: VideoTexture,
 	held_at: Instant,
 	/// Refusal counts already shown (Leech itself, administrator apps) and when.
@@ -192,9 +207,8 @@ enum Mode {
 		take_over: Option<(u16, bool)>,
 		hand: Option<net::Hand>,
 	},
-	/// This PC controls: keys go to the other one.
+	/// This PC controls: keys go to the other one, through [`Shared::viewer`].
 	View {
-		viewer: Arc<Mutex<Viewer>>,
 		overlay: Option<(u16, bool)>,
 		keyboard: bool,
 	},
@@ -205,14 +219,111 @@ enum Caught {
 	CancelBind,
 	Pause,
 	Minimize,
-	Stop,
 	Overlay,
+}
+
+/// This PC's mouse on its way to the other one, as it moves: the mouse's own thread fills and
+/// sends it, the interface says where the other screen is and how much a count is worth there.
+/// Locked after [`Shared`] and before the viewer.
+struct Steer {
+	/// Where the other screen shows in the window, in its physical pixels.
+	area: egui::Rect,
+	/// A game there captured the mouse: the pointer's place means nothing.
+	relative: bool,
+	scale: f32,
+	/// Parts of a count the scale left over.
+	carry: egui::Vec2,
+	/// Buttons held on the other PC.
+	held: Vec<net::MouseButton>,
+	/// The pointer, as fractions of the other screen.
+	at: (f32, f32),
+	outside: bool,
+}
+
+impl Steer {
+	fn new(area: egui::Rect, scale: f32) -> Self {
+		Self {
+			area,
+			relative: false,
+			scale,
+			carry: egui::Vec2::ZERO,
+			held: Vec::new(),
+			at: (0.5, 0.5),
+			outside: false,
+		}
+	}
+
+	/// What `events` come to on the other PC, with the pointer now at `pointer` in the window.
+	/// Nothing while it is off the other screen, except in a game and while dragging.
+	fn inputs(&mut self, events: &[MouseEvent], pointer: Option<(i32, i32)>) -> Vec<net::Input> {
+		let mut inputs = Vec::with_capacity(events.len() + 1);
+		let pointer = pointer.map(|(x, y)| egui::pos2(x as f32, y as f32));
+		let was_outside = self.outside;
+		self.outside = !pointer.is_some_and(|pointer| self.area.contains(pointer));
+		if let Some(pointer) = pointer
+			&& self.area.is_positive()
+		{
+			let at = (pointer - self.area.min) / self.area.size();
+			self.at = (at.x.clamp(0.0, 1.0), at.y.clamp(0.0, 1.0));
+		}
+		let (x, y) = self.at;
+		let here = |dx, dy| net::Input::Move { x, y, dx, dy };
+		// The edge it left over still gets it; then it stays there.
+		let follows = |steer: &Self| {
+			steer.relative || !steer.outside || !steer.held.is_empty() || !was_outside
+		};
+		// Standing still: where it ended up, in case the last motion got lost.
+		if events.is_empty() && follows(self) {
+			inputs.push(here(0, 0));
+		}
+		for event in events {
+			match *event {
+				MouseEvent::Motion { dx, dy } => {
+					if follows(self) {
+						let moved = egui::vec2(dx as f32, dy as f32) * self.scale + self.carry;
+						let whole = moved.round();
+						self.carry = moved - whole;
+						inputs.push(here(whole.x as i32, whole.y as i32));
+					}
+				}
+				MouseEvent::Button { button, down: true } => {
+					if (self.relative || !self.outside) && !self.held.contains(&button) {
+						self.held.push(button);
+						inputs.extend([here(0, 0), net::Input::Button { button, down: true }]);
+					}
+				}
+				MouseEvent::Button {
+					button,
+					down: false,
+				} => {
+					if let Some(index) = self.held.iter().position(|held| *held == button) {
+						self.held.swap_remove(index);
+						inputs.extend([
+							here(0, 0),
+							net::Input::Button {
+								button,
+								down: false,
+							},
+						]);
+					}
+				}
+				MouseEvent::Wheel { dx, dy } => {
+					if self.relative || !self.outside {
+						inputs.push(net::Input::Wheel { dx, dy });
+					}
+				}
+			}
+		}
+		inputs
+	}
 }
 
 /// Shared between the hook thread and the interface.
 #[derive(Default)]
 struct Shared {
 	mode: Mode,
+	/// The other PC, while the mode is [`Mode::View`].
+	viewer: Option<Arc<Mutex<Viewer>>>,
 	/// Keys swallowed on the way down, whose ups are swallowed too.
 	swallowed: Vec<(u16, bool)>,
 	/// Keys pressed on the other PC.
@@ -222,6 +333,16 @@ struct Shared {
 	taking: Option<((u16, bool), net::Hand)>,
 	/// When Escape went down on the other PC; held long enough, it leaves control.
 	escape_at: Option<Instant>,
+	/// Alt or the Windows key is switching windows on this PC: until it goes up, every key is
+	/// this PC's.
+	switching: Option<(u16, bool)>,
+}
+
+/// The mouse's own thread and what it shares with the interface.
+struct Mouse {
+	thread: RawMouse,
+	steer: Arc<Mutex<Steer>>,
+	viewer: Arc<Mutex<Viewer>>,
 }
 
 #[derive(Default)]
@@ -231,6 +352,12 @@ pub struct Remote {
 	shared: Arc<Mutex<Shared>>,
 	/// The hook could not start; it is not retried every frame.
 	hook_failed: bool,
+	/// This PC's mouse while it steers the other one.
+	mouse: Option<Mouse>,
+	/// It could not start: the window's own pointer events steer until control is taken again.
+	mouse_failed: bool,
+	/// Asking the mouse for its DPI, since when.
+	asking_dpi: Option<(Instant, mpsc::Receiver<Option<u16>>)>,
 	#[cfg(feature = "demo")]
 	demo: Option<egui::TextureHandle>,
 }
@@ -252,6 +379,9 @@ impl Remote {
 		runtime: &tokio::runtime::Handle,
 	) -> Outcome {
 		let mut out = Outcome::default();
+		if let Some(text) = ui.remote.expire() {
+			ui.toasts.push(ui::design::Level::Info, text);
+		}
 		let (received, commands) = state.take_remote();
 		out.commands = commands;
 		for received in received {
@@ -274,6 +404,8 @@ impl Remote {
 		}
 		self.notify_refusals(ui);
 		self.sync_hook(ui, ctx, state.demo);
+		self.sync_mouse(ui, state.demo);
+		self.read_dpi(ui, ctx, state.demo);
 		#[cfg(feature = "demo")]
 		self.demo(ui, state, ctx);
 		out
@@ -287,11 +419,24 @@ impl Remote {
 		ctx: &egui::Context,
 		out: &mut Outcome,
 	) {
-		let now = ctx.input(|input| input.time);
 		let name = peer_name(state, from);
 		match signal.kind {
 			Kind::Ask | Kind::Give => {
 				let offer = Offer::from_token(&signal.token);
+				let running = self.session.as_ref().filter(|session| session.peer == from);
+				// The same request again. Or both asked each other at once: the lower number
+				// goes on, on both sides.
+				if running.is_some_and(|session| {
+					session.id == signal.session
+						|| !session.host && session.theirs.is_none() && session.id < signal.session
+				}) {
+					return;
+				}
+				// Someone who asks again has nothing running with this PC any more, whatever it
+				// looks like here: their new request takes the old one's place.
+				if offer.is_some() && running.is_some() {
+					self.finish(ui, state, out, false);
+				}
 				if self.session.is_some() || ui.remote.active() || offer.is_none() {
 					// Busy: one session at a time.
 					out.commands.extend(state.send_remote_signal(
@@ -314,6 +459,7 @@ impl Remote {
 					announce: Kind::Yes,
 					theirs: offer,
 					grant: None,
+					config: None,
 					texture: VideoTexture::default(),
 					held_at: Instant::now(),
 					refusals: [(0, None); 2],
@@ -325,9 +471,13 @@ impl Remote {
 					peer: from,
 					name,
 					give,
-					since: now,
+					since: ui::remote::clock(),
 					opened: false,
 				};
+				// They may be in a game that covers the notification.
+				if ui.notification_options.allows(Sound::IncomingRing) {
+					ui.notification_preview = Some(Sound::IncomingRing);
+				}
 				ctx.request_repaint();
 			}
 			Kind::Yes => {
@@ -376,7 +526,14 @@ impl Remote {
 		out: &mut Outcome,
 	) {
 		match request {
-			Request::Ask(peer) if self.session.is_none() => {
+			Request::Ask(peer) => {
+				// Whatever is left of an older one must not swallow this one.
+				if self.session.is_some() {
+					let phase = std::mem::take(&mut ui.remote.phase);
+					self.finish(ui, state, out, true);
+					ui.remote.phase = phase;
+					ui.remote.dialog = true;
+				}
 				let mut id = [0; 8];
 				if getrandom::fill(&mut id).is_err() {
 					return;
@@ -391,6 +548,7 @@ impl Remote {
 					announce: Kind::Ask,
 					theirs: None,
 					grant: None,
+					config: None,
 					texture: VideoTexture::default(),
 					held_at: Instant::now(),
 					refusals: [(0, None); 2],
@@ -410,21 +568,16 @@ impl Remote {
 				}
 			}
 			Request::Change(grant) => {
-				if let Some(Session {
-					stage: Stage::Hosting(host),
-					grant: current,
-					..
-				}) = &mut self.session
+				if let Some(session) = &mut self.session
+					&& session.grant.is_some()
 				{
-					*current = Some(grant);
-					host.set(config(grant));
+					session.grant = Some(grant);
 				}
 			}
 			Request::Answer(false) | Request::Cancel | Request::End => {
 				self.finish(ui, state, out, true);
 			}
 			Request::Focus => out.focus = true,
-			Request::Ask(_) => {}
 		}
 	}
 
@@ -514,14 +667,16 @@ impl Remote {
 			Stage::Linked(link) => match session.grant {
 				Some(grant) => {
 					let wake = ctx.clone();
-					match Host::start(link, config(grant), runtime, move || wake.request_repaint())
-					{
+					let config = config(grant, ui.remote.mouse.counts());
+					match Host::start(link, config, runtime, move || wake.request_repaint()) {
 						Ok(host) => {
+							session.config = Some(config);
 							ui.remote.phase = Phase::Hosting {
 								peer: session.peer,
 								name: session.name.clone(),
 								grant,
 								connected: true,
+								away: false,
 							};
 							Stage::Hosting(host)
 						}
@@ -537,8 +692,19 @@ impl Remote {
 				let status = host.status();
 				if let Some(end) = status.ended {
 					failed = Some(end_text(end, true));
-				} else if let Phase::Hosting { connected, .. } = &mut ui.remote.phase {
+				} else if let Phase::Hosting {
+					connected, away, ..
+				} = &mut ui.remote.phase
+				{
 					*connected = status.connected;
+					*away = status.away;
+				}
+				let config = session
+					.grant
+					.map(|grant| config(grant, ui.remote.mouse.counts()));
+				if let Some(config) = config.filter(|config| session.config != Some(*config)) {
+					session.config = Some(config);
+					host.set(config);
 				}
 				Stage::Hosting(host)
 			}
@@ -552,11 +718,10 @@ impl Remote {
 				if let Some(end) = status.ended {
 					failed = Some(end_text(end, false));
 				} else if let Phase::Viewing(viewing) = &mut ui.remote.phase {
-					// Control starts fullscreen over Leech, brought forward, as soon as the
-					// other side finished its setup.
+					// Control starts as soon as the other side finished its setup: Leech comes
+					// forward and their screen grows to fullscreen.
 					if status.started && !viewing.started {
-						viewing.full = true;
-						ui.remote.dialog = false;
+						viewing.open(None);
 						ui.remote.menu = ui::remote::Menu::None;
 						out.focus = true;
 					}
@@ -581,6 +746,15 @@ impl Remote {
 					viewing.relative = status.relative_mouse;
 					viewing.rtt_ms = status.rtt_ms;
 					viewing.content = status.content;
+					viewing.dpi = status.dpi;
+					viewing.scale = ui.remote.mouse.scale(status.dpi);
+					// In another window this PC's keyboard and mouse are its own, and the other
+					// side waits. The window may be minimized and not drawing, so this looks.
+					let front = raw_mouse::in_front();
+					if !front && viewing.capturing {
+						viewing.release();
+					}
+					let away = status.started && !viewing.opening() && !(viewing.full && front);
 					let inputs = std::mem::take(&mut viewing.inputs)
 						.into_iter()
 						.map(input)
@@ -588,13 +762,16 @@ impl Remote {
 					if !inputs.is_empty() {
 						lock(&viewer).send(&inputs);
 					}
+					lock(&viewer).set_away(away);
 					if session.held_at.elapsed() >= HELD_EVERY {
 						session.held_at = Instant::now();
 						let buttons = viewing.held.iter().copied().map(button).collect::<Vec<_>>();
-						// Under the hook's lock: a key it sends between reading this list and
-						// sending it would be taken for one let go.
+						// Under the locks of the hook and the mouse: what they send between
+						// reading these lists and sending them would be taken for let go.
 						let shared = lock(&self.shared);
-						lock(&viewer).held(&shared.forwarded, &buttons);
+						let steer = self.mouse.as_ref().map(|mouse| lock(&mouse.steer));
+						let buttons = steer.as_ref().map_or(&buttons, |steer| &steer.held);
+						lock(&viewer).held(&shared.forwarded, buttons);
 					}
 					ctx.request_repaint_after(HELD_EVERY);
 				}
@@ -649,10 +826,127 @@ impl Remote {
 		ui.remote.binding = None;
 		ui.remote.dialog = false;
 		ui.remote.menu = ui::remote::Menu::None;
+		self.mouse = None;
 		let mut shared = lock(&self.shared);
 		shared.forwarded.clear();
 		shared.taking = None;
 		shared.mode = Mode::Pass;
+		shared.viewer = None;
+	}
+
+	/// Keeps what the mouse itself says about its DPI current, off the interface's thread.
+	fn read_dpi(&mut self, ui: &mut ui::MessagingUi, ctx: &egui::Context, demo: bool) {
+		if let Some((since, answer)) = &self.asking_dpi {
+			if let Ok(found) = answer.try_recv()
+				&& found.is_some()
+			{
+				ui.remote.mouse.found = found;
+			}
+			if since.elapsed() < DPI_EVERY {
+				return;
+			}
+		}
+		let wanted = ui.remote.active() || ui.remote.menu != ui::remote::Menu::None;
+		if demo || !wanted {
+			return;
+		}
+		let (send, answer) = mpsc::sync_channel(1);
+		let wake = ctx.clone();
+		self.asking_dpi = Some((Instant::now(), answer));
+		// A thread that did not start leaves the DPI as it was.
+		let _ = std::thread::Builder::new()
+			.name("mouse-dpi".into())
+			.spawn(move || {
+				let _ = send.send(platform::mouse_dpi::read());
+				wake.request_repaint();
+			});
+	}
+
+	/// Reads this PC's mouse on its own thread while it steers the other one: each motion
+	/// leaves within about two milliseconds instead of with the window's next frame, and in
+	/// the mouse's own counts, which the two PCs' DPI then match.
+	fn sync_mouse(&mut self, ui: &mut ui::MessagingUi, demo: bool) {
+		let steering = match (&self.session, ui.remote.viewing()) {
+			(
+				Some(Session {
+					stage: Stage::Viewing(viewer),
+					..
+				}),
+				Some(viewing),
+			) => {
+				let mouse = matches!(
+					viewing.permission,
+					Some(Permission::Mouse | Permission::Full)
+				);
+				Some((viewer, viewing)).filter(|(_, viewing)| viewing.capturing && mouse && !demo)
+			}
+			_ => None,
+		};
+		let Some((viewer, viewing)) = steering else {
+			self.mouse_failed = false;
+			// Its thread first: nothing may go down there after this lets everything up.
+			if let Some(mouse) = self.mouse.take() {
+				drop(mouse.thread);
+				let ups = lock(&mouse.steer)
+					.held
+					.iter()
+					.map(|&button| net::Input::Button {
+						button,
+						down: false,
+					})
+					.collect::<Vec<_>>();
+				lock(&mouse.viewer).send(&ups);
+			}
+			if let Some(viewing) = ui.remote.viewing() {
+				viewing.direct = false;
+			}
+			return;
+		};
+		if self.mouse.is_none() && !self.mouse_failed {
+			let mut steer = Steer::new(viewing.area, viewing.scale);
+			steer.relative = viewing.relative;
+			steer.held = viewing.held.drain(..).map(button).collect();
+			let steer = Arc::new(Mutex::new(steer));
+			let (shared, to) = (steer.clone(), viewer.clone());
+			let started = RawMouse::start(move |events| {
+				// Another window's clicks are its own; the interface lets go of what is held.
+				if !raw_mouse::in_front() {
+					return;
+				}
+				let mut steer = lock(&shared);
+				let inputs = steer.inputs(events, raw_mouse::pointer());
+				let viewer = lock(&to);
+				// Motion repeats itself with the next; everything else has to arrive.
+				let motion = events
+					.iter()
+					.all(|event| matches!(event, MouseEvent::Motion { .. }));
+				if motion && !events.is_empty() {
+					viewer.send_motion(&inputs);
+				} else {
+					viewer.send(&inputs);
+				}
+			});
+			match started {
+				Ok(thread) => {
+					self.mouse = Some(Mouse {
+						thread,
+						steer,
+						viewer: viewer.clone(),
+					});
+				}
+				Err(error) => {
+					self.mouse_failed = true;
+					client_core::journal::note("remote", format!("raw mouse: {error}"));
+				}
+			}
+		}
+		viewing.direct = self.mouse.is_some();
+		if let Some(mouse) = &self.mouse {
+			let mut steer = lock(&mouse.steer);
+			steer.area = viewing.area;
+			steer.relative = viewing.relative;
+			steer.scale = viewing.scale;
+		}
 	}
 
 	/// Tells the controller, now and then, that a click or key did not get through.
@@ -716,6 +1010,7 @@ impl Remote {
 	fn sync_hook(&mut self, ui: &mut ui::MessagingUi, ctx: &egui::Context, demo: bool) {
 		let remote = &mut ui.remote;
 		let key = |key: &Option<ui::remote::Key>| key.as_ref().map(|key| (key.scan, key.extended));
+		let mut viewer = None;
 		let mode = match (&remote.phase, &self.session) {
 			_ if remote.binding.is_some() => Mode::Bind,
 			(Phase::Hosting { .. }, session) => Mode::Host {
@@ -732,17 +1027,19 @@ impl Remote {
 			(
 				Phase::Viewing(viewing),
 				Some(Session {
-					stage: Stage::Viewing(viewer),
+					stage: Stage::Viewing(steered),
 					..
 				}),
-			) if viewing.capturing => Mode::View {
-				viewer: viewer.clone(),
-				overlay: key(&remote.keys.overlay),
-				keyboard: matches!(
-					viewing.permission,
-					Some(Permission::Keyboard | Permission::Full)
-				),
-			},
+			) if viewing.capturing => {
+				viewer = Some(steered.clone());
+				Mode::View {
+					overlay: key(&remote.keys.overlay),
+					keyboard: matches!(
+						viewing.permission,
+						Some(Permission::Keyboard | Permission::Full)
+					),
+				}
+			}
 			_ => Mode::Pass,
 		};
 		// The offline preview never hooks the keyboard: it runs beside other work.
@@ -754,7 +1051,7 @@ impl Remote {
 			// Leaving control lifts every key the other PC holds.
 			let still_viewing = matches!(mode, Mode::View { keyboard: true, .. });
 			if !still_viewing && !shared.forwarded.is_empty() {
-				if let Mode::View { viewer, .. } = &shared.mode {
+				if let Some(viewer) = &shared.viewer {
 					let ups = shared
 						.forwarded
 						.iter()
@@ -776,6 +1073,7 @@ impl Remote {
 					.any(|caught| matches!(caught, Caught::Bound(..) | Caught::CancelBind)))
 			{
 				shared.mode = mode;
+				shared.viewer = viewer;
 			}
 			std::mem::take(&mut shared.caught)
 		};
@@ -848,7 +1146,6 @@ impl Remote {
 						viewing.full = false;
 					}
 				}
-				Caught::Stop => remote.requests.push(Request::End),
 				Caught::Overlay => remote.overlay_hidden = !remote.overlay_hidden,
 			}
 		}
@@ -860,7 +1157,7 @@ impl Remote {
 	/// `--demo --demo-call --demo-remote=<phase>`: one phase with the call's peer, for
 	/// screenshots, without any signal, connection or hook. Phases: menu, who, keys, waiting,
 	/// setting-up, incoming, answer, setup, key, warning, hosting, access, access-paused,
-	/// viewing, paused, taken, stage, viewer-menu.
+	/// access-away, opening, viewing, paused, taken, stage, viewer-menu.
 	fn demo(&mut self, ui: &mut ui::MessagingUi, state: &State, ctx: &egui::Context) {
 		use ui::remote::{Menu, Step};
 		if !state.demo || self.demo.is_some() {
@@ -871,6 +1168,11 @@ impl Remote {
 		else {
 			return;
 		};
+		// Once the app has settled: one moves, the other may find the window minimized.
+		if matches!(which.as_str(), "opening" | "incoming") && ui::remote::clock() < 6.0 {
+			ctx.request_repaint();
+			return;
+		}
 		// A synthetic desktop: a gradient with a taskbar and a window.
 		let (width, height) = (1920usize, 1080usize);
 		let mut pixels = vec![egui::Color32::BLACK; width * height];
@@ -898,7 +1200,7 @@ impl Remote {
 		);
 		let peer = Id(2);
 		let name = peer_name(state, peer);
-		let now = ctx.input(|input| input.time);
+		let now = ui::remote::clock();
 		let grant = Grant::default();
 		let setup = |step| Phase::Setup {
 			peer,
@@ -915,13 +1217,16 @@ impl Remote {
 			viewing.paused = paused;
 			viewing.full = full;
 			viewing.permission = Some(Permission::Full);
+			viewing.dpi = Some(800);
+			viewing.shown = started;
 			Phase::Viewing(Box::new(viewing))
 		};
-		let hosting = |paused: bool| Phase::Hosting {
+		let hosting = |paused: bool, away: bool| Phase::Hosting {
 			peer,
 			name: name.clone(),
 			grant: Grant { paused, ..grant },
 			connected: true,
+			away,
 		};
 		let (phase, dialog, menu) = match which.as_str() {
 			"menu" => (Phase::Idle, false, Menu::Access),
@@ -952,9 +1257,17 @@ impl Remote {
 			"setup" => (setup(Step::Permission), true, Menu::None),
 			"key" => (setup(Step::Key), true, Menu::None),
 			"warning" => (setup(Step::Warning), true, Menu::None),
-			"hosting" => (hosting(false), false, Menu::None),
-			"access" => (hosting(false), false, Menu::Manage),
-			"access-paused" => (hosting(true), false, Menu::Manage),
+			"hosting" => (hosting(false, false), false, Menu::None),
+			"access" => (hosting(false, false), false, Menu::Manage),
+			"access-paused" => (hosting(true, false), false, Menu::Manage),
+			"access-away" => (hosting(false, true), false, Menu::Manage),
+			"opening" => {
+				let mut phase = viewing(false, true, true, false);
+				if let Phase::Viewing(viewing) = &mut phase {
+					viewing.open(None);
+				}
+				(phase, true, Menu::None)
+			}
 			"viewing" => (viewing(false, true, true, true), false, Menu::None),
 			"paused" => (viewing(true, true, true, true), false, Menu::None),
 			"taken" => {
@@ -987,6 +1300,7 @@ impl Remote {
 		}
 		ui.remote.phase = phase;
 		ui.remote.admin_apps = true;
+		ui.remote.mouse.found = Some(1600);
 		ui.remote.dialog = dialog;
 		ui.remote.menu = menu;
 		ui.remote.windowed = true;
@@ -994,9 +1308,30 @@ impl Remote {
 	}
 }
 
-/// Runs on the hook thread for every key: decides fast whether the key is this feature's.
+/// Runs on the hook thread for every key. Returns whether this PC must not see it.
 fn filter(shared: &Mutex<Shared>, wake: &egui::Context, event: KeyEvent) -> bool {
 	let mut shared = lock(shared);
+	let (swallow, inputs) = decide(&mut shared, &event, raw_mouse::in_front());
+	if !shared.caught.is_empty() {
+		wake.request_repaint();
+	}
+	if !inputs.is_empty()
+		&& let Some(viewer) = &shared.viewer
+	{
+		lock(viewer).send(&inputs);
+	}
+	swallow
+}
+
+/// Whether this PC must not see `event`, and what the other PC gets for it. `front` is whether
+/// a window of Leech's has the keyboard.
+fn decide(shared: &mut Shared, event: &KeyEvent, front: bool) -> (bool, Vec<net::Input>) {
+	const PASS: (bool, Vec<net::Input>) = (false, Vec::new());
+	let press = |(scan, extended): (u16, bool), down| net::Input::Key {
+		scan,
+		extended,
+		down,
+	};
 	let key = (event.scan, event.extended);
 	if !event.down {
 		if shared.taking.as_ref().is_some_and(|(held, _)| *held == key)
@@ -1007,32 +1342,31 @@ fn filter(shared: &Mutex<Shared>, wake: &egui::Context, event: KeyEvent) -> bool
 		if event.vk == VK_ESCAPE {
 			shared.escape_at = None;
 		}
-		let Some(index) = shared.swallowed.iter().position(|held| *held == key) else {
-			return false;
-		};
-		shared.swallowed.swap_remove(index);
-		let sent = replayed(&event);
-		if let Some(index) = shared.forwarded.iter().position(|held| Some(*held) == sent) {
-			let (scan, extended) = shared.forwarded.swap_remove(index);
-			if let Mode::View { viewer, .. } = &shared.mode {
-				lock(viewer).send(&[net::Input::Key {
-					scan,
-					extended,
-					down: false,
-				}]);
-			}
+		if shared.switching == Some(key) {
+			shared.switching = None;
 		}
-		return true;
+		// Alt went to both PCs: its up is the other one's too, and still this one's.
+		let mut ups = Vec::new();
+		let sent = replayed(event);
+		if let Some(index) = shared.forwarded.iter().position(|held| Some(*held) == sent) {
+			ups.push(press(shared.forwarded.swap_remove(index), false));
+		}
+		let swallowed = shared.swallowed.iter().position(|held| *held == key);
+		if let Some(index) = swallowed {
+			shared.swallowed.swap_remove(index);
+		}
+		return (swallowed.is_some(), ups);
 	}
 	// The controller's keys replayed on this PC never count as this PC's own; other
 	// injected keys (remappers, on-screen keyboards) do.
 	if event.injected && event.extra == platform::remote_input::INJECTED_MARK {
-		return false;
+		return PASS;
 	}
 	let repeat = shared.swallowed.contains(&key);
+	let mut inputs = Vec::new();
 	let caught = match &shared.mode {
 		// Holding Escape left control: its repeats stay out of Leech until it goes up.
-		Mode::Pass => return repeat && event.vk == VK_ESCAPE,
+		Mode::Pass => return (repeat && event.vk == VK_ESCAPE, inputs),
 		Mode::Bind => {
 			shared.mode = Mode::Pass;
 			Some(if event.vk == VK_ESCAPE {
@@ -1058,16 +1392,30 @@ fn filter(shared: &Mutex<Shared>, wake: &egui::Context, event: KeyEvent) -> bool
 			} else if *pause == Some(key) {
 				(!repeat).then_some(Caught::Pause)
 			} else {
-				return false;
+				return PASS;
 			}
 		}
-		Mode::View {
-			viewer,
-			overlay,
-			keyboard,
-		} => {
+		// Another window has the keyboard, or is being switched to: it is this PC's.
+		Mode::View { .. } if !front || shared.switching.is_some() => return PASS,
+		Mode::View { overlay, keyboard } => {
+			let alt = shared.forwarded.iter().position(|(scan, _)| *scan == ALT);
 			if event.vk == VK_LWIN || event.vk == VK_RWIN {
-				(!repeat).then_some(Caught::Stop)
+				shared.switching = Some(key);
+				return PASS;
+			} else if let Some(index) = alt
+				&& event.vk == VK_TAB
+			{
+				// Windows switch on this PC. Over there Alt goes up again, unnoticed.
+				let alt = shared.forwarded.swap_remove(index);
+				shared.switching = Some(alt);
+				return (
+					false,
+					vec![
+						press((F24, false), true),
+						press((F24, false), false),
+						press(alt, false),
+					],
+				);
 			} else if event.vk == VK_ESCAPE
 				&& (!*keyboard
 					|| shared
@@ -1080,33 +1428,30 @@ fn filter(shared: &Mutex<Shared>, wake: &egui::Context, event: KeyEvent) -> bool
 			} else if *overlay == Some(key) {
 				(!repeat).then_some(Caught::Overlay)
 			} else if *keyboard {
-				if let Some((scan, extended)) = replayed(&event) {
-					lock(viewer).send(&[net::Input::Key {
-						scan,
-						extended,
-						down: true,
-					}]);
-					if !shared.forwarded.contains(&(scan, extended)) {
-						shared.forwarded.push((scan, extended));
+				if let Some(sent) = replayed(event) {
+					inputs.push(press(sent, true));
+					if !shared.forwarded.contains(&sent) {
+						shared.forwarded.push(sent);
 					}
+				}
+				// This PC sees its own Alt too, for Alt+Tab.
+				if event.vk == VK_LMENU || event.vk == VK_RMENU {
+					return (false, inputs);
 				}
 				if event.vk == VK_ESCAPE && !repeat {
 					shared.escape_at = Some(Instant::now());
 				}
 				None
 			} else {
-				return false;
+				return PASS;
 			}
 		}
 	};
 	if !repeat && shared.swallowed.len() < 64 {
 		shared.swallowed.push(key);
 	}
-	if let Some(caught) = caught {
-		shared.caught.push(caught);
-		wake.request_repaint();
-	}
-	true
+	shared.caught.extend(caught);
+	(true, inputs)
 }
 
 /// The code that presses this key when replayed on the other PC. Windows reports Right Shift and
@@ -1192,7 +1537,7 @@ fn allow_through_firewall() {
 	}
 }
 
-fn config(grant: Grant) -> HostConfig {
+fn config(grant: Grant, dpi: Option<u16>) -> HostConfig {
 	HostConfig {
 		permission: grant.permission.map(|permission| match permission {
 			Permission::Keyboard => net::Permission::Keyboard,
@@ -1201,6 +1546,7 @@ fn config(grant: Grant) -> HostConfig {
 		}),
 		paused: grant.paused,
 		audio: grant.audio,
+		dpi,
 	}
 }
 
@@ -1271,16 +1617,131 @@ fn peer_name(state: &State, user: Id) -> String {
 mod tests {
 	use super::*;
 
-	#[test]
-	fn keys_are_replayed_the_way_windows_takes_them() {
-		let event = |vk: u16, scan: u16, extended: bool| KeyEvent {
+	fn event(vk: u16, scan: u16, extended: bool) -> KeyEvent {
+		KeyEvent {
 			scan,
 			extended,
 			vk,
 			down: true,
 			injected: false,
 			extra: 0,
+		}
+	}
+
+	/// Presses (or lets go of) `key` and says whether this PC missed it and what the other
+	/// one got, as (scan code, down).
+	fn tap(shared: &mut Shared, key: KeyEvent, down: bool) -> (bool, Vec<(u16, bool)>) {
+		let (swallow, inputs) = decide(shared, &KeyEvent { down, ..key }, true);
+		let sent = inputs.iter().map(|input| match input {
+			net::Input::Key { scan, down, .. } => (*scan, *down),
+			_ => unreachable!("only keys come from keys"),
+		});
+		(swallow, sent.collect())
+	}
+
+	#[test]
+	fn switching_windows_stays_on_this_pc_and_lets_go_over_there() {
+		let mut shared = Shared {
+			mode: Mode::View {
+				overlay: None,
+				keyboard: true,
+			},
+			..Shared::default()
 		};
+		let (w, alt, tab, windows) = (
+			event(0x57, 0x11, false),
+			event(VK_LMENU, ALT, false),
+			event(VK_TAB, 0x0F, false),
+			event(VK_LWIN, 0x5B, true),
+		);
+		// A key, and Tab alone, are the other PC's; nothing here sees them.
+		for key in [w, tab] {
+			assert_eq!(tap(&mut shared, key, true), (true, vec![(key.scan, true)]));
+			assert_eq!(
+				tap(&mut shared, key, false),
+				(true, vec![(key.scan, false)])
+			);
+		}
+		// Alt goes to both: Alt+F4 is still the other PC's, up and all.
+		assert_eq!(tap(&mut shared, alt, true), (false, vec![(ALT, true)]));
+		assert!(tap(&mut shared, event(0x73, 0x3E, false), true).0);
+		assert_eq!(tap(&mut shared, alt, false), (false, vec![(ALT, false)]));
+		assert!(tap(&mut shared, event(0x73, 0x3E, false), false).0);
+		// With Tab it is this PC's alone, until it goes up.
+		tap(&mut shared, alt, true);
+		assert_eq!(
+			tap(&mut shared, tab, true),
+			(false, vec![(F24, true), (F24, false), (ALT, false)])
+		);
+		assert!(shared.forwarded.is_empty());
+		for (key, down) in [(tab, false), (tab, true), (tab, false), (alt, false)] {
+			assert_eq!(tap(&mut shared, key, down), (false, vec![]));
+		}
+		// So is everything with the Windows key, which no longer ends control.
+		for (key, down) in [(windows, true), (w, true), (w, false), (windows, false)] {
+			assert_eq!(tap(&mut shared, key, down), (false, vec![]));
+		}
+		assert!(shared.caught.is_empty() && shared.swallowed.is_empty());
+		assert_eq!(tap(&mut shared, w, true), (true, vec![(0x11, true)]));
+		// Another window in front: the key is its own, but one already down there goes up.
+		let pressed = decide(&mut shared, &event(0x41, 0x1E, false), false);
+		assert!(!pressed.0 && pressed.1.is_empty());
+		let up = decide(&mut shared, &KeyEvent { down: false, ..w }, false);
+		assert!(up.0 && up.1.len() == 1 && shared.forwarded.is_empty());
+	}
+
+	#[test]
+	fn the_mouse_steers_the_other_screen_in_its_own_counts() {
+		use net::{Input, MouseButton::Left};
+		let area = egui::Rect::from_min_size(egui::pos2(100.0, 0.0), egui::vec2(1000.0, 500.0));
+		let mut steer = Steer::new(area, 0.5);
+		let motion = |dx, dy| [MouseEvent::Motion { dx, dy }];
+		let button = |down| [MouseEvent::Button { button: Left, down }];
+		let at = |x, y, dx, dy| Input::Move { x, y, dx, dy };
+		let middle = Some((600, 250));
+		// Half a count is kept, not lost: three single counts make two of theirs at most.
+		let moved = (0..4)
+			.map(|_| match steer.inputs(&motion(1, 0), middle)[..] {
+				[Input::Move { x, y, dx, .. }] => {
+					assert_eq!((x, y), (0.5, 0.5));
+					dx
+				}
+				_ => panic!("one move"),
+			})
+			.sum::<i32>();
+		assert_eq!(moved, 2);
+		// A click lands where the pointer is.
+		assert_eq!(
+			steer.inputs(&button(true), middle),
+			[
+				at(0.5, 0.5, 0, 0),
+				Input::Button {
+					button: Left,
+					down: true
+				}
+			]
+		);
+		// Dragging goes on past the edge; after letting go there it stays, without clicks.
+		assert_eq!(
+			steer.inputs(&motion(-20, 0), Some((20, 250))),
+			[at(0.0, 0.5, -10, 0)]
+		);
+		assert_eq!(steer.inputs(&button(false), Some((20, 250))).len(), 2);
+		assert!(steer.held.is_empty());
+		assert!(steer.inputs(&motion(-20, 0), Some((20, 250))).is_empty());
+		assert!(steer.inputs(&button(true), None).is_empty() && steer.held.is_empty());
+		assert!(steer.inputs(&[], None).is_empty());
+		// In a game only the motion counts, wherever the pointer is.
+		steer.relative = true;
+		assert_eq!(
+			steer.inputs(&motion(0, 8), Some((20, 250))),
+			[at(0.0, 0.5, 0, 4)]
+		);
+		assert_eq!(steer.inputs(&button(true), None).len(), 2);
+	}
+
+	#[test]
+	fn keys_are_replayed_the_way_windows_takes_them() {
 		for (name, reported, sent) in [
 			("W", event(0x57, 0x11, false), Some((0x11, false))),
 			("Up", event(0x26, 0x48, true), Some((0x48, true))),

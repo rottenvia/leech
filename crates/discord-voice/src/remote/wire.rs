@@ -31,6 +31,17 @@ pub(super) const KEYFRAME: u8 = 9;
 pub(super) const LOSS: u8 = 10;
 pub(super) const INPUT: u8 = 11;
 pub(super) const HELD: u8 = 12;
+/// Viewer to host, on change and every 100 ms: what the viewer is up to, as [`VIEW_AWAY`] and
+/// [`VIEW_FAST`]. From 0.1.29; older ones ignore it, as either side ignores any type it does not
+/// know. A payload may grow: readers take the bytes they know.
+pub(super) const VIEW: u8 = 13;
+/// Host to viewer, with every state: its mouse's counts per inch, 0 when it does not know.
+pub(super) const MOUSE: u8 = 14;
+
+/// The viewer is in another window: nothing it holds or sends counts.
+pub(super) const VIEW_AWAY: u8 = 1;
+/// The viewer decodes fast enough for 120 pictures a second.
+pub(super) const VIEW_FAST: u8 = 2;
 
 /// Goodbye reasons.
 pub(super) const BYE_ENDED: u8 = 0;
