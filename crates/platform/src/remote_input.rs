@@ -185,8 +185,21 @@ impl Injector {
 	}
 
 	/// From now on input goes out through the administrator helper, until it is gone.
-	pub fn use_helper(&mut self, helper: Helper) {
-		self.system.helper = Some(helper);
+	/// `None` lets it go.
+	pub fn use_helper(&mut self, helper: Option<Helper>) {
+		// What is held goes up the way it went down.
+		self.release_all();
+		self.system.helper = helper;
+	}
+
+	/// The host's pause and take-over keys, for the helper to catch where this PC's own
+	/// keyboard hook sees nothing.
+	pub fn watch_keys(&mut self, keys: [Option<(u16, bool)>; 2]) {
+		if let Some(helper) = &mut self.system.helper
+			&& !helper.watch(keys)
+		{
+			self.system.helper = None;
+		}
 	}
 
 	pub fn helper_running(&self) -> bool {
@@ -647,7 +660,7 @@ mod windows_input {
 	}
 
 	/// The mandatory integrity level (UIPI's rank) of a process, or of this one.
-	fn integrity(process: Option<u32>) -> Option<u32> {
+	pub(super) fn integrity(process: Option<u32>) -> Option<u32> {
 		// SAFETY: every handle opened here is closed here; the label is read from a buffer
 		// aligned for it that GetTokenInformation filled, and its SID points inside it.
 		unsafe {

@@ -4,6 +4,15 @@
 //! router forwards them. Windows never asks about UDP on its own and only an administrator may
 //! add rules, so Leech asks Windows to add one (the UAC prompt) when none lets it in.
 
+/// Held while Windows asks for administrator rights, so Leech's prompts come one at a time.
+#[cfg(target_os = "windows")]
+pub(crate) fn one_prompt() -> std::sync::MutexGuard<'static, ()> {
+	static PROMPT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+	PROMPT
+		.lock()
+		.unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// What became of the rule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Inbound {
@@ -178,8 +187,11 @@ mod native {
 			nShow: SW_HIDE.0,
 			..Default::default()
 		};
+		let prompt = super::one_prompt();
 		// SAFETY: every string is terminated and outlives the call; `info` is sized for it.
-		if let Err(error) = unsafe { ShellExecuteExW(&mut info) } {
+		let started = unsafe { ShellExecuteExW(&mut info) };
+		drop(prompt);
+		if let Err(error) = started {
 			return if error.code() == ERROR_CANCELLED.to_hresult() {
 				Inbound::Declined
 			} else {

@@ -25,8 +25,6 @@ pub struct HostStatus {
 	pub ended: Option<End>,
 	pub rtt_ms: u32,
 	pub kbps: u32,
-	/// Input aimed at programs running as administrator, which Windows blocked; counts up.
-	pub refused_elevated: u32,
 	/// The administrator helper replays the input (from the moment it is handed over).
 	pub admin: bool,
 }
@@ -55,7 +53,8 @@ enum Command {
 	Sync(Vec<(u16, bool)>, Vec<MouseButton>, bool, bool),
 	ReleaseAll,
 	Screen(ScreenRect),
-	Helper(Helper),
+	Helper(Option<Helper>),
+	WatchKeys([Option<(u16, bool)>; 2]),
 }
 
 pub struct Host {
@@ -65,14 +64,8 @@ pub struct Host {
 	hand: Hand,
 	/// The input thread's queue; it does not keep that thread alive.
 	inject: mpsc::WeakSender<Command>,
-	input: Arc<InputState>,
-}
-
-/// What the input thread tells the interface.
-#[derive(Default)]
-struct InputState {
-	elevated: AtomicU32,
-	admin: AtomicBool,
+	/// The administrator helper runs; the input thread clears it when it is gone.
+	admin: Arc<AtomicBool>,
 }
 
 /// The host taking its PC back while a key is held: the controller's input is ignored and
@@ -111,15 +104,15 @@ impl Host {
 		}
 		let kbps = Arc::new(AtomicU32::new(0));
 		let hand = Hand(Arc::new(watch::channel(false).0));
-		let input = Arc::new(InputState::default());
-		match launch(&mut link, config, kbps.clone(), &hand, input.clone()) {
+		let admin = Arc::new(AtomicBool::new(false));
+		match launch(&mut link, config, kbps.clone(), &hand, admin.clone()) {
 			Ok((config, inject)) => Ok(Self {
 				link,
 				config,
 				kbps,
 				hand,
 				inject,
-				input,
+				admin,
 			}),
 			Err(error) => {
 				shared.finish(End::Failed(error), Some(wire::BYE_FAILED));
@@ -143,24 +136,33 @@ impl Host {
 			ended: shared.ended(),
 			rtt_ms: shared.rtt(),
 			kbps: self.kbps.load(Ordering::Relaxed),
-			refused_elevated: self.input.elevated.load(Ordering::Relaxed),
-			admin: self.input.admin.load(Ordering::Relaxed),
+			admin: self.admin.load(Ordering::Relaxed),
 		}
 	}
 
-	/// Sends the input through the administrator helper from now on. The helper ends with the
-	/// session; false when the session already ended (the helper is closed then too).
-	pub fn use_helper(&self, helper: Helper) -> bool {
+	/// Sends the input through the administrator helper from now on, or (`None`) no longer. The
+	/// helper ends with the session; false when that already ended (the helper closes then too).
+	pub fn use_helper(&self, helper: Option<Helper>) -> bool {
 		// Set first: the input thread clears it once it loses the helper, which may be soon.
-		self.input.admin.store(true, Ordering::Relaxed);
-		let sent = self
-			.inject
-			.upgrade()
-			.is_some_and(|inject| inject.try_send(Command::Helper(helper)).is_ok());
+		let running = helper.is_some();
+		self.admin.store(running, Ordering::Relaxed);
+		let sent = self.order(Command::Helper(helper));
 		if !sent {
-			self.input.admin.store(false, Ordering::Relaxed);
+			self.admin.store(false, Ordering::Relaxed);
 		}
 		sent
+	}
+
+	/// The host's pause and take-over keys, which the helper catches while a program running as
+	/// administrator has focus.
+	pub fn watch_keys(&self, keys: [Option<(u16, bool)>; 2]) -> bool {
+		self.order(Command::WatchKeys(keys))
+	}
+
+	fn order(&self, command: Command) -> bool {
+		self.inject
+			.upgrade()
+			.is_some_and(|inject| inject.try_send(command).is_ok())
 	}
 
 	pub fn end(&self) {
@@ -177,7 +179,7 @@ fn launch(
 	config: HostConfig,
 	kbps: Arc<AtomicU32>,
 	hand: &Hand,
-	input: Arc<InputState>,
+	admin: Arc<AtomicBool>,
 ) -> Result<(watch::Sender<HostConfig>, mpsc::WeakSender<Command>), &'static str> {
 	let shared = link.shared.clone();
 	let mut inbox = link
@@ -217,7 +219,7 @@ fn launch(
 	let (taken, noted) = (hand.0.subscribe(), refused.clone());
 	std::thread::Builder::new()
 		.name("remote-input".into())
-		.spawn(move || inject_loop(rect, commands, &taken, &noted, &input))
+		.spawn(move || inject_loop(rect, commands, &taken, &noted, &admin))
 		.map_err(|_| "Remote control input could not start")?;
 
 	let audio = Arc::new(AtomicBool::new(config.audio));
@@ -270,7 +272,7 @@ fn inject_loop(
 	mut commands: mpsc::Receiver<Command>,
 	taken: &watch::Receiver<bool>,
 	refused: &AtomicU8,
-	input: &InputState,
+	admin: &AtomicBool,
 ) {
 	let _resolution = crate::timer::Resolution::acquire();
 	let mut injector = Injector::new(rect);
@@ -288,7 +290,11 @@ fn inject_loop(
 			}
 			Command::ReleaseAll => injector.release_all(),
 			Command::Screen(rect) => injector.set_screen(rect),
-			Command::Helper(helper) => injector.use_helper(helper),
+			Command::Helper(helper) => {
+				injector.use_helper(helper);
+				continue;
+			}
+			Command::WatchKeys(keys) => injector.watch_keys(keys),
 		}
 		let noted = injector.take_refused();
 		let bits =
@@ -296,15 +302,12 @@ fn inject_loop(
 		if bits != 0 {
 			refused.fetch_or(bits, Ordering::Relaxed);
 		}
-		if noted.elevated {
-			input.elevated.fetch_add(1, Ordering::Relaxed);
-		}
 		// A write to the helper failed: it is gone.
 		if helper && !injector.helper_running() {
-			input.admin.store(false, Ordering::Relaxed);
+			admin.store(false, Ordering::Relaxed);
 		}
 	}
-	input.admin.store(false, Ordering::Relaxed);
+	admin.store(false, Ordering::Relaxed);
 }
 
 struct Control {
