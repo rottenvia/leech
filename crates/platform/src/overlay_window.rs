@@ -7,10 +7,14 @@
 /// paints an old title bar. Puts it exactly over `place` (left, top, width and height in
 /// physical pixels), wherever the toolkit made it, and leaves it out of every screen capture
 /// when `private`. Does nothing while there is no such window; the toolkit may undo it, so call
-/// this while it is wanted.
+/// this while it is wanted. It is on screen from the second call on: until then Windows may show
+/// its own white in it.
 #[cfg(target_os = "windows")]
 pub fn prepare(title: &str, place: Option<[i32; 4]>, through: bool, private: bool) {
 	use windows::Win32::Foundation::{HWND, RECT};
+	use windows::Win32::Graphics::Dwm::{
+		DWM_CLOAKED_APP, DWMWA_CLOAK, DWMWA_CLOAKED, DwmGetWindowAttribute, DwmSetWindowAttribute,
+	};
 	use windows::Win32::Graphics::Gdi::{
 		BLACKNESS, CLR_INVALID, GdiFlush, GetPixel, GetWindowDC, PatBlt, ReleaseDC,
 	};
@@ -78,7 +82,14 @@ pub fn prepare(title: &str, place: Option<[i32; 4]>, through: bool, private: boo
 			let flags = SWP_NOACTIVATE | SWP_NOZORDER;
 			let _ = SetWindowPos(window, None, left, top, width, height, flags);
 		}
-		if !IsWindowVisible(window).as_bool() {
+		let cloak = |on: i32| {
+			let _ = DwmSetWindowAttribute(window, DWMWA_CLOAK, (&raw const on).cast(), 4);
+		};
+		let mut cloaked = 0u32;
+		let seen = DwmGetWindowAttribute(window, DWMWA_CLOAKED, (&raw mut cloaked).cast(), 4);
+		let opening = !IsWindowVisible(window).as_bool();
+		if opening {
+			cloak(1);
 			let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
 		}
 		// What Windows painted into it along the way would shine through the toolkit's own
@@ -96,6 +107,9 @@ pub fn prepare(title: &str, place: Option<[i32; 4]>, through: bool, private: boo
 			}
 		}
 		ReleaseDC(Some(window), canvas);
+		if !opening && seen.is_ok() && cloaked & DWM_CLOAKED_APP != 0 {
+			cloak(0);
+		}
 	}
 }
 
@@ -106,6 +120,7 @@ pub fn prepare(_title: &str, _place: Option<[i32; 4]>, _through: bool, _private:
 mod tests {
 	use super::prepare;
 	use windows::Win32::Foundation::RECT;
+	use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 	use windows::Win32::UI::WindowsAndMessaging::{
 		CreateWindowExW, DestroyWindow, GWL_EXSTYLE, GWL_STYLE, GetWindowDisplayAffinity,
 		GetWindowLongW, GetWindowRect, WDA_EXCLUDEFROMCAPTURE, WS_CAPTION, WS_EX_APPWINDOW,
@@ -134,7 +149,16 @@ mod tests {
 				None,
 			)
 			.unwrap();
+			let hidden = || {
+				let mut cloaked = 0u32;
+				let out = (&raw mut cloaked).cast();
+				DwmGetWindowAttribute(window, DWMWA_CLOAKED, out, 4).unwrap();
+				cloaked != 0
+			};
 			prepare(&title, Some([-6000, -5000, 120, 90]), true, true);
+			assert!(hidden());
+			prepare(&title, Some([-6000, -5000, 120, 90]), true, true);
+			assert!(!hidden());
 			let (mut at, mut affinity) = (RECT::default(), 0);
 			GetWindowRect(window, &mut at).unwrap();
 			let excluded = GetWindowDisplayAffinity(window, &mut affinity);

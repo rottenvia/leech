@@ -90,6 +90,14 @@ impl Hand {
 	}
 }
 
+/// How this PC's pointer stands, which decides how the viewer's moves.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Pointer {
+	hidden: bool,
+	/// A game holds it in place while the viewer drags.
+	pinned: bool,
+}
+
 /// Refusals the injector noted, reported in the next state.
 const REFUSED_OWN: u8 = 1;
 const REFUSED_ELEVATED: u8 = 2;
@@ -243,9 +251,13 @@ fn launch(
 	let rect = rect(screen);
 	let refused = Arc::new(AtomicU8::new(0));
 	let (taken, noted) = (hand.0.subscribe(), refused.clone());
+	let (pointer, moved) = watch::channel(Pointer {
+		hidden: cursor_hidden(),
+		pinned: false,
+	});
 	std::thread::Builder::new()
 		.name("remote-input".into())
-		.spawn(move || inject_loop(rect, commands, &taken, &noted, &admin))
+		.spawn(move || inject_loop(rect, commands, &taken, &noted, &admin, &pointer))
 		.map_err(|_| "Remote control input could not start")?;
 
 	let audio = Arc::new(AtomicBool::new(config.audio));
@@ -256,6 +268,7 @@ fn launch(
 		runtime.spawn(send_audio(shared.clone(), chunks, audio.clone()));
 	}
 	let weak = inject.downgrade();
+	let pointer = *moved.borrow();
 	let control = Control {
 		shared,
 		inject,
@@ -274,7 +287,8 @@ fn launch(
 		display,
 		screen,
 		stream,
-		relative_mouse: cursor_hidden(),
+		pointer,
+		moved,
 		keyframe_at: Instant::now(),
 		kbps,
 		measured: (Instant::now(), 0),
@@ -305,6 +319,7 @@ fn inject_loop(
 	taken: &watch::Receiver<bool>,
 	refused: &AtomicU8,
 	admin: &AtomicBool,
+	pointer: &watch::Sender<Pointer>,
 ) {
 	let _resolution = crate::timer::Resolution::acquire();
 	let mut injector = Injector::new(rect);
@@ -328,6 +343,11 @@ fn inject_loop(
 			}
 			Command::WatchKeys(keys) => injector.watch_keys(keys),
 		}
+		let now = Pointer {
+			hidden: cursor_hidden(),
+			pinned: injector.pointer_pinned(),
+		};
+		pointer.send_if_modified(|before| std::mem::replace(before, now) != now);
 		let noted = injector.take_refused();
 		let bits =
 			(u8::from(noted.own) * REFUSED_OWN) | (u8::from(noted.elevated) * REFUSED_ELEVATED);
@@ -358,7 +378,9 @@ struct Control {
 	display: Display,
 	screen: (u32, u32),
 	stream: (u32, u32),
-	relative_mouse: bool,
+	pointer: Pointer,
+	/// The same as the input thread sees it, at once.
+	moved: watch::Receiver<Pointer>,
 	keyframe_at: Instant,
 	kbps: Arc<AtomicU32>,
 	measured: (Instant, u64),
@@ -406,12 +428,22 @@ impl Control {
 					}
 					self.send_state().await;
 				}
+				changed = self.moved.changed() => {
+					if changed.is_err() {
+						break;
+					}
+					self.pointer = *self.moved.borrow_and_update();
+					// The viewer's pointer waits for it: twice, in case one gets lost.
+					self.send_state().await;
+					self.send_state().await;
+				}
 				_ = tick.tick() => {
 					ticks = ticks.wrapping_add(1);
-					let relative_mouse = cursor_hidden();
+					// The input thread looks only while there is input.
+					let hidden = cursor_hidden();
 					self.report |= self.refused.swap(0, Ordering::Relaxed);
-					let mut changed = relative_mouse != self.relative_mouse || self.report != 0;
-					self.relative_mouse = relative_mouse;
+					let mut changed = hidden != self.pointer.hidden || self.report != 0;
+					self.pointer.hidden = hidden;
 					if ticks.is_multiple_of(STATE_TICKS) {
 						if let Some(result) = worker.result() {
 							let reason = result.err().unwrap_or("Screen capture stopped");
@@ -549,7 +581,8 @@ impl Control {
 			refused_own: self.report & REFUSED_OWN != 0,
 			refused_elevated: self.report & REFUSED_ELEVATED != 0,
 			audio: self.config.audio,
-			relative_mouse: self.relative_mouse,
+			relative_mouse: self.pointer.hidden || self.pointer.pinned,
+			pointer_shown: self.pointer.pinned && !self.pointer.hidden,
 			screen: (narrow(self.screen.0), narrow(self.screen.1)),
 			stream: (narrow(self.stream.0), narrow(self.stream.1)),
 			content: content(self.screen, self.stream).map(narrow),
@@ -584,6 +617,7 @@ fn content(screen: (u32, u32), stream: (u32, u32)) -> [u32; 4] {
 async fn send_video(shared: Arc<Shared>, mut frames: mpsc::Receiver<EncodedFrame>) {
 	let mut stop = shared.stop.subscribe();
 	let mut payload = [0; wire::MAX_PAYLOAD];
+	let mut repairs = Vec::new();
 	let mut id = 0u32;
 	loop {
 		let frame = tokio::select! {
@@ -596,7 +630,13 @@ async fn send_video(shared: Arc<Shared>, mut frames: mpsc::Receiver<EncodedFrame
 			continue;
 		}
 		id = id.wrapping_add(1);
+		let groups = wire::repairs(count);
+		repairs.clear();
+		repairs.resize(groups * wire::MAX_FRAGMENT, 0);
+		let last = frame.data.len() - (count - 1) * wire::MAX_FRAGMENT;
 		for (index, data) in frame.data.chunks(wire::MAX_FRAGMENT).enumerate() {
+			let start = index % groups * wire::MAX_FRAGMENT;
+			wire::combine(&mut repairs[start..start + wire::MAX_FRAGMENT], data);
 			if index > 0 && index.is_multiple_of(BURST) {
 				tokio::time::sleep(Duration::from_millis(1)).await;
 				if *stop.borrow() {
@@ -613,6 +653,19 @@ async fn send_video(shared: Arc<Shared>, mut frames: mpsc::Receiver<EncodedFrame
 			}
 			.write(&mut payload);
 			shared.send(wire::VIDEO, &payload[..len]).await;
+		}
+		// A lost fragment would stop the picture until a whole new one was asked for and came.
+		for (index, data) in repairs.chunks(wire::MAX_FRAGMENT).enumerate() {
+			let len = wire::Fragment {
+				frame: id,
+				index: index as u16,
+				count: count as u16,
+				keyframe: frame.keyframe,
+				timestamp: last as u32,
+				data: if count == 1 { &data[..last] } else { data },
+			}
+			.write(&mut payload);
+			shared.send(wire::REPAIR, &payload[..len]).await;
 		}
 	}
 }

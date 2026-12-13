@@ -35,16 +35,19 @@ fn push(events: &mut Vec<MouseEvent>, event: MouseEvent) {
 }
 
 #[cfg(target_os = "windows")]
-pub use windows_mouse::{RawMouse, in_front, pointer};
+pub(crate) use windows_mouse::moved;
+#[cfg(target_os = "windows")]
+pub use windows_mouse::{RawMouse, in_front, place, pointer};
 
 #[cfg(target_os = "windows")]
 mod windows_mouse {
 	use super::{MouseButton, MouseEvent, push};
+	use std::sync::atomic::{AtomicIsize, Ordering};
 	use std::sync::mpsc;
 	use std::thread::JoinHandle;
 	use std::time::{Duration, Instant};
-	use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
-	use windows::Win32::Graphics::Gdi::ScreenToClient;
+	use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, POINT, WPARAM};
+	use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 	use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 	use windows::Win32::System::Threading::{
 		GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId, INFINITE, SetThreadPriority,
@@ -59,7 +62,8 @@ mod windows_mouse {
 		CreateWindowExW, DestroyWindow, DispatchMessageW, GetCursorPos, GetForegroundWindow,
 		GetSystemMetrics, GetWindowThreadProcessId, HWND_MESSAGE, MSG, MWMO_INPUTAVAILABLE,
 		MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostThreadMessageW, QS_ALLINPUT,
-		SM_SWAPBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_INPUT, WM_QUIT, WindowFromPoint,
+		SM_SWAPBUTTON, SetCursorPos, WINDOW_EX_STYLE, WINDOW_STYLE, WM_INPUT, WM_QUIT,
+		WindowFromPoint,
 	};
 	use windows::core::w;
 
@@ -67,6 +71,15 @@ mod windows_mouse {
 	const GAP: Duration = Duration::from_millis(2);
 	/// The mouse stands still after this long.
 	const SETTLE: Duration = Duration::from_millis(8);
+
+	/// The device that moved last, 0 while none has.
+	static MOVED: AtomicIsize = AtomicIsize::new(0);
+
+	/// The mouse that moved last while a [`RawMouse`] ran, as Windows numbers its input devices.
+	pub(crate) fn moved() -> Option<HANDLE> {
+		let device = MOVED.load(Ordering::Relaxed);
+		(device != 0).then_some(HANDLE(device as _))
+	}
 
 	const GENERIC_DESKTOP: u16 = 1;
 	const MOUSE: u16 = 2;
@@ -103,6 +116,18 @@ mod windows_mouse {
 			ScreenToClient(window, &mut at)
 				.as_bool()
 				.then_some((at.x, at.y))
+		}
+	}
+
+	/// Puts the pointer at (`x`, `y`) of this program's window in front, as [`pointer`] gives it.
+	pub fn place((x, y): (i32, i32)) {
+		let Some(window) = own_front() else { return };
+		let mut at = POINT { x, y };
+		// SAFETY: converts one point and moves the pointer there.
+		unsafe {
+			if ClientToScreen(window, &mut at).as_bool() {
+				let _ = SetCursorPos(at.x, at.y);
+			}
 		}
 	}
 
@@ -281,6 +306,11 @@ mod windows_mouse {
 		}
 		// SAFETY: the header says the data is a mouse's; a plain query.
 		let (mouse, swapped) = unsafe { (input.data.mouse, GetSystemMetrics(SM_SWAPBUTTON) != 0) };
+		// Programs that move the pointer come without a device.
+		let device = input.header.hDevice.0 as isize;
+		if device != 0 && (mouse.lLastX != 0 || mouse.lLastY != 0) {
+			MOVED.store(device, Ordering::Relaxed);
+		}
 		decode(&mouse, swapped, events);
 	}
 
@@ -373,6 +403,9 @@ pub fn in_front() -> bool {
 pub fn pointer() -> Option<(i32, i32)> {
 	None
 }
+
+#[cfg(not(target_os = "windows"))]
+pub fn place(_at: (i32, i32)) {}
 
 #[cfg(test)]
 mod tests {

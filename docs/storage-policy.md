@@ -687,8 +687,8 @@ The launch splash paints before themes load, so the same record keeps the last t
 colours: five premultiplied RGBA values and a dark flag, with an opaque canvas. A theme's
 background image is never stored there. The same record holds the optional custom loading
 colours (two RGB triples) and what remote control remembers: three optional (scan code, extended)
-pairs, the dismissed pause-key warning flag, the mouse's counts per inch if set (50..=32,000)
-and its speed on the other PC (25..=400 %). A flag there hides who watches a share.
+pairs, the dismissed pause-key warning flag and the mouse's counts per inch if set by hand
+(50..=60,000). A flag there hides who watches a share.
 Notification opt-in, hidden-channel visibility, primary RGB color, audio devices (up to 1,024 bytes each),
 input profile/custom processing, push-to-talk, gain, keyboard and mouse-button bindings and the global-keybind
 switch (enabled by default) are saved in the device-wide `app_preferences`

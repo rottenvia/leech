@@ -6,6 +6,9 @@
 pub mod helper;
 pub use helper::Helper;
 
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
 /// Tags every event this module injects, so this PC's own keyboard hook can tell the
 /// controller's keys from other injected ones (remappers, on-screen keyboards).
 pub const INJECTED_MARK: usize = 0x4C45_4543;
@@ -75,6 +78,19 @@ enum Target {
 	Elevated,
 }
 
+/// Where the pointer was put while the controller holds a button. Many games put it back each
+/// time then, to turn the view, without hiding it: from there on they get the motion itself.
+#[derive(Default)]
+struct Drag {
+	trail: VecDeque<(Instant, (i32, i32))>,
+	/// Something put it back; stays until every button is up.
+	pinned: bool,
+}
+/// By then the pointer is where it was put, through the administrator helper too.
+const ARRIVED: Duration = Duration::from_millis(12);
+/// Pixels it may be off.
+const NEAR: i32 = 2;
+
 /// With the administrator helper running, a program running as administrator takes input
 /// like any other. Leech's own windows still refuse it.
 fn route(target: Target, helper: bool) -> Target {
@@ -126,6 +142,8 @@ trait Output {
 	fn send(&mut self, events: &[Out]);
 	/// The host's cursor is hidden or captured, so moves go out relative.
 	fn captured(&self) -> bool;
+	/// The pixel the host's cursor is at.
+	fn pointer(&self) -> Option<(i32, i32)>;
 	/// Where a press goes: the window in front for keys (`None`), or the one under the
 	/// pointer, at the pixel this injector last moved it to when it knows it.
 	fn target(&mut self, pointer: Option<Option<(i32, i32)>>) -> Target;
@@ -156,6 +174,9 @@ impl Output for System {
 	fn captured(&self) -> bool {
 		cursor_hidden()
 	}
+	fn pointer(&self) -> Option<(i32, i32)> {
+		cursor_place()
+	}
 	fn target(&mut self, pointer: Option<Option<(i32, i32)>>) -> Target {
 		route(target(pointer), self.helper.is_some())
 	}
@@ -169,6 +190,7 @@ pub struct Injector {
 	/// The pixel of the last absolute move; Windows may not have moved the cursor there yet
 	/// when the press right after it is checked.
 	at: Option<(i32, i32)>,
+	drag: Drag,
 	system: System,
 }
 
@@ -180,6 +202,7 @@ impl Injector {
 			buttons: Vec::new(),
 			refused: Refused::default(),
 			at: None,
+			drag: Drag::default(),
 			system: System::default(),
 		}
 	}
@@ -223,6 +246,28 @@ impl Injector {
 	/// What was refused since the last call.
 	pub fn take_refused(&mut self) -> Refused {
 		std::mem::take(&mut self.refused)
+	}
+
+	/// A program holds the pointer in place under the controller's drag, which is motion now.
+	pub fn pointer_pinned(&self) -> bool {
+		self.drag.pinned && !self.buttons.is_empty()
+	}
+
+	/// Looks whether a program put the pointer back since the drag last moved it.
+	fn pinned(&mut self, out: &impl Output) -> bool {
+		if self.buttons.is_empty() {
+			self.drag = Drag::default();
+		}
+		let Drag { trail, pinned } = &mut self.drag;
+		if !*pinned && let Some(last) = trail.iter().rposition(|(at, _)| at.elapsed() >= ARRIVED) {
+			trail.drain(..last);
+			*pinned = out.pointer().is_some_and(|(x, y)| {
+				!trail
+					.iter()
+					.any(|(_, (a, b))| (a - x).abs() <= NEAR && (b - y).abs() <= NEAR)
+			});
+		}
+		*pinned
 	}
 
 	/// Whether a new press may go to its window; notes the ones that do not get there.
@@ -273,11 +318,12 @@ impl Injector {
 	fn apply_to(&mut self, out: &mut impl Output, input: Input, keyboard: bool, mouse: bool) {
 		match input {
 			Input::Move { x, y, dx, dy } if mouse => {
-				let event = if out.captured() {
+				let event = if out.captured() || self.pinned(out) {
 					if dx == 0 && dy == 0 {
 						return;
 					}
 					self.at = None;
+					self.drag.trail.clear();
 					Out::Relative { dx, dy }
 				} else {
 					let at = (
@@ -285,6 +331,9 @@ impl Injector {
 						pixel(y, self.screen.y, self.screen.height),
 					);
 					self.at = Some(at);
+					if !self.buttons.is_empty() {
+						self.drag.trail.push_back((Instant::now(), at));
+					}
 					Out::Absolute { x: at.0, y: at.1 }
 				};
 				out.send(&[event]);
@@ -457,7 +506,7 @@ fn normalize(pixel: i32, origin: i32, size: i32) -> i32 {
 #[cfg(target_os = "windows")]
 pub use windows_input::cursor_hidden;
 #[cfg(target_os = "windows")]
-use windows_input::{send, target};
+use windows_input::{cursor_place, send, target};
 
 #[cfg(target_os = "windows")]
 mod windows_input {
@@ -694,6 +743,13 @@ mod windows_input {
 		}
 	}
 
+	pub(super) fn cursor_place() -> Option<(i32, i32)> {
+		let mut at = POINT::default();
+		// SAFETY: writes the one point it is given; fails on the secure desktop.
+		unsafe { GetCursorPos(&mut at) }.ok()?;
+		Some((at.x, at.y))
+	}
+
 	/// True while the host's cursor is hidden (a game captured the mouse): the viewer then
 	/// sends relative motion and locks its own pointer.
 	pub fn cursor_hidden() -> bool {
@@ -726,6 +782,11 @@ fn target(_pointer: Option<Option<(i32, i32)>>) -> Target {
 	Target::Open
 }
 
+#[cfg(not(target_os = "windows"))]
+fn cursor_place() -> Option<(i32, i32)> {
+	None
+}
+
 /// True while the host's cursor is hidden (a game captured the mouse): the viewer then sends
 /// relative motion and locks its own pointer.
 #[cfg(not(target_os = "windows"))]
@@ -740,6 +801,7 @@ mod tests {
 	struct Recorder {
 		sent: Vec<Out>,
 		captured: bool,
+		pointer: Option<(i32, i32)>,
 		target: Target,
 	}
 	impl Default for Recorder {
@@ -747,6 +809,7 @@ mod tests {
 			Self {
 				sent: Vec::new(),
 				captured: false,
+				pointer: None,
 				target: Target::Open,
 			}
 		}
@@ -757,6 +820,9 @@ mod tests {
 		}
 		fn captured(&self) -> bool {
 			self.captured
+		}
+		fn pointer(&self) -> Option<(i32, i32)> {
+			self.pointer
 		}
 		fn target(&mut self, _pointer: Option<Option<(i32, i32)>>) -> Target {
 			self.target
@@ -872,6 +938,51 @@ mod tests {
 				}
 			]
 		);
+	}
+
+	#[test]
+	fn a_drag_whose_pointer_is_put_back_turns_into_motion() {
+		let mut out = Recorder::default();
+		let mut injector = Injector::new(SCREEN);
+		let right = |down| Input::Button {
+			button: MouseButton::Right,
+			down,
+		};
+		let moved = |x| Input::Move {
+			x,
+			y: 0.5,
+			dx: 5,
+			dy: 0,
+		};
+		let settle = || std::thread::sleep(ARRIVED + Duration::from_millis(2));
+		let (middle, motion) = ((-960, 540), Out::Relative { dx: 5, dy: 0 });
+		let pinned = |injector: &mut Injector, out: &mut Recorder, x| {
+			injector.apply_to(out, moved(x), true, true);
+			out.take() == [motion]
+		};
+		// No button, or a desktop where the pointer stays where the drag takes it: places.
+		out.pointer = Some((-100, 10));
+		assert!(!pinned(&mut injector, &mut out, 0.5));
+		settle();
+		assert!(!pinned(&mut injector, &mut out, 0.5));
+		injector.apply_to(&mut out, right(true), true, true);
+		out.take();
+		out.pointer = Some(middle);
+		assert!(!pinned(&mut injector, &mut out, 0.6));
+		out.pointer = Some((-768, 541));
+		settle();
+		assert!(!pinned(&mut injector, &mut out, 0.7));
+		// Not there yet is not put back.
+		assert!(!pinned(&mut injector, &mut out, 0.8));
+		assert!(!injector.pointer_pinned());
+		// A game puts it back where the drag began.
+		out.pointer = Some(middle);
+		settle();
+		assert!(pinned(&mut injector, &mut out, 0.9) && injector.pointer_pinned());
+		assert!(pinned(&mut injector, &mut out, 0.9));
+		injector.apply_to(&mut out, right(false), true, true);
+		out.take();
+		assert!(!injector.pointer_pinned() && !pinned(&mut injector, &mut out, 0.5));
 	}
 
 	#[test]
