@@ -2077,6 +2077,22 @@ impl Desktop {
 			messaging.preview_settings(&page);
 		}
 		#[cfg(feature = "demo")]
+		if demo && std::env::args().any(|arg| arg == "--demo-registered-games") {
+			// A hidden game and Spotify, as Added Games lists them.
+			let game =
+				|executable: &str, name: &str, hidden| model::registered_games::RegisteredGame {
+					executable: executable.into(),
+					name: name.into(),
+					application: None,
+					hidden,
+					last_played: None,
+				};
+			messaging.registered_games = vec![
+				game("robloxplayerbeta.exe", "ROBLOX", true),
+				game("spotify.exe", "Spotify", false),
+			];
+		}
+		#[cfg(feature = "demo")]
 		if demo
 			&& let Some(rest) = std::env::args()
 				.find_map(|arg| arg.strip_prefix("--demo-loading-custom").map(str::to_owned))
@@ -2149,7 +2165,9 @@ impl Desktop {
 			if let Some(list) = &state.members {
 				state.members = Some(demo_members(&state, list.guild, list.channel, list.request));
 			}
-			let user = if messaging.share_game_activity {
+			let user = if messaging.share_game_activity
+				|| std::env::args().any(|arg| arg == "--demo-spotify-paused")
+			{
 				state.user.clone().expect("demo has a current user")
 			} else {
 				test_support::message(1, model::Id(20)).author
@@ -3410,10 +3428,16 @@ impl Desktop {
 		);
 		#[cfg(feature = "demo")]
 		if self.state.demo {
-			let activity = self
-				.messaging
-				.share_game_activity
-				.then(game_activity::demo_activity);
+			// `--demo-spotify-paused`: a Spotify track paused at 2:55, as the profile shows it.
+			let activity = if std::env::args().any(|arg| arg == "--demo-spotify-paused") {
+				discord_protocol::spotify::Activity::local("Infrunami", "Steve Lacy", "The Lo-Fis")
+					.and_then(|track| track.timed(175_000, 178_000, false, 1_800_000_000_000))
+					.map(|track| track.display())
+			} else {
+				self.messaging
+					.share_game_activity
+					.then(game_activity::demo_activity)
+			};
 			self.messaging.own_game = activity.as_ref().map(model::RichActivity::summary);
 			self.messaging.running_game = self
 				.messaging
@@ -6835,18 +6859,20 @@ impl Desktop {
 	}
 }
 impl Desktop {
-	/// While the other PC's screen fills the window, a picture shows with the display's next
-	/// refresh: frames replace each other instead of queueing for one refresh each, which kept
-	/// every picture back by up to that long. Other screens stay in step with the display.
+	/// While another PC's screen or a stream is on show, a picture shows with the display's
+	/// next refresh: frames replace each other instead of queueing for one refresh each, which
+	/// kept every picture back by up to that long. Other screens stay in step with the display.
 	fn pace_remote(&mut self, frame: &mut eframe::Frame) {
 		/// The least time between two frames then: a mouse asks for up to 8000 a second.
 		const GAP: Duration = Duration::from_millis(4);
 		use eframe::wgpu::{Backend, PresentMode};
-		let shown = self
-			.messaging
-			.remote
-			.viewing()
-			.is_some_and(|viewing| viewing.capturing)
+		let watching = self
+			.state
+			.voice
+			.active
+			.as_ref()
+			.is_some_and(|call| call.watching.is_some());
+		let shown = (self.messaging.remote.viewing().is_some() || watching)
 			// Others do not always have this mode.
 			&& frame
 				.wgpu_render_state()

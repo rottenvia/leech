@@ -3402,6 +3402,7 @@ settings-activity-status-request-failed = Ayar değişikliği istenemedi. Tekrar
 settings-activity-current-game = Mevcut Oyun
 # Context: activity_settings
 settings-activity-now-playing = Şimdi Oynuyor!
+settings-activity-spotify-listening = Dinlediğiniz şey olarak paylaşılır
 # Context: activity_settings
 settings-activity-stop-detecting-current = Bu oyun değil mi? Algılamayı durdurun.
 # Context: activity_settings

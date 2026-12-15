@@ -139,7 +139,9 @@ const STUN_RETRY: Duration = Duration::from_millis(400);
 /// Socket buffers: a 1080p keyframe arrives as a few hundred datagrams.
 const SOCKET_BUFFER: usize = 4 * 1024 * 1024;
 const PUNCH: Duration = Duration::from_millis(50);
-const KEEPALIVE: Duration = Duration::from_secs(1);
+/// Pings both keep the link open and time it: often enough that the round trip shows a
+/// router queue building up within a second.
+const KEEPALIVE: Duration = Duration::from_millis(200);
 const LOST_AFTER: Duration = Duration::from_secs(6);
 /// The status shows the peer as connected while something arrived this recently.
 const CONNECTED_WITHIN: Duration = Duration::from_secs(3);
@@ -817,8 +819,15 @@ impl Shared {
 				if let Ok(sent) = payload.try_into().map(u64::from_le_bytes)
 					&& let Some(rtt) = self.micros().checked_sub(sent)
 				{
-					self.rtt
-						.store((rtt / 1000).min(60_000) as u32, Ordering::Relaxed);
+					// Smoothed like TCP's, so one late ping is not taken for a queue.
+					let sample = (rtt / 1000).min(60_000) as u32;
+					let old = self.rtt.load(Ordering::Relaxed);
+					let smoothed = if old == 0 {
+						sample
+					} else {
+						(old * 7 + sample) / 8
+					};
+					self.rtt.store(smoothed, Ordering::Relaxed);
 				}
 			}
 			wire::BYE => {

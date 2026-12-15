@@ -288,17 +288,21 @@ impl MessagingUi {
 				if index > 0 {
 					design::card_divider(ui);
 				}
-				design::switch(ui, label, None, value);
-				if design::text_action(
-					ui,
-					&crate::i18n::translate(
-						"notification-settings-notification-settings-preview-sound",
-					),
-				)
-				.clicked()
-				{
-					self.notification_preview = Some(sound);
-				}
+				// The preview belongs to its sound: right under the switch, not a row apart.
+				ui.scope(|ui| {
+					ui.spacing_mut().item_spacing.y = 0.0;
+					design::switch(ui, label, None, value);
+					if design::text_action(
+						ui,
+						&crate::i18n::translate(
+							"notification-settings-notification-settings-preview-sound",
+						),
+					)
+					.clicked()
+					{
+						self.notification_preview = Some(sound);
+					}
+				});
 			}
 			if !self.notification_sound_status.is_empty() {
 				design::card_divider(ui);

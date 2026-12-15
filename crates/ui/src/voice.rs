@@ -2853,6 +2853,8 @@ impl MessagingUi {
 			.open_bool(&mut open)
 			.style(|_: &mut egui::Style| {})
 			.width(340.0)
+			// Clear of the account panel it opens from, like the profile menu.
+			.gap(8.0)
 			.close_behavior(close_behavior)
 			.frame(
 				egui::Frame::popup(&trigger.ctx.style_of(trigger.ctx.theme()))

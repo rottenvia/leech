@@ -652,6 +652,56 @@ fn valid_presence_text(text: &str) -> bool {
 		&& !text.chars().any(char::is_control)
 }
 
+/// What separates the artists from the stopped position in paused listening.
+const PAUSED_MARK: &str = " \u{b7} \u{23f8} ";
+
+/// Paused listening: the artists, then " · ⏸ 2:55 / 3:30". Discord shows it as text; Leech
+/// reads it back with [`paused_playback`] and draws the bar stopped where the track stopped.
+pub fn paused_state(artists: &str, position_ms: u64, duration_ms: u64) -> String {
+	let suffix = format!(
+		"{PAUSED_MARK}{} / {}",
+		clock(position_ms),
+		clock(duration_ms)
+	);
+	let room = 128usize.saturating_sub(suffix.chars().count());
+	let artists: String = artists.chars().take(room).collect();
+	format!("{}{suffix}", artists.trim_end())
+}
+
+/// The artists and the stopped position (milliseconds) of paused listening, if `state` is one.
+pub fn paused_playback(state: &str) -> Option<(&str, u64, u64)> {
+	let (artists, times) = state.rsplit_once(PAUSED_MARK)?;
+	let (position, duration) = times.split_once(" / ")?;
+	let (position, duration) = (parse_clock(position)?, parse_clock(duration)?);
+	(position <= duration && duration > 0).then_some((artists, position, duration))
+}
+
+/// `m:ss`, or `h:mm:ss` from an hour up.
+fn clock(ms: u64) -> String {
+	let seconds = ms / 1000;
+	if seconds >= 3600 {
+		format!(
+			"{}:{:02}:{:02}",
+			seconds / 3600,
+			seconds / 60 % 60,
+			seconds % 60
+		)
+	} else {
+		format!("{}:{:02}", seconds / 60, seconds % 60)
+	}
+}
+
+fn parse_clock(text: &str) -> Option<u64> {
+	let mut seconds = 0u64;
+	for (index, part) in text.split(':').enumerate() {
+		if index > 2 || part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+			return None;
+		}
+		seconds = seconds.checked_mul(60)?.checked_add(part.parse().ok()?)?;
+	}
+	seconds.checked_mul(1000)
+}
+
 /// Fixed-size client session flags for an already-loaded user.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ClientPlatforms {
@@ -968,5 +1018,22 @@ mod notification_metadata_tests {
 		assert!(!valid_mention_roles(&vec![Id(1), Id(1)]));
 		assert!(!valid_mention_roles(&(1..=101).map(Id).collect()));
 		assert!(!valid_mention_roles(&Vec::with_capacity(101)));
+	}
+}
+
+#[cfg(test)]
+mod paused_listening_tests {
+	use super::{paused_playback, paused_state};
+
+	#[test]
+	fn paused_listening_reads_back_where_it_stopped() {
+		let state = paused_state("Artist", 175_400, 210_000);
+		assert_eq!(state, "Artist \u{b7} \u{23f8} 2:55 / 3:30");
+		assert_eq!(paused_playback(&state), Some(("Artist", 175_000, 210_000)));
+		let long = paused_state(&"a".repeat(200), 3_725_000, 4_000_000);
+		assert!(long.chars().count() <= 128);
+		assert_eq!(paused_playback(&long).map(|(_, at, _)| at), Some(3_725_000));
+		assert_eq!(paused_playback("Artist"), None);
+		assert_eq!(paused_playback("Artist \u{b7} \u{23f8} 9:99x / 3:30"), None);
 	}
 }

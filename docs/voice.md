@@ -821,15 +821,20 @@ not). It never records an address. Two PCs whose NATs both pick random ports per
 without a router port or IPv6 on either side, still cannot connect: that needs a relay, which
 Leech does not use.
 
-- **Video:** the primary display, captured and encoded like a Go Live share (1080p, or 720p for
-  smaller displays, at 60 a second, or 120 as described under Latency, low-latency CBR without B-frames, no cursor drawn: the
-  controller's own pointer is the cursor). Frames go in datagrams of at most 1200 bytes,
+- **Video:** the primary display, captured and encoded like a Go Live share at the display's own
+  size (from 0.1.31; before, 1080p or 720p, so a 1440p screen arrived scaled down and blurred),
+  up to 3440×1440 worth of pixels, larger displays scaled to fit; at 60 a second, or 120 as
+  described under Latency; low-latency CBR without B-frames; no cursor drawn: the
+  controller's own pointer is the cursor. Frames go in datagrams of at most 1200 bytes,
   keyframes paced 32 fragments per millisecond. From 0.1.30 one repair (`REPAIR`, XOR) follows for
   every eight fragments and makes up for any one of them. Neighbours belong to different repairs,
   so a short run of losses is covered too. An incomplete frame is dropped after 150 ms
   or when a newer one completes, then frames wait for a keyframe, asked at most every 300 ms.
-  Loss reports every 500 ms scale the bitrate ×0.75 above 3 % loss and ×1.08 below 1 %,
-  between 1 Mbps and the share cap, from 8 Mbps.
+  Loss reports every 500 ms scale the bitrate ×0.75 above 3 % loss or 40 ms of queue, hold it
+  above 1 % or 15 ms, and ×1.1 otherwise, from 8 Mbps up to about 0.16 bits a pixel at 60 a
+  second (20 Mbps at 1080p, 35 at 1440p, at most 60). The queue is the smoothed round trip
+  (pings every 200 ms) above the lowest seen, so the rate settles before a router's buffer
+  turns into delay (0.1.31; before, only loss counted, capped at 12 Mbps).
 - **Audio:** the PC's sound as 20 ms Opus frames, only while allowed; the controller plays it
   on the default output with a 60 ms prefill and drops above 200 ms.
 - **Input:** batched per frame and sent in the same frame (before 0.1.25 it waited for the

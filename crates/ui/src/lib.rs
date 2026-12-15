@@ -2418,7 +2418,7 @@ impl MessagingUi {
 		ui.painter()
 			.rect_stroke(card.response.rect, 12, card_edge, egui::StrokeKind::Inside);
 		if let Some(anchor) = anchor {
-			self.account_menu(&anchor, state, commands);
+			self.account_menu(&anchor, card.response.rect, state, commands);
 		}
 	}
 	/// Conversation header: channel identity on the left, tools and search on the right.
@@ -2952,9 +2952,10 @@ impl MessagingUi {
 				ui.horizontal(|ui| {
 					ui.spacing_mut().item_spacing.x = 8.0;
 					let actions = 2.0 * 88.0 + 8.0 + 16.0;
-					ui.allocate_ui_with_layout(
-						egui::vec2((ui.available_width() - actions).max(120.0), 0.0),
-						egui::Layout::top_down(egui::Align::Min),
+					design::centered_column(
+						ui,
+						ui.scope_id().with("message-request-text"),
+						(ui.available_width() - actions).max(120.0),
 						|ui| {
 							ui.spacing_mut().item_spacing.y = 2.0;
 							ui.label(

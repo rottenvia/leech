@@ -3412,6 +3412,7 @@ settings-activity-status-request-failed = Změnu nastavení se nepodařilo vyž�
 settings-activity-current-game = Aktuální hra
 # Context: activity_settings
 settings-activity-now-playing = Právě hrajete!
+settings-activity-spotify-listening = Sdíleno jako to, co posloucháte
 # Context: activity_settings
 settings-activity-stop-detecting-current = Není to tato hra? Přestaňte ji rozpoznávat.
 # Context: activity_settings

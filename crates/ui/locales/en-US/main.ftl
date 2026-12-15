@@ -3417,6 +3417,7 @@ settings-activity-status-request-failed = Could not request the setting change. 
 settings-activity-current-game = Current Game
 # Context: activity_settings
 settings-activity-now-playing = Now Playing!
+settings-activity-spotify-listening = Shared as what you're listening to
 # Context: activity_settings
 settings-activity-stop-detecting-current = Not this game? Stop detecting it.
 # Context: activity_settings

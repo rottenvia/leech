@@ -117,6 +117,7 @@ impl Pending {
 				.iter()
 				.map(|activity| serde_json::json!(activity))
 				.collect();
+			let listening = activities.len();
 			if let Some(spotify) = &self.spotify {
 				activities.push(serde_json::json!(spotify));
 			}
@@ -134,7 +135,7 @@ impl Pending {
 				payload["activities"]
 					.as_array_mut()
 					.expect("activity array")
-					.retain(|activity| activity.get("sync_id").is_none());
+					.remove(listening);
 			}
 		}
 		if self.sent.as_ref() != Some(&self.current)
@@ -216,7 +217,10 @@ pub fn debug_spotify_check() {
 		|message: Message| serde_json::from_str::<Value>(message.to_text().unwrap()).unwrap();
 	let sent = packet(pending.packet(now).unwrap());
 	assert_eq!(sent["d"]["activities"].as_array().unwrap().len(), 3);
-	assert_eq!(sent["d"]["activities"][1]["sync_id"], spotify.sync_id);
+	assert_eq!(
+		sent["d"]["activities"][1]["sync_id"],
+		spotify.sync_id.clone().unwrap()
+	);
 	assert_eq!(sent["d"]["activities"][1]["party"]["id"], "spotify:1");
 	assert_eq!(sent["d"]["activities"][1]["flags"], 48);
 	assert_eq!(sent["d"]["activities"][2]["type"], 4);

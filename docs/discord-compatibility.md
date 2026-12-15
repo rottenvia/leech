@@ -2129,6 +2129,19 @@ Track-end polls retain the previous activity while awaiting the next response, w
 10–30 second request timeout instead of cancelling immediately at the old track deadline.
 The offline debug command is `cargo run --locked -p leech --features demo -- --demo --demo-check-spotify`.
 
+**From the desktop app (0.1.31).** Each second Leech also reads what the Spotify desktop app
+plays from the Windows media session (title, artists, album, position, length, playing or
+paused; no Spotify login, nothing sent anywhere). Its timing wins over the linked account's,
+whose answer was up to 15 seconds old: a pause or seek reaches Discord with the next presence
+update (at most every 5 seconds). A paused track stays shared, without timestamps, its state
+ending in " · ⏸ 2:55 / 3:30"; Leech draws the bar stopped there, Discord shows the text. The
+linked account is asked again only when the track changes and every minute, and still supplies
+the track id and cover for Discord's Spotify card. Without a linked account (or when its token
+fails), the track is shared as plain listening, only with **Share game activity** on. When the
+linked account reports nothing for the track the app plays (a private session or an ad), nothing
+is shared. `spotify.exe` is no longer reported as a game. Live publication of the paused and
+plain forms remains unverified.
+
 ### Outgoing message forwarding
 
 The message toolbar and context menu open a native searchable destination picker for up to

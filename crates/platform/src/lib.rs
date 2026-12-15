@@ -12,6 +12,7 @@ pub mod keyboard_hook;
 pub mod memory;
 pub mod mouse_dpi;
 pub mod notifications;
+pub mod now_playing;
 pub mod overlay_window;
 pub mod pointer;
 pub mod processes;

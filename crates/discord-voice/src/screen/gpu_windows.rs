@@ -79,7 +79,9 @@ impl Scaler {
 					OutputFrameRate: rate,
 					OutputWidth: output.0,
 					OutputHeight: output.1,
-					Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+					// Scaling is rare now (pictures go at the display's own size); when it
+					// happens, text should stay crisp.
+					Usage: D3D11_VIDEO_USAGE_OPTIMAL_QUALITY,
 				})?;
 			let supports = |format, flag: D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT| {
 				enumerator

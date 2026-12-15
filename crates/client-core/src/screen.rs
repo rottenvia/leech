@@ -34,10 +34,12 @@ pub struct Settings {
 impl Settings {
 	pub fn valid(self) -> bool {
 		!matches!(self.source, SourceId::Display(0) | SourceId::Window(0))
-			&& matches!(
-				(self.width, self.height),
-				(854, 480) | (1280, 720) | (1920, 1080)
-			) && matches!(self.fps, 15 | 30 | 60 | 120)
+			// Calls offer 480p, 720p and 1080p; remote control sends the display's own size.
+			&& self.width.is_multiple_of(2)
+			&& self.height.is_multiple_of(2)
+			&& (320..=3840).contains(&self.width)
+			&& (180..=2160).contains(&self.height)
+			&& matches!(self.fps, 15 | 30 | 60 | 120)
 	}
 
 	pub fn bit_rate(self) -> u32 {

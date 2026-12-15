@@ -137,9 +137,11 @@ impl MessagingUi {
 		self.own_presence.custom_status = presence.custom_status;
 	}
 
+	/// `panel` is the whole account panel: the menu opens above it, never over it.
 	pub(super) fn account_menu(
 		&mut self,
 		anchor: &egui::Response,
+		panel: egui::Rect,
 		state: &mut State,
 		commands: &mut Vec<Command>,
 	) {
@@ -164,10 +166,13 @@ impl MessagingUi {
 		}
 		let colors = design::palette_for(&anchor.ctx);
 		let mut open = self.account_menu.open;
+		const GAP: f32 = 8.0;
 		egui::Popup::from_response(anchor)
 			.id(anchor.id.with("account-menu"))
+			.anchor(panel)
 			.open_bool(&mut open)
 			.align(egui::RectAlign::TOP_START)
+			.gap(GAP)
 			.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
 			.width(340.0)
 			.frame(
@@ -178,7 +183,9 @@ impl MessagingUi {
 			)
 			.show(|ui| {
 				ui.set_width(340.0);
-				let height = (ui.ctx().content_rect().height() - 90.0).clamp(180.0, 620.0);
+				// Fits between the window top and the panel, so it never flips over the panel.
+				let room = panel.top() - ui.ctx().content_rect().top() - GAP - 12.0;
+				let height = room.clamp(180.0, 620.0);
 				egui::ScrollArea::vertical()
 					.min_scrolled_height(height)
 					.max_height(height)

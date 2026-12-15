@@ -35,6 +35,13 @@ pub struct HostStatus {
 
 const START_BITRATE: u32 = 8_000_000;
 const MIN_BITRATE: u32 = 1_000_000;
+/// Largest picture sent: the host's own pixels up to this count (3440x1440), so text and
+/// edges reach the viewer as they look on the host; a bigger display scales to fit it.
+const MAX_STREAM_PIXELS: u64 = 3440 * 1440;
+/// Round trip above the link's quietest one: packets are queuing in a router, so the rate
+/// stops growing, and comes down before the queue turns into delay.
+const QUEUE_HOLD_MS: u32 = 15;
+const QUEUE_CUT_MS: u32 = 40;
 /// Pictures per second at first, and once the viewer says it keeps up, when this display shows
 /// more than [`FAST_DISPLAY`] itself.
 const PACE: u32 = 60;
@@ -221,11 +228,7 @@ fn launch(
 	let screen = display
 		.size()
 		.ok_or("The primary display size is unavailable")?;
-	let stream = if screen.0 >= 1920 || screen.1 >= 1080 {
-		(1920, 1080)
-	} else {
-		(1280, 720)
-	};
+	let stream = stream_size(screen);
 	let settings = Settings {
 		source: display.source(),
 		width: stream.0,
@@ -238,11 +241,7 @@ fn launch(
 	// No call encryption gates this capture; the link is already secure.
 	video.ready.store(true, Ordering::Release);
 	video.pace.store(PACE, Ordering::Release);
-	let max_bitrate = Settings {
-		fps: PACE,
-		..settings
-	}
-	.bit_rate();
+	let max_bitrate = ceiling(stream, PACE);
 	video
 		.bitrate
 		.store(START_BITRATE.min(max_bitrate), Ordering::Release);
@@ -281,7 +280,7 @@ fn launch(
 		fast: display
 			.refresh()
 			.is_some_and(|hertz| hertz >= FAST_DISPLAY)
-			.then(|| settings.bit_rate()),
+			.then(|| ceiling(stream, FAST_PACE)),
 		away,
 		audio,
 		display,
@@ -292,6 +291,7 @@ fn launch(
 		keyframe_at: Instant::now(),
 		kbps,
 		measured: (Instant::now(), 0),
+		quietest_rtt: u32::MAX,
 		taken: hand.0.subscribe(),
 		refused,
 		report: 0,
@@ -384,6 +384,8 @@ struct Control {
 	keyframe_at: Instant,
 	kbps: Arc<AtomicU32>,
 	measured: (Instant, u64),
+	/// The lowest round trip seen, in milliseconds: the link with nothing queued.
+	quietest_rtt: u32,
 	/// The host holds its take-over key.
 	taken: watch::Receiver<bool>,
 	/// Refusals noted by the injector since the last look.
@@ -528,14 +530,16 @@ impl Control {
 			}
 			wire::LOSS => {
 				if let Some(permille) = wire::Reader(payload).u16() {
+					let rtt = self.shared.rtt();
+					// Rises a little each report, so a slower route found later becomes the
+					// new quiet level instead of reading as a queue for ever.
+					self.quietest_rtt = self.quietest_rtt.saturating_add(1).min(rtt.max(1));
+					let queue = rtt.saturating_sub(self.quietest_rtt);
 					let rate = self.bitrate.load(Ordering::Acquire);
-					let rate = match permille {
-						31.. => rate / 4 * 3,
-						0..10 => rate / 100 * 108,
-						_ => rate,
-					};
-					self.bitrate
-						.store(rate.clamp(MIN_BITRATE, self.max_bitrate), Ordering::Release);
+					self.bitrate.store(
+						next_rate(rate, permille, queue).clamp(MIN_BITRATE, self.max_bitrate),
+						Ordering::Release,
+					);
 				}
 			}
 			_ => {}
@@ -591,6 +595,40 @@ impl Control {
 		self.shared.send(wire::STATE, &state.encode()).await;
 		let dpi = self.config.dpi.unwrap_or(0);
 		self.shared.send(wire::MOUSE, &dpi.to_le_bytes()).await;
+	}
+}
+
+/// The stream's size: the display's own, scaled down only past [`MAX_STREAM_PIXELS`] or the
+/// encoder's 3840x2160, with even sides for 4:2:0.
+fn stream_size(screen: (u32, u32)) -> (u32, u32) {
+	let (width, height) = (f64::from(screen.0.max(2)), f64::from(screen.1.max(2)));
+	let scale = (MAX_STREAM_PIXELS as f64 / (width * height))
+		.sqrt()
+		.min(3840.0 / width)
+		.min(2160.0 / height)
+		.min(1.0);
+	let even = |side: f64| ((side * scale) as u32 & !1).max(2);
+	(even(width), even(height))
+}
+
+/// Most bits a picture stream may use: about 0.16 bits a pixel at 60 pictures a second
+/// (20 Mbps at 1080p, 35 at 1440p), less a picture at 120 where pictures differ less.
+/// Congestion control finds what the link carries below it.
+fn ceiling(stream: (u32, u32), fps: u32) -> u32 {
+	let per_pixel = if fps > 60 { 0.11 } else { 0.16 };
+	let bits = f64::from(stream.0) * f64::from(stream.1) * f64::from(fps) * per_pixel;
+	(bits as u32).clamp(6_000_000, crate::screen::MAX_BITRATE)
+}
+
+/// The rate after a loss report: a quarter off for real loss or a growing queue, steady at a
+/// little loss or a short queue, otherwise a tenth more.
+fn next_rate(rate: u32, loss_permille: u16, queue_ms: u32) -> u32 {
+	if loss_permille >= 31 || queue_ms >= QUEUE_CUT_MS {
+		rate / 4 * 3
+	} else if loss_permille >= 10 || queue_ms >= QUEUE_HOLD_MS {
+		rate
+	} else {
+		rate / 10 * 11
 	}
 }
 
@@ -769,6 +807,52 @@ impl Display {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn pictures_go_at_the_displays_own_size() {
+		for size in [
+			(1920, 1080),
+			(2560, 1440),
+			(1366, 768),
+			(1600, 900),
+			(3440, 1440),
+		] {
+			assert_eq!(stream_size(size), size);
+			// No letterbox: the picture is all screen.
+			assert_eq!(content(size, size), [0, 0, size.0, size.1]);
+		}
+		// Bigger displays scale to fit, keeping their shape and even sides.
+		let (width, height) = stream_size((3840, 2160));
+		assert!(u64::from(width) * u64::from(height) <= MAX_STREAM_PIXELS);
+		assert_eq!((width % 2, height % 2), (0, 0));
+		assert!((f64::from(width) / f64::from(height) - 16.0 / 9.0).abs() < 0.01);
+		assert!(stream_size((7680, 1440)).0 <= 3840);
+		assert!(stream_size((1440, 2560)).1 <= 2160);
+		assert!(
+			Settings {
+				source: SourceId::Display(1),
+				width: 1366,
+				height: 768,
+				fps: 60,
+				cursor: false,
+				audio: true,
+			}
+			.valid()
+		);
+	}
+
+	#[test]
+	fn the_rate_backs_off_for_loss_or_a_queue_and_grows_on_a_clear_link() {
+		assert_eq!(ceiling((1920, 1080), 60), 19_906_560);
+		assert!(ceiling((2560, 1440), 60) > 35_000_000);
+		assert_eq!(ceiling((3440, 1440), 120), crate::screen::MAX_BITRATE);
+		assert_eq!(ceiling((1280, 720), 60), 8_847_360);
+		assert_eq!(next_rate(10_000_000, 0, 0), 11_000_000);
+		assert_eq!(next_rate(10_000_000, 15, 0), 10_000_000);
+		assert_eq!(next_rate(10_000_000, 0, QUEUE_HOLD_MS), 10_000_000);
+		assert_eq!(next_rate(10_000_000, 40, 0), 7_500_000);
+		assert_eq!(next_rate(10_000_000, 0, QUEUE_CUT_MS), 7_500_000);
+	}
 
 	#[test]
 	fn content_rect_matches_the_encoder_letterbox() {

@@ -54,7 +54,10 @@ pub(crate) fn fits_capture(width: u32, height: u32) -> bool {
 		&& height <= 7680
 		&& u64::from(width) * u64::from(height) * 4 <= MAX_RAW_BYTES as u64
 }
-pub const MAX_ENCODED_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_ENCODED_BYTES: usize = 4 * 1024 * 1024;
+/// Bounds any sender's target; each caps its own below this (a call stream at
+/// [`Settings::bit_rate`], remote control at its picture size).
+pub const MAX_BITRATE: u32 = 60_000_000;
 
 /// How often the local preview of one's own share is replaced.
 #[cfg(not(target_os = "linux"))]
@@ -730,9 +733,7 @@ fn encode_loop(
 			continue;
 		}
 		waiting = false;
-		let target = bitrate
-			.load(Ordering::Acquire)
-			.clamp(250_000, settings.bit_rate());
+		let target = bitrate.load(Ordering::Acquire).clamp(250_000, MAX_BITRATE);
 		if encoding.is_none() {
 			encoding = Some(ScreenEncoder::new(settings, target, gpu.clone())?);
 		}
@@ -1149,9 +1150,7 @@ pub(crate) fn i420_to_nv12(
 
 pub(super) fn encoder(settings: Settings, bitrate: u32) -> Result<Encoder, &'static str> {
 	let config = EncoderConfig::new()
-		.bitrate(BitRate::from_bps(
-			bitrate.clamp(250_000, settings.bit_rate()),
-		))
+		.bitrate(BitRate::from_bps(bitrate.clamp(250_000, MAX_BITRATE)))
 		.max_frame_rate(FrameRate::from_hz(settings.fps as f32))
 		.usage_type(UsageType::ScreenContentRealTime)
 		.rate_control_mode(RateControlMode::Bitrate)

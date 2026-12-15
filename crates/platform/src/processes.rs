@@ -41,7 +41,7 @@ fn accept_cmdline(reader: impl std::io::Read, into: &mut Vec<String>) -> std::io
 
 /// `"image.exe","1234","Console","1","12,345 K"`: the image name, unless it runs in the
 /// non-interactive services session. The session name is localized; its number is not.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(test)]
 fn interactive_image(line: &str) -> Option<&str> {
 	let mut fields = line.strip_prefix('"')?.split("\",\"");
 	let name = fields.next()?;
@@ -108,40 +108,66 @@ mod native {
 
 #[cfg(target_os = "windows")]
 mod native {
-	use super::{MAX_PROCESSES, accept, interactive_image};
-	use std::os::windows::process::CommandExt;
-	use std::process::Command;
+	use super::{MAX_PROCESSES, accept};
+	use windows::Win32::System::RemoteDesktop::{
+		WTS_PROCESS_INFOW, WTSEnumerateProcessesW, WTSFreeMemory,
+	};
 
-	const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-	/// `tasklist` lists image names without opening another process' handle. Paths are
-	/// unavailable this way, which is fine: detectable entries are image names on Windows.
-	/// Session 0 holds only services, never a game the user is playing; Intel's `LMS.exe`
-	/// service there otherwise matches "Last Man Standing".
+	/// The session table names every image without opening any process (elevated games
+	/// included), in microseconds; `tasklist`, which this replaces, cost a quarter second of
+	/// CPU a scan. Session 0 holds only services, never a game the user is playing; Intel's
+	/// `LMS.exe` service there otherwise matches "Last Man Standing".
 	pub fn running() -> std::io::Result<Vec<String>> {
-		let output = Command::new("tasklist.exe")
-			.args(["/nh", "/fo", "csv"])
-			.creation_flags(CREATE_NO_WINDOW)
-			.output()?;
-		if !output.status.success() {
-			return Err(std::io::Error::other("process list is unavailable"));
-		}
-		let mut paths = Vec::new();
-		for line in String::from_utf8_lossy(&output.stdout).lines() {
-			if paths.len() >= MAX_PROCESSES {
-				break;
+		let mut table: *mut WTS_PROCESS_INFOW = std::ptr::null_mut();
+		let mut count = 0u32;
+		// SAFETY: Windows allocates the table and owns it until WTSFreeMemory below; it holds
+		// `count` entries, each name a NUL-terminated string inside that allocation.
+		#[allow(unsafe_code)]
+		unsafe {
+			WTSEnumerateProcessesW(None, 0, 1, &mut table, &mut count)
+				.map_err(std::io::Error::other)?;
+			let mut paths = Vec::new();
+			if !table.is_null() {
+				for entry in std::slice::from_raw_parts(table, count as usize) {
+					if paths.len() >= MAX_PROCESSES {
+						break;
+					}
+					if entry.SessionId != 0
+						&& !entry.pProcessName.is_null()
+						&& let Ok(name) = entry.pProcessName.to_string()
+					{
+						accept(&name, &mut paths);
+					}
+				}
+				WTSFreeMemory(table.cast());
 			}
-			if let Some(name) = interactive_image(line) {
-				accept(name, &mut paths);
-			}
+			Ok(paths)
 		}
-		Ok(paths)
 	}
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[cfg(target_os = "windows")]
+	#[test]
+	fn this_test_finds_itself_running() {
+		let me = std::env::current_exe().unwrap();
+		let me = me.file_name().unwrap().to_string_lossy().to_lowercase();
+		let running = running().unwrap();
+		assert!(running.len() > 10, "{running:?}");
+		assert!(
+			running.iter().any(|name| name.to_lowercase() == me),
+			"{me} not in {running:?}"
+		);
+		// Services in session 0 are left out.
+		assert!(
+			!running
+				.iter()
+				.any(|name| name.eq_ignore_ascii_case("smss.exe"))
+		);
+	}
 
 	#[test]
 	fn windows_services_session_is_ignored() {

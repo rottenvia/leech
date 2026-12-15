@@ -29,6 +29,11 @@ impl Playback {
 		self.token = None;
 	}
 
+	/// The last poll found a Spotify connection that shares its activity.
+	pub fn linked(&self) -> bool {
+		self.account.is_some()
+	}
+
 	pub fn new() -> Result<Self, Failure> {
 		Ok(Self {
 			client: Client::builder()
@@ -47,7 +52,7 @@ impl Playback {
 		})
 	}
 
-	/// Caller polls every 15 seconds and clears published activity on any error.
+	/// Caller polls on track changes and at least every 15 seconds without a local player.
 	/// The connection preference is re-read each time so disabling sharing stops publication.
 	pub async fn poll(&mut self, api: &DiscordApi, user: Id) -> Result<Option<Activity>, Failure> {
 		if api.stopped() || user.0 == 0 {
