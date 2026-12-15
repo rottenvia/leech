@@ -853,6 +853,13 @@ fn choose(
 		let Some(executable) = discord_api::detectable::normalize(path) else {
 			continue;
 		};
+		// Spotify shares what it plays as listening, with the track and its progress.
+		if matches!(
+			executable.rsplit('/').next(),
+			Some("spotify.exe" | "spotify")
+		) {
+			continue;
+		}
 		let own = registered.iter().find(|game| game.executable == executable);
 		let found = match own {
 			Some(game) if game.hidden => continue,

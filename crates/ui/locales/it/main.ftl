@@ -3401,6 +3401,7 @@ settings-activity-status-request-failed = Impossibile richiedere la modifica. Ri
 settings-activity-current-game = Gioco attuale
 # Context: activity_settings
 settings-activity-now-playing = In gioco ora!
+settings-activity-spotify-listening = Condiviso come ciò che stai ascoltando
 # Context: activity_settings
 settings-activity-stop-detecting-current = Non è questo gioco? Smetti di rilevarlo.
 # Context: activity_settings

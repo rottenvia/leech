@@ -147,6 +147,12 @@ impl MessagingUi {
 							(tr("settings-activity-hidden"), p.muted)
 						} else if playing {
 							(tr("settings-activity-now-playing"), p.positive)
+						} else if matches!(
+							game.executable.rsplit('/').next(),
+							Some("spotify.exe" | "spotify")
+						) {
+							// Detection leaves Spotify out: it shares the song instead.
+							(tr("settings-activity-spotify-listening"), p.muted)
 						} else {
 							(game_detail(&game, today), p.muted)
 						};

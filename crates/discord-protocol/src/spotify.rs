@@ -9,6 +9,10 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_PLAYBACK_BYTES: usize = 64 * 1024;
 
+/// Listening on Spotify. A linked account adds the track id, cover and party, which Discord
+/// shows as its Spotify card; a track read from the desktop app alone has none of them.
+/// A paused track has no timestamps: its stopped position travels in `state`
+/// ([`model::paused_state`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Activity {
 	name: &'static str,
@@ -16,11 +20,19 @@ pub struct Activity {
 	kind: u8,
 	pub details: String,
 	pub state: String,
-	pub sync_id: String,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub sync_id: Option<String>,
+	#[serde(skip_serializing_if = "untimed")]
 	pub timestamps: Timestamps,
 	pub assets: Assets,
-	party: Party,
-	flags: u8,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	party: Option<Party>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	flags: Option<u8>,
+}
+
+fn untimed(timestamps: &Timestamps) -> bool {
+	timestamps.start.is_none() && timestamps.end.is_none()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -30,18 +42,28 @@ struct Party {
 
 impl Activity {
 	pub fn validate(&self) -> Result<(), DecodeError> {
+		let linked = match (&self.sync_id, &self.party, self.flags) {
+			(Some(id), Some(party), Some(48)) => {
+				spotify_id(id)
+					&& party
+						.id
+						.strip_prefix("spotify:")
+						.and_then(|id| id.parse::<Id>().ok())
+						.is_some()
+			}
+			(None, None, None) => true,
+			_ => false,
+		};
+		let timed = match (self.timestamps.start, self.timestamps.end) {
+			(Some(start), Some(end)) => end > start,
+			(None, None) => model::paused_playback(&self.state).is_some(),
+			_ => false,
+		};
 		if self.name != "Spotify"
 			|| self.kind != 2
-			|| self.flags != 48
-			|| self.details.len() > 512
+			|| !linked
+			|| !timed || self.details.len() > 512
 			|| self.state.len() > 512
-			|| !spotify_id(&self.sync_id)
-			|| self
-				.party
-				.id
-				.strip_prefix("spotify:")
-				.and_then(|id| id.parse::<Id>().ok())
-				.is_none()
 			|| !self.display().valid()
 			|| self.assets.small_image.is_some()
 			|| self.assets.small_text.is_some()
@@ -55,11 +77,57 @@ impl Activity {
 				.large_image
 				.as_ref()
 				.is_some_and(|s| image(s).is_none())
-			|| !matches!((self.timestamps.start, self.timestamps.end), (Some(start), Some(end)) if end > start)
 		{
 			return Err(DecodeError);
 		}
 		Ok(())
+	}
+
+	/// A track read from the Spotify desktop app alone, before [`Self::timed`] places it.
+	pub fn local(title: &str, artists: &str, album: &str) -> Option<Self> {
+		Some(Self {
+			name: "Spotify",
+			kind: 2,
+			details: text(title)?,
+			state: text(artists)?,
+			sync_id: None,
+			timestamps: Timestamps::default(),
+			assets: Assets {
+				large_text: text(album),
+				..Assets::default()
+			},
+			party: None,
+			flags: None,
+		})
+	}
+
+	/// Timing from the player itself: a playing track runs from `now - position`; a paused one
+	/// drops its timestamps and keeps its place in the text, so nothing moves on.
+	/// `self` must carry the artists alone in `state`, as [`decode_playback`] and
+	/// [`Self::local`] leave it.
+	pub fn timed(
+		&self,
+		position_ms: u64,
+		duration_ms: u64,
+		playing: bool,
+		now_ms: u64,
+	) -> Option<Self> {
+		if duration_ms == 0 || position_ms > duration_ms {
+			return None;
+		}
+		let mut timed = self.clone();
+		if playing {
+			let start = now_ms.checked_sub(position_ms)?;
+			timed.timestamps = Timestamps {
+				start: Some(start),
+				end: Some(start.checked_add(duration_ms)?),
+			};
+		} else {
+			timed.timestamps = Timestamps::default();
+			timed.state = model::paused_state(&self.state, position_ms, duration_ms);
+		}
+		timed.validate().ok()?;
+		Some(timed)
 	}
 
 	pub fn display(&self) -> RichActivity {
@@ -185,17 +253,17 @@ pub fn decode_playback(
 	let activity = Activity {
 		name: "Spotify",
 		kind: 2,
-		flags: 48,
+		flags: Some(48),
 		details: text(&track.name).ok_or(DecodeError)?,
 		state: text(&artists).ok_or(DecodeError)?,
-		sync_id: id,
+		sync_id: Some(id),
 		timestamps: Timestamps {
 			start: Some(start),
 			end: Some(end),
 		},
-		party: Party {
+		party: Some(Party {
 			id: format!("spotify:{user}"),
-		},
+		}),
 		assets: Assets {
 			large_text: text(&track.album.name),
 			large_image: track.album.images.iter().find_map(|art| {
@@ -208,4 +276,31 @@ pub fn decode_playback(
 	};
 	activity.validate()?;
 	Ok(Some(activity))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::Activity;
+
+	#[test]
+	fn a_track_from_the_desktop_app_alone_plays_and_pauses_in_place() {
+		let now = 1_800_000_000_000;
+		let track =
+			Activity::local("Synthetic track", "Synthetic artist", "Synthetic album").unwrap();
+		let playing = track.timed(164_000, 210_000, true, now).unwrap();
+		assert_eq!(playing.timestamps.start, Some(now - 164_000));
+		let wire = serde_json::to_value(&playing).unwrap();
+		assert_eq!(wire["type"], 2);
+		assert!(wire.get("sync_id").is_none() && wire.get("party").is_none());
+		let paused = track.timed(175_000, 210_000, false, now).unwrap();
+		let wire = serde_json::to_value(&paused).unwrap();
+		assert!(wire.get("timestamps").is_none());
+		assert_eq!(
+			wire["state"],
+			"Synthetic artist \u{b7} \u{23f8} 2:55 / 3:30"
+		);
+		assert!(track.timed(1, 0, true, now).is_none());
+		// Neither timed nor paused is not a listening activity.
+		assert!(track.validate().is_err());
+	}
 }

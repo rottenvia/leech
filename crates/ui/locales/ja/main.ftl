@@ -3402,6 +3402,7 @@ settings-activity-status-request-failed = 設定の変更をリクエストで�
 settings-activity-current-game = 現在のゲーム
 # Context: activity_settings
 settings-activity-now-playing = プレイ中!
+settings-activity-spotify-listening = 再生中の曲として共有されます
 # Context: activity_settings
 settings-activity-stop-detecting-current = このゲームではありませんか?検出を停止します。
 # Context: activity_settings

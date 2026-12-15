@@ -156,6 +156,12 @@ pub(crate) fn activity_card(
 	(fill, muted): (Color32, Color32),
 ) {
 	let spotify = is_spotify(activity);
+	// A paused track carries its stopped position in the state; the bar stays there.
+	let paused = activity
+		.state
+		.as_deref()
+		.filter(|_| spotify && activity.started_at.is_none())
+		.and_then(model::paused_playback);
 	egui::Frame::new()
 		.fill(fill)
 		.corner_radius(RADIUS)
@@ -233,7 +239,9 @@ pub(crate) fn activity_card(
 						.on_hover_text(title);
 					for text in [
 						activity.details.as_deref().filter(|_| !spotify),
-						activity.state.as_deref(),
+						paused
+							.map(|(artists, ..)| artists)
+							.or(activity.state.as_deref()),
 					]
 					.into_iter()
 					.flatten()
@@ -251,18 +259,20 @@ pub(crate) fn activity_card(
 					let playback = activity
 						.started_at
 						.zip(activity.ends_at)
-						.filter(|(start, end)| spotify && end > start);
-					if let Some((start, end)) = playback {
-						let elapsed = now.saturating_sub(start).min(end - start);
+						.filter(|(start, end)| spotify && end > start)
+						.map(|(start, end)| {
+							(now.saturating_sub(start).min(end - start), end - start)
+						})
+						.or(paused.map(|(_, position, duration)| (position, duration)));
+					if let Some((elapsed, length)) = playback {
 						ui.horizontal(|ui| {
 							ui.spacing_mut().item_spacing.x = 4.0;
-							ui.label(
-								RichText::new(activity_elapsed(0, elapsed).unwrap())
-									.monospace()
-									.size(12.0)
-									.color(muted),
-							);
-							let total = RichText::new(activity_elapsed(start, end).unwrap())
+							let mut at = activity_elapsed(0, elapsed).unwrap();
+							if paused.is_some() {
+								at.insert_str(0, "\u{23f8} ");
+							}
+							ui.label(RichText::new(at).monospace().size(12.0).color(muted));
+							let total = RichText::new(activity_elapsed(0, length).unwrap())
 								.monospace()
 								.size(12.0)
 								.color(muted);
@@ -271,12 +281,10 @@ pub(crate) fn activity_card(
 								|ui| {
 									ui.label(total);
 									ui.add(
-										egui::ProgressBar::new(
-											elapsed as f32 / (end - start) as f32,
-										)
-										.desired_width(ui.available_width())
-										.desired_height(4.0)
-										.fill(muted),
+										egui::ProgressBar::new(elapsed as f32 / length as f32)
+											.desired_width(ui.available_width())
+											.desired_height(4.0)
+											.fill(muted),
 									);
 								},
 							);

@@ -2498,9 +2498,11 @@ pub fn switch(
 			text_width,
 		)
 	});
+	// Breathing room above and below the text; the card and the dividers add the rest.
+	const PAD: f32 = 3.0;
 	let text_height = title.size().y + detail.as_ref().map_or(0.0, |d| d.size().y + 4.0);
 	let (rect, mut response) = ui.allocate_exact_size(
-		egui::vec2(width, text_height.max(24.0) + 16.0),
+		egui::vec2(width, text_height.max(24.0) + 2.0 * PAD),
 		egui::Sense::click(),
 	);
 	if response.clicked() {
@@ -2511,14 +2513,14 @@ pub fn switch(
 		egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *enabled, &label)
 	});
 	let painter = ui.painter();
-	let mut y = rect.top() + 8.0;
+	let mut y = rect.top() + PAD;
 	painter.galley(egui::pos2(rect.left(), y), title.clone(), p.text_strong);
 	y += title.size().y + 4.0;
 	if let Some(detail) = detail {
 		painter.galley(egui::pos2(rect.left(), y), detail, p.muted);
 	}
 	let pill = egui::Rect::from_center_size(
-		egui::pos2(rect.right() - 20.0, rect.top() + 8.0 + title.size().y / 2.0),
+		egui::pos2(rect.right() - 20.0, rect.top() + PAD + title.size().y / 2.0),
 		egui::vec2(40.0, 24.0),
 	);
 	// The knob slides and the track tints over `animation_time`; settled switches are static.
@@ -3060,6 +3062,30 @@ pub fn selection_row(
 	response
 }
 
+/// A text column in a centred horizontal row. egui centres a child by the height it asks
+/// for, so a column asking for none starts halfway down the row (16 points low in a 32-point
+/// row). This one asks for the height it took last frame and sits centred against the
+/// controls beside it.
+pub fn centered_column<R>(
+	ui: &mut egui::Ui,
+	id: egui::Id,
+	width: f32,
+	add: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+	let height = ui.data(|data| data.get_temp::<f32>(id)).unwrap_or(0.0);
+	let inner = ui.allocate_ui_with_layout(
+		egui::vec2(width, height),
+		egui::Layout::top_down(egui::Align::Min),
+		add,
+	);
+	let used = inner.response.rect.height();
+	if (used - height).abs() > 0.5 {
+		ui.data_mut(|data| data.insert_temp(id, used));
+		ui.ctx().request_discard("text column measured its height");
+	}
+	inner.inner
+}
+
 /// Settings row: title and optional detail on the left, `control` laid out right-to-left on
 /// the right. Combo boxes, colour wells and buttons all sit on the same baseline this way.
 pub fn row<R>(
@@ -3094,19 +3120,13 @@ pub fn row<R>(
 	}
 	ui.horizontal(|ui| {
 		ui.spacing_mut().item_spacing.x = 12.0;
-		ui.allocate_ui_with_layout(
-			egui::vec2(text_width, 0.0),
-			egui::Layout::top_down(egui::Align::Min),
-			|ui| {
-				ui.spacing_mut().item_spacing.y = 2.0;
-				ui.add(egui::Label::new(medium(ui, &title, 15.0).color(p.text_strong)).wrap());
-				if let Some(detail) = detail {
-					ui.add(
-						egui::Label::new(RichText::new(detail).size(13.0).color(p.muted)).wrap(),
-					);
-				}
-			},
-		);
+		centered_column(ui, measured.with("text"), text_width, |ui| {
+			ui.spacing_mut().item_spacing.y = 2.0;
+			ui.add(egui::Label::new(medium(ui, &title, 15.0).color(p.text_strong)).wrap());
+			if let Some(detail) = detail {
+				ui.add(egui::Label::new(RichText::new(detail).size(13.0).color(p.muted)).wrap());
+			}
+		});
 		let room = ui.available_width();
 		let inner = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), control);
 		let used = inner.response.rect.width();
@@ -3851,10 +3871,12 @@ pub fn slider_row<T: egui::emath::Numeric>(
 	.inner
 }
 
-/// Hairline between rows inside a [`card`], with the card's vertical rhythm.
+/// Hairline between rows inside a [`card`], with the card's vertical rhythm: 8 points of
+/// room on each side, counting the item spacing the rows already leave.
 pub fn card_divider(ui: &mut egui::Ui) {
 	let p = palette(ui);
-	ui.add_space(6.0);
+	let pad = (8.0 - ui.spacing().item_spacing.y).max(0.0);
+	ui.add_space(pad);
 	let (rect, _) =
 		ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
 	ui.painter().hline(
@@ -3862,7 +3884,7 @@ pub fn card_divider(ui: &mut egui::Ui) {
 		rect.center().y,
 		Stroke::new(1.0, p.text_strong.gamma_multiply(0.07)),
 	);
-	ui.add_space(6.0);
+	ui.add_space(pad);
 }
 
 /// A settings group: a sentence-case heading over a borderless tile of rows.

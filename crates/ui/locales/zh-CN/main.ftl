@@ -3432,6 +3432,7 @@ settings-activity-status-request-failed = 无法发送设置更改请求，请�
 settings-activity-current-game = 目前的游戏
 # Context: activity_settings
 settings-activity-now-playing = 正在玩！
+settings-activity-spotify-listening = 作为你正在听的内容分享
 # Context: activity_settings
 settings-activity-stop-detecting-current = 不是这个游戏？停止检测它。
 # Context: activity_settings
