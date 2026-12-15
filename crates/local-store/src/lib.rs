@@ -257,6 +257,51 @@ impl From<rusqlite::Error> for StoreError {
 	}
 }
 
+/// Whether SQLite calls the file corrupt or not a database, as opposed to busy or missing.
+fn damaged(path: &Path) -> bool {
+	let Ok(connection) =
+		Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+	else {
+		return false;
+	};
+	match connection.query_row("PRAGMA quick_check(1)", [], |row| row.get::<_, String>(0)) {
+		Ok(verdict) => verdict != "ok",
+		Err(rusqlite::Error::SqliteFailure(error, _)) => matches!(
+			error.code,
+			rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+		),
+		Err(_) => false,
+	}
+}
+
+/// Copies every row SQLite can still read into a fresh file and puts it in place of the
+/// damaged one; when nothing can be read, the store starts empty.
+fn rebuild(path: &Path) -> Result<()> {
+	let beside = |suffix: &str| {
+		let mut name = path.as_os_str().to_owned();
+		name.push(suffix);
+		PathBuf::from(name)
+	};
+	let rebuilt = beside(".rebuilt");
+	let _ = std::fs::remove_file(&rebuilt);
+	let salvaged = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+		.and_then(|old| {
+			// Past a truncation SQLite then reads the pages the file still holds instead of
+			// refusing the whole file.
+			old.pragma_update(None, "writable_schema", true)?;
+			old.execute("VACUUM INTO ?1", [rebuilt.to_string_lossy()])
+		})
+		.is_ok();
+	std::fs::rename(path, beside(".damaged")).map_err(|_| StoreError::Unavailable)?;
+	for sidecar in ["-wal", "-shm"] {
+		let _ = std::fs::remove_file(beside(sidecar));
+	}
+	if salvaged {
+		std::fs::rename(&rebuilt, path).map_err(|_| StoreError::Unavailable)?;
+	}
+	Ok(())
+}
+
 /// Resolves an explicit absolute root without falling back when it is invalid.
 fn resolve_data_dir(configured: Option<OsString>, default: Option<PathBuf>) -> Result<PathBuf> {
 	match configured {
@@ -342,7 +387,19 @@ impl LocalStore {
 	pub fn open_default() -> Result<Self> {
 		let root = data_dir()?;
 		create_data_dir(&root)?;
-		Self::open(&root.join("client.sqlite3"))
+		Self::open_repairing(&root.join("client.sqlite3"))
+	}
+	/// A file a crash or a full disk left damaged is rebuilt from what can still be read
+	/// (settings, favorites, drafts) instead of leaving Leech without storage for good. The
+	/// damaged file stays beside it as `.damaged`.
+	fn open_repairing(path: &Path) -> Result<Self> {
+		match Self::open(path) {
+			Err(StoreError::Unavailable) if damaged(path) => {
+				rebuild(path)?;
+				Self::open(path)
+			}
+			opened => opened,
+		}
 	}
 	pub fn open(path: &Path) -> Result<Self> {
 		Self::initialize(Connection::open(path)?)
@@ -2166,6 +2223,36 @@ mod tests {
 			Err(StoreError::Incompatible)
 		));
 	}
+	#[test]
+	fn a_damaged_file_is_rebuilt_from_what_it_still_holds() {
+		let root = std::env::temp_dir().join(format!("leech-damaged-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&root);
+		std::fs::create_dir(&root).unwrap();
+		let path = root.join("client.sqlite3");
+		{
+			let store = LocalStore::open(&path).unwrap();
+			let mut preferences = store.app_preferences().unwrap();
+			preferences.convert_emoticons = true;
+			store.save_app_preferences(&preferences).unwrap();
+		}
+		// Cut short like a crash mid-write: the header promises pages the file lacks.
+		let mut bytes = std::fs::read(&path).unwrap();
+		let pages = u32::from_be_bytes(bytes[28..32].try_into().unwrap());
+		bytes[28..32].copy_from_slice(&(pages + 100).to_be_bytes());
+		std::fs::write(&path, &bytes).unwrap();
+		assert!(LocalStore::open(&path).is_err());
+		let store = LocalStore::open_repairing(&path).unwrap();
+		assert!(store.app_preferences().unwrap().convert_emoticons);
+		assert!(root.join("client.sqlite3.damaged").exists());
+		drop(store);
+		// Nothing readable at all: Leech starts over with an empty store.
+		std::fs::write(&path, vec![7; 8192]).unwrap();
+		let store = LocalStore::open_repairing(&path).unwrap();
+		assert!(!store.app_preferences().unwrap().convert_emoticons);
+		drop(store);
+		std::fs::remove_dir_all(root).unwrap();
+	}
+
 	#[test]
 	fn emoticon_conversion_defaults_off_and_persists_across_reopens() {
 		let legacy: AppPreferences = serde_json::from_str("{}").unwrap();

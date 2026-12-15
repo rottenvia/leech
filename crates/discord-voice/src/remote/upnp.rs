@@ -54,7 +54,11 @@ pub(super) async fn unmap(mapping: &Mapping) {
 
 /// The first router that answers an SSDP search: its HTTP address and description path.
 async fn search() -> Result<(SocketAddrV4, String), &'static str> {
-	let socket = tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+	// Unbound, Windows sends multicast out of whichever adapter it ranks first: a VPN or a
+	// disconnected Wi-Fi with a link-local address, where no router answers. The router is
+	// on the network that carries the internet route, so search from there.
+	let local = local_toward(Ipv4Addr::new(1, 1, 1, 1)).unwrap_or(Ipv4Addr::UNSPECIFIED);
+	let socket = tokio::net::UdpSocket::bind((local, 0))
 		.await
 		.map_err(|_| "no socket")?;
 	let mut retry = tokio::time::interval(SEARCH_RETRY);
@@ -348,6 +352,18 @@ mod tests {
 			"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
 			body.len()
 		)
+	}
+
+	#[test]
+	#[ignore = "needs a UPnP router on this PC's network"]
+	fn the_router_on_this_network_answers_the_search() {
+		let found = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.build()
+			.unwrap()
+			.block_on(search());
+		println!("{found:?}");
+		assert!(found.is_ok());
 	}
 
 	#[test]
