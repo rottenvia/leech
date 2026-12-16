@@ -370,6 +370,7 @@ async fn run(
 	tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 	let mut ticks = 0u32;
 	let mut sampled = (0, 0);
+	let mut seen = Seen::new();
 	loop {
 		tokio::select! {
 			() = stopped(&mut stop) => break,
@@ -393,6 +394,7 @@ async fn run(
 								.and_then(|repair| frames.repair(&repair, now))
 						};
 						if let Some((data, keyframe)) = frame {
+							seen.pictures += 1;
 							let frame = Encoded { user: SOURCE, data, keyframe };
 							// The oldest one still inside counts, so a queue shows as a slow decoder.
 							view.decoding.lock().unwrap_or_else(PoisonError::into_inner).fed.get_or_insert_with(Instant::now);
@@ -430,13 +432,81 @@ async fn run(
 						let permille = (missing * 1000 / expected).min(1000) as u16;
 						shared.send(wire::LOSS, &permille.to_le_bytes()).await;
 						sampled = now;
+						seen.loss = seen.loss.max(permille);
 					}
+					seen.rtt(shared.rtt());
 				}
 			}
 		}
 		if frames.need_keyframe && view.started() && requested.elapsed() >= KEYFRAME_SPACING {
 			requested = Instant::now();
+			seen.keyframes += 1;
 			shared.send(wire::KEYFRAME, &[]).await;
+		}
+	}
+	let decode = view
+		.decoding
+		.lock()
+		.unwrap_or_else(PoisonError::into_inner)
+		.average;
+	seen.note(decode);
+}
+
+/// What a viewing session was like, for the journal: where its delay came from.
+struct Seen {
+	began: Instant,
+	pictures: u32,
+	keyframes: u32,
+	/// The worst loss reported, per mille.
+	loss: u16,
+	/// Round trips sampled every half second, up to an hour of them.
+	rtts: Vec<u32>,
+}
+
+impl Seen {
+	fn new() -> Self {
+		Self {
+			began: Instant::now(),
+			pictures: 0,
+			keyframes: 0,
+			loss: 0,
+			rtts: Vec::new(),
+		}
+	}
+
+	fn rtt(&mut self, rtt: u32) {
+		if rtt > 0 && self.rtts.len() < 7200 {
+			self.rtts.push(rtt);
+		}
+	}
+
+	fn summary(&mut self, decode: f32) -> Option<String> {
+		let seconds = self.began.elapsed().as_secs_f32();
+		if self.pictures == 0 || seconds < 1.0 {
+			return None;
+		}
+		self.rtts.sort_unstable();
+		let at = |part: usize| self.rtts.get((self.rtts.len() - 1) * part / 100).copied();
+		let rtt = match (at(0), at(50), at(95)) {
+			(Some(low), Some(median), Some(high)) => {
+				format!("round trip {low}/{median}/{high} ms (low/median/95%)")
+			}
+			_ => "round trip unknown".to_owned(),
+		};
+		Some(format!(
+			"viewed {seconds:.0} s: {} pictures ({:.0} a second), {rtt}, decode {:.1} ms, {} keyframes asked, loss up to {}.{}%",
+			self.pictures,
+			self.pictures as f32 / seconds,
+			decode * 1000.0,
+			self.keyframes,
+			self.loss / 10,
+			self.loss % 10,
+		))
+	}
+
+	fn note(mut self, decode: f32) {
+		if let Some(summary) = self.summary(decode) {
+			client_core::journal::note("remote", summary);
 		}
 	}
 }
@@ -612,6 +682,25 @@ impl Reassembly {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_session_sums_up_its_round_trips_and_pictures() {
+		let mut seen = Seen::new();
+		assert_eq!(seen.summary(0.004), None);
+		seen.began -= Duration::from_secs(10);
+		seen.pictures = 600;
+		seen.keyframes = 2;
+		seen.loss = 15;
+		for rtt in [0, 30, 10, 20, 90, 25] {
+			seen.rtt(rtt);
+		}
+		assert_eq!(
+			seen.summary(0.004).as_deref(),
+			Some(
+				"viewed 10 s: 600 pictures (60 a second), round trip 10/25/30 ms (low/median/95%), decode 4.0 ms, 2 keyframes asked, loss up to 1.5%"
+			)
+		);
+	}
 
 	/// Fragments of frame `id` with `size` bytes, each byte its frame id.
 	fn fragments(id: u32, size: usize, keyframe: bool) -> (Vec<u8>, Vec<Vec<u8>>) {

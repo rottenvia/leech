@@ -14,6 +14,7 @@ pub mod mouse_dpi;
 pub mod notifications;
 pub mod now_playing;
 pub mod overlay_window;
+pub mod peer_cursor;
 pub mod pointer;
 pub mod processes;
 pub mod proxy_credentials;

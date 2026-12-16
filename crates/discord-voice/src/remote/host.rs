@@ -3,6 +3,7 @@
 use super::{End, Input, Link, MouseButton, Permission, Shared, stopped, wire};
 use crate::screen::{AudioChunk, EncodedFrame, Settings, SourceId, Worker};
 use opus2::{Application, Bitrate, Channels, Encoder};
+use platform::peer_cursor::PeerCursor;
 use platform::remote_input::{Helper, Injector, ScreenRect, cursor_hidden};
 use std::sync::{
 	Arc,
@@ -234,7 +235,8 @@ fn launch(
 		width: stream.0,
 		height: stream.1,
 		fps: FAST_PACE,
-		cursor: false,
+		// The controller sees this PC's own cursor beside theirs.
+		cursor: true,
 		audio: true,
 	};
 	let (worker, mut video) = Worker::start(settings, || {})?;
@@ -323,7 +325,26 @@ fn inject_loop(
 ) {
 	let _resolution = crate::timer::Resolution::acquire();
 	let mut injector = Injector::new(rect);
-	while let Some(command) = commands.blocking_recv() {
+	// The controller's own pointer, beside this PC's; gone with the session.
+	let mut peer = PeerCursor::start();
+	loop {
+		let command = if injector.restoring() {
+			// This PC's cursor goes back soon after the controller's click.
+			match commands.try_recv() {
+				Ok(command) => command,
+				Err(mpsc::error::TryRecvError::Empty) => {
+					std::thread::sleep(Duration::from_millis(4));
+					injector.settle();
+					continue;
+				}
+				Err(mpsc::error::TryRecvError::Disconnected) => break,
+			}
+		} else {
+			match commands.blocking_recv() {
+				Some(command) => command,
+				None => break,
+			}
+		};
 		let helper = injector.helper_running();
 		match command {
 			Command::Apply(..) | Command::Sync(..) if *taken.borrow() => {}
@@ -342,6 +363,10 @@ fn inject_loop(
 				continue;
 			}
 			Command::WatchKeys(keys) => injector.watch_keys(keys),
+		}
+		injector.settle();
+		if let Some(peer) = &mut peer {
+			peer.place(injector.peer().filter(|_| !*taken.borrow()));
 		}
 		let now = Pointer {
 			hidden: cursor_hidden(),
