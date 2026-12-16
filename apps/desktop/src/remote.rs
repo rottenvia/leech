@@ -217,6 +217,8 @@ enum Mode {
 		overlay: Option<(u16, bool)>,
 		keyboard: bool,
 	},
+	/// This PC watches the other one without steering it: only the label key is Leech's.
+	Watch { overlay: Option<(u16, bool)> },
 }
 
 enum Caught {
@@ -1120,6 +1122,9 @@ impl Remote {
 					),
 				}
 			}
+			(Phase::Viewing(_), _) => Mode::Watch {
+				overlay: key(&remote.keys.overlay),
+			},
 			_ => Mode::Pass,
 		};
 		// The offline preview never hooks the keyboard: it runs beside other work.
@@ -1231,7 +1236,10 @@ impl Remote {
 						viewing.full = false;
 					}
 				}
-				Caught::Overlay => remote.overlay_hidden = !remote.overlay_hidden,
+				Caught::Overlay => {
+					remote.overlay_hidden = !remote.overlay_hidden;
+					remote.keys_changed = true;
+				}
 			}
 		}
 	}
@@ -1496,6 +1504,10 @@ fn decide(
 				return PASS;
 			}
 		}
+		Mode::Watch { overlay } if front && *overlay == Some(key) => {
+			(!repeat).then_some(Caught::Overlay)
+		}
+		Mode::Watch { .. } => return PASS,
 		// Another window has the keyboard, or is being switched to: it is this PC's.
 		Mode::View { .. } if !front || shared.switching.is_some() => return PASS,
 		Mode::View { overlay, keyboard } => {

@@ -1134,7 +1134,14 @@ impl crate::MessagingUi {
 			.as_ref()
 			.map(|key| (key.scan, key.extended));
 		let hosting = matches!(remote.phase, Phase::Hosting { .. });
-		if remote.binding.is_none() && !(hosting && pause.is_some()) {
+		let overlay = remote
+			.keys
+			.overlay
+			.as_ref()
+			.map(|key| (key.scan, key.extended))
+			.filter(|_| matches!(remote.phase, Phase::Viewing(_)));
+		let pause = pause.filter(|_| hosting);
+		if remote.binding.is_none() && pause.is_none() && overlay.is_none() {
 			return;
 		}
 		let binding = remote.binding.is_some();
@@ -1149,7 +1156,9 @@ impl crate::MessagingUi {
 					..
 				} if pressed.is_none() => {
 					let key = physical_key.unwrap_or(*key);
-					let hit = binding || scan_code(key).is_some_and(|code| Some(code) == pause);
+					let code = scan_code(key);
+					let hit = binding
+						|| code.is_some_and(|code| Some(code) == pause || Some(code) == overlay);
 					if hit {
 						pressed = Some(key);
 					}
@@ -1170,6 +1179,9 @@ impl crate::MessagingUi {
 			} else if let Some(code) = scan_code(key) {
 				remote.typed = Some(code);
 			}
+		} else if overlay.is_some() && scan_code(key) == overlay {
+			remote.overlay_hidden = !remote.overlay_hidden;
+			remote.keys_changed = true;
 		} else if let Some(text) = remote.toggle_pause() {
 			self.toasts.push(design::Level::Info, text);
 		}
@@ -2923,7 +2935,7 @@ fn controlled_screen(
 	}
 	// How to get out, for the first seconds of control.
 	let since = (now - viewing.full_since) as f32;
-	if since < 6.0 {
+	if since < 6.0 && !overlay_hidden {
 		let fade = (1.0 - (since - 4.5).max(0.0) / 1.5).clamp(0.0, 1.0);
 		let text = "Alt+Tab to your own PC · hold Esc for Leech";
 		let galley = ui.painter().layout_no_wrap(

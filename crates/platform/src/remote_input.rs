@@ -88,6 +88,9 @@ struct Drag {
 }
 /// By then the pointer is where it was put, through the administrator helper too.
 const ARRIVED: Duration = Duration::from_millis(12);
+/// The host's cursor goes back this long after the controller's click or wheel, so a program
+/// that asks where the cursor is on the click still finds it there.
+const RESTORE_AFTER: Duration = Duration::from_millis(60);
 /// Pixels it may be off.
 const NEAR: i32 = 2;
 
@@ -187,11 +190,24 @@ pub struct Injector {
 	keys: Vec<(u16, bool)>,
 	buttons: Vec<MouseButton>,
 	refused: Refused,
-	/// The pixel of the last absolute move; Windows may not have moved the cursor there yet
-	/// when the press right after it is checked.
+	/// The controller's own pointer, a virtual-desktop pixel. The host's cursor stays the
+	/// host's: it goes there only for the controller's presses, wheel and drags.
 	at: Option<(i32, i32)>,
+	/// The host's cursor while the controller has it.
+	lent: Option<Lent>,
 	drag: Drag,
 	system: System,
+}
+
+/// The host's cursor, taken to the controller's pointer for a press or wheel.
+#[derive(Clone, Copy)]
+struct Lent {
+	/// Where it was before.
+	home: (i32, i32),
+	/// Where it was put last.
+	put: (i32, i32),
+	/// When it goes back, once the controller let go.
+	due: Option<Instant>,
 }
 
 impl Injector {
@@ -202,6 +218,7 @@ impl Injector {
 			buttons: Vec::new(),
 			refused: Refused::default(),
 			at: None,
+			lent: None,
 			drag: Drag::default(),
 			system: System::default(),
 		}
@@ -251,6 +268,73 @@ impl Injector {
 	/// A program holds the pointer in place under the controller's drag, which is motion now.
 	pub fn pointer_pinned(&self) -> bool {
 		self.drag.pinned && !self.buttons.is_empty()
+	}
+
+	/// Where to draw the controller's own pointer. A game that hides the cursor gets motion
+	/// instead, and nothing is drawn.
+	pub fn peer(&self) -> Option<(i32, i32)> {
+		self.at
+	}
+
+	/// The host's cursor waits to go back after the controller's click or wheel.
+	pub fn restoring(&self) -> bool {
+		self.lent.is_some_and(|lent| lent.due.is_some())
+	}
+
+	/// Gives the host its cursor back once the controller's click or wheel is done.
+	pub fn settle(&mut self) {
+		self.on_system(|injector, out| injector.settle_to(out, false));
+	}
+
+	fn settle_to(&mut self, out: &mut impl Output, now: bool) {
+		let Some(lent) = self.lent else {
+			return;
+		};
+		if !self.buttons.is_empty() || (!now && lent.due.is_none_or(|due| Instant::now() < due)) {
+			return;
+		}
+		self.lent = None;
+		// Where the host's own motion meanwhile would have taken it; a game that hides the
+		// cursor now keeps it.
+		if let Some((x, y)) = out.pointer()
+			&& !out.captured()
+		{
+			out.send(&[Out::Absolute {
+				x: lent.home.0 + x - lent.put.0,
+				y: lent.home.1 + y - lent.put.1,
+			}]);
+		}
+	}
+
+	/// Takes the host's cursor to the controller's pointer for a press or wheel, remembering
+	/// where it was.
+	fn borrow(&mut self, out: &mut impl Output, events: &mut Vec<Out>) {
+		let Some(at) = self.at else {
+			return;
+		};
+		match &mut self.lent {
+			Some(lent) => {
+				lent.put = at;
+				lent.due = None;
+			}
+			None => {
+				self.lent = out.pointer().map(|home| Lent {
+					home,
+					put: at,
+					due: None,
+				});
+			}
+		}
+		events.push(Out::Absolute { x: at.0, y: at.1 });
+	}
+
+	/// After the controller's last button or wheel: the host's cursor goes home soon.
+	fn give_back(&mut self) {
+		if self.buttons.is_empty()
+			&& let Some(lent) = &mut self.lent
+		{
+			lent.due = Some(Instant::now() + RESTORE_AFTER);
+		}
 	}
 
 	/// Looks whether a program put the pointer back since the drag last moved it.
@@ -331,8 +415,14 @@ impl Injector {
 						pixel(y, self.screen.y, self.screen.height),
 					);
 					self.at = Some(at);
-					if !self.buttons.is_empty() {
-						self.drag.trail.push_back((Instant::now(), at));
+					// Resting, the controller's pointer is its own; only a drag takes the
+					// host's cursor along.
+					if self.buttons.is_empty() {
+						return;
+					}
+					self.drag.trail.push_back((Instant::now(), at));
+					if let Some(lent) = &mut self.lent {
+						lent.put = at;
 					}
 					Out::Absolute { x: at.0, y: at.1 }
 				};
@@ -342,7 +432,12 @@ impl Injector {
 				if !self.admits(out, true) {
 					return;
 				}
-				let mut events = Vec::with_capacity(2);
+				let mut events = Vec::with_capacity(3);
+				// Windows scrolls what is under the cursor.
+				let borrowed = self.buttons.is_empty() && !out.captured() && self.at.is_some();
+				if borrowed {
+					self.borrow(out, &mut events);
+				}
 				if dy != 0 {
 					events.push(Out::Wheel {
 						horizontal: false,
@@ -356,13 +451,24 @@ impl Injector {
 					});
 				}
 				out.send(&events);
+				if borrowed {
+					self.give_back();
+				}
 			}
 			// Releasing what is held is always allowed; pressing needs the permission.
 			Input::Button { button, down } => {
 				let held = self.buttons.contains(&button);
+				let mut events = Vec::with_capacity(2);
 				if down {
 					if !mouse || held || !self.admits(out, true) {
 						return;
+					}
+					if self.buttons.is_empty() && !out.captured() {
+						self.borrow(out, &mut events);
+						if let Some(at) = self.at {
+							self.drag = Drag::default();
+							self.drag.trail.push_back((Instant::now(), at));
+						}
 					}
 					self.buttons.push(button);
 				} else if held {
@@ -370,7 +476,11 @@ impl Injector {
 				} else {
 					return;
 				}
-				out.send(&[Out::Button { button, down }]);
+				events.push(Out::Button { button, down });
+				out.send(&events);
+				if !down {
+					self.give_back();
+				}
 			}
 			Input::Key {
 				scan,
@@ -401,7 +511,9 @@ impl Injector {
 					down,
 				}]);
 			}
-			Input::Move { .. } | Input::Wheel { .. } => {}
+			// Without the mouse there is no pointer of theirs to show.
+			Input::Move { .. } => self.at = None,
+			Input::Wheel { .. } => {}
 		}
 	}
 
@@ -416,6 +528,8 @@ impl Injector {
 			down: false,
 		});
 		out.send(&keys.chain(buttons).collect::<Vec<_>>());
+		self.settle_to(out, true);
+		self.at = None;
 	}
 
 	/// Releases held entries missing from the snapshot (and all of a kind that is not allowed),
@@ -475,6 +589,7 @@ impl Injector {
 			}
 		}
 		out.send(&events);
+		self.give_back();
 	}
 }
 
@@ -900,7 +1015,7 @@ mod tests {
 	}
 
 	#[test]
-	fn moves_are_absolute_unless_the_cursor_is_captured() {
+	fn resting_moves_only_place_the_peer_unless_the_cursor_is_captured() {
 		let mut out = Recorder::default();
 		let mut injector = Injector::new(SCREEN);
 		let moved = Input::Move {
@@ -911,8 +1026,11 @@ mod tests {
 		};
 		injector.apply_to(&mut out, moved, true, false);
 		assert!(out.take().is_empty());
+		assert_eq!(injector.peer(), None);
+		// Resting, the controller's pointer is drawn; the host's cursor stays put.
 		injector.apply_to(&mut out, moved, false, true);
-		assert_eq!(out.take(), [Out::Absolute { x: -1, y: 0 }]);
+		assert!(out.take().is_empty());
+		assert_eq!(injector.peer(), Some((-1, 0)));
 		out.captured = true;
 		injector.apply_to(&mut out, moved, false, true);
 		assert_eq!(out.take(), [Out::Relative { dx: 3, dy: -2 }]);
@@ -924,6 +1042,7 @@ mod tests {
 		};
 		injector.apply_to(&mut out, still, false, true);
 		assert!(out.take().is_empty());
+		assert_eq!(injector.peer(), None);
 		injector.apply_to(&mut out, Input::Wheel { dx: -120, dy: 240 }, false, true);
 		assert_eq!(
 			out.take(),
@@ -938,6 +1057,105 @@ mod tests {
 				}
 			]
 		);
+	}
+
+	#[test]
+	fn the_controller_borrows_the_host_cursor_only_to_press_and_scroll() {
+		let mut out = Recorder::default();
+		let mut injector = Injector::new(SCREEN);
+		let left = |down| Input::Button {
+			button: MouseButton::Left,
+			down,
+		};
+		let to = |x, y| Input::Move { x, y, dx: 1, dy: 1 };
+		let wait = || std::thread::sleep(RESTORE_AFTER + Duration::from_millis(5));
+		let home = (-1500, 900);
+		out.pointer = Some(home);
+		injector.apply_to(&mut out, to(0.5, 0.5), false, true);
+		assert!(out.take().is_empty());
+		// A click goes where the controller points, then the cursor goes home.
+		injector.apply_to(&mut out, left(true), false, true);
+		assert_eq!(
+			out.take(),
+			[
+				Out::Absolute { x: -960, y: 540 },
+				Out::Button {
+					button: MouseButton::Left,
+					down: true
+				}
+			]
+		);
+		assert_eq!(injector.peer(), Some((-960, 540)));
+		out.pointer = Some((-960, 540));
+		// Held, the cursor follows: a drag.
+		injector.apply_to(&mut out, to(0.25, 0.5), false, true);
+		assert_eq!(out.take(), [Out::Absolute { x: -1440, y: 540 }]);
+		out.pointer = Some((-1440, 540));
+		injector.apply_to(&mut out, left(false), false, true);
+		assert_eq!(
+			out.take(),
+			[Out::Button {
+				button: MouseButton::Left,
+				down: false
+			}]
+		);
+		assert_eq!(injector.peer(), Some((-1440, 540)));
+		assert!(injector.restoring());
+		injector.settle_to(&mut out, false);
+		assert!(out.take().is_empty());
+		// Moving on leaves the host's cursor where the drag ended, until it goes home.
+		injector.apply_to(&mut out, to(0.75, 0.5), false, true);
+		assert!(out.take().is_empty());
+		assert_eq!(injector.peer(), Some((-480, 540)));
+		wait();
+		injector.settle_to(&mut out, false);
+		assert_eq!(
+			out.take(),
+			[Out::Absolute {
+				x: home.0,
+				y: home.1
+			}]
+		);
+		assert!(!injector.restoring());
+		// The wheel scrolls under the controller's pointer; the host moved meanwhile, so
+		// the cursor goes back moved as much.
+		out.pointer = Some(home);
+		injector.apply_to(&mut out, Input::Wheel { dx: 0, dy: 120 }, false, true);
+		assert_eq!(
+			out.take(),
+			[
+				Out::Absolute { x: -480, y: 540 },
+				Out::Wheel {
+					horizontal: false,
+					delta: 120
+				}
+			]
+		);
+		out.pointer = Some((-470, 520));
+		wait();
+		injector.settle_to(&mut out, false);
+		assert_eq!(out.take(), [Out::Absolute { x: -1490, y: 880 }]);
+		assert!(!injector.restoring());
+		// Letting go of everything gives it back at once and takes the pointer away.
+		out.pointer = Some(home);
+		injector.apply_to(&mut out, left(true), false, true);
+		out.pointer = Some((-480, 540));
+		out.take();
+		injector.release_all_to(&mut out);
+		assert_eq!(
+			out.take(),
+			[
+				Out::Button {
+					button: MouseButton::Left,
+					down: false
+				},
+				Out::Absolute {
+					x: home.0,
+					y: home.1
+				}
+			]
+		);
+		assert_eq!(injector.peer(), None);
 	}
 
 	#[test]
@@ -1134,7 +1352,7 @@ mod tests {
 		injector.apply_to(&mut out, key(0x1E, true), true, true);
 		injector.apply_to(&mut out, Input::Wheel { dx: 0, dy: 120 }, true, true);
 		injector.sync_held_to(&mut out, &[(0x1E, false)], &[MouseButton::Left], true, true);
-		// Their ups have nothing to lift; moving over Leech is fine.
+		// Their ups have nothing to lift; pointing at Leech is fine.
 		injector.apply_to(&mut out, left(false), true, true);
 		injector.apply_to(&mut out, key(0x1E, false), true, true);
 		let moved = Input::Move {
@@ -1144,7 +1362,8 @@ mod tests {
 			dy: 0,
 		};
 		injector.apply_to(&mut out, moved, true, true);
-		assert_eq!(out.take(), [Out::Absolute { x: -1920, y: 0 }]);
+		assert!(out.take().is_empty());
+		assert_eq!(injector.peer(), Some((-1920, 0)));
 		assert_eq!(
 			injector.take_refused(),
 			Refused {
@@ -1185,7 +1404,16 @@ mod tests {
 		// Admin apps get the input anyway, and it is noted.
 		out.target = Target::Elevated;
 		injector.apply_to(&mut out, left(true), true, true);
-		assert_eq!(out.take().len(), 1);
+		assert_eq!(
+			out.take(),
+			[
+				Out::Absolute { x: -1920, y: 0 },
+				Out::Button {
+					button: MouseButton::Left,
+					down: true
+				}
+			]
+		);
 		assert!(injector.take_refused().elevated);
 		injector.release_all_to(&mut out);
 	}

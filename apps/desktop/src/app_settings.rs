@@ -102,6 +102,7 @@ impl Settings {
 					.overlay
 					.as_ref()
 					.map(|key| (key.scan, key.extended)),
+				overlay_hidden: ui.remote.overlay_hidden,
 				skip_warning: ui.remote.keys.skip_warning,
 				dpi: ui.remote.mouse.dpi,
 			},
@@ -171,6 +172,7 @@ impl Settings {
 			skip_warning: value.remote_keys.skip_warning,
 		};
 		ui.remote.mouse.dpi = value.remote_keys.dpi;
+		ui.remote.overlay_hidden = value.remote_keys.overlay_hidden;
 		ui.screen.show_viewers = !value.hide_stream_viewers;
 	}
 }

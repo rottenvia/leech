@@ -113,6 +113,8 @@ pub struct RemoteKeys {
 	pub take_over: Option<(u16, bool)>,
 	/// Hides the label over a controlled screen.
 	pub overlay: Option<(u16, bool)>,
+	/// The label is hidden now.
+	pub overlay_hidden: bool,
 	/// The pause key warning was dismissed for good.
 	pub skip_warning: bool,
 	/// Counts per inch of this PC's mouse as its owner typed it, for one that cannot be asked.
