@@ -150,6 +150,11 @@ trait Output {
 	/// Where a press goes: the window in front for keys (`None`), or the one under the
 	/// pointer, at the pixel this injector last moved it to when it knows it.
 	fn target(&mut self, pointer: Option<Option<(i32, i32)>>) -> Target;
+	/// This PC's own hand holds a mouse button.
+	fn host_presses(&self) -> bool;
+	/// Holds this PC's own mouse back while the controller has the cursor (`Some`: where its
+	/// pointer is), or lets it go (`None`): where its pointer went meanwhile, when known.
+	fn hold_host(&mut self, home: Option<(i32, i32)>) -> Option<(i32, i32)>;
 }
 
 #[derive(Default)]
@@ -182,6 +187,18 @@ impl Output for System {
 	}
 	fn target(&mut self, pointer: Option<Option<(i32, i32)>>) -> Target {
 		route(target(pointer), self.helper.is_some())
+	}
+	fn host_presses(&self) -> bool {
+		crate::peer_cursor::host_presses()
+	}
+	fn hold_host(&mut self, home: Option<(i32, i32)>) -> Option<(i32, i32)> {
+		match home {
+			Some(home) => {
+				crate::peer_cursor::hold(home);
+				None
+			}
+			None => Some(crate::peer_cursor::release()),
+		}
 	}
 }
 
@@ -294,14 +311,15 @@ impl Injector {
 			return;
 		}
 		self.lent = None;
-		// Where the host's own motion meanwhile would have taken it; a game that hides the
+		// Where this PC's own mouse went meanwhile, held back or not; a game that hides the
 		// cursor now keeps it.
+		let home = out.hold_host(None).unwrap_or(lent.home);
 		if let Some((x, y)) = out.pointer()
 			&& !out.captured()
 		{
 			out.send(&[Out::Absolute {
-				x: lent.home.0 + x - lent.put.0,
-				y: lent.home.1 + y - lent.put.1,
+				x: home.0 + x - lent.put.0,
+				y: home.1 + y - lent.put.1,
 			}]);
 		}
 	}
@@ -318,10 +336,13 @@ impl Injector {
 				lent.due = None;
 			}
 			None => {
-				self.lent = out.pointer().map(|home| Lent {
-					home,
-					put: at,
-					due: None,
+				self.lent = out.pointer().map(|home| {
+					out.hold_host(Some(home));
+					Lent {
+						home,
+						put: at,
+						due: None,
+					}
 				});
 			}
 		}
@@ -378,6 +399,31 @@ impl Injector {
 			|| self.admits(out, false)
 	}
 
+	/// Presses `button` for the controller at their pointer; false when it may not now. While
+	/// this PC's own hand holds a button the press waits: the viewer's held snapshots bring it
+	/// again until it lets go.
+	fn press_to(&mut self, out: &mut impl Output, button: MouseButton) -> bool {
+		let first = self.buttons.is_empty();
+		if self.buttons.contains(&button)
+			|| (first && out.host_presses())
+			|| !self.admits(out, true)
+		{
+			return false;
+		}
+		let mut events = Vec::with_capacity(2);
+		if first && !out.captured() {
+			self.borrow(out, &mut events);
+			if let Some(at) = self.at {
+				self.drag = Drag::default();
+				self.drag.trail.push_back((Instant::now(), at));
+			}
+		}
+		self.buttons.push(button);
+		events.push(Out::Button { button, down: true });
+		out.send(&events);
+		true
+	}
+
 	/// Applies one input when allowed; tracks what is held.
 	pub fn apply(&mut self, input: Input, keyboard: bool, mouse: bool) {
 		self.on_system(|injector, out| injector.apply_to(out, input, keyboard, mouse));
@@ -403,7 +449,8 @@ impl Injector {
 		match input {
 			Input::Move { x, y, dx, dy } if mouse => {
 				let event = if out.captured() || self.pinned(out) {
-					if dx == 0 && dy == 0 {
+					// This PC's own drag keeps the motion it has.
+					if (dx == 0 && dy == 0) || (self.buttons.is_empty() && out.host_presses()) {
 						return;
 					}
 					self.at = None;
@@ -429,7 +476,7 @@ impl Injector {
 				out.send(&[event]);
 			}
 			Input::Wheel { dx, dy } if mouse => {
-				if !self.admits(out, true) {
+				if (self.buttons.is_empty() && out.host_presses()) || !self.admits(out, true) {
 					return;
 				}
 				let mut events = Vec::with_capacity(3);
@@ -456,29 +503,21 @@ impl Injector {
 				}
 			}
 			// Releasing what is held is always allowed; pressing needs the permission.
-			Input::Button { button, down } => {
-				let held = self.buttons.contains(&button);
-				let mut events = Vec::with_capacity(2);
-				if down {
-					if !mouse || held || !self.admits(out, true) {
-						return;
-					}
-					if self.buttons.is_empty() && !out.captured() {
-						self.borrow(out, &mut events);
-						if let Some(at) = self.at {
-							self.drag = Drag::default();
-							self.drag.trail.push_back((Instant::now(), at));
-						}
-					}
-					self.buttons.push(button);
-				} else if held {
-					self.buttons.retain(|held| *held != button);
-				} else {
-					return;
+			Input::Button { button, down: true } => {
+				if mouse {
+					self.press_to(out, button);
 				}
-				events.push(Out::Button { button, down });
-				out.send(&events);
-				if !down {
+			}
+			Input::Button {
+				button,
+				down: false,
+			} => {
+				if self.buttons.contains(&button) {
+					self.buttons.retain(|held| *held != button);
+					out.send(&[Out::Button {
+						button,
+						down: false,
+					}]);
 					self.give_back();
 				}
 			}
@@ -580,15 +619,12 @@ impl Injector {
 				}
 			}
 		}
+		out.send(&events);
 		if mouse {
 			for &button in buttons {
-				if !self.buttons.contains(&button) && self.admits(out, true) {
-					self.buttons.push(button);
-					events.push(Out::Button { button, down: true });
-				}
+				self.press_to(out, button);
 			}
 		}
-		out.send(&events);
 		self.give_back();
 	}
 }
@@ -918,6 +954,12 @@ mod tests {
 		captured: bool,
 		pointer: Option<(i32, i32)>,
 		target: Target,
+		/// This PC's own hand holds a button.
+		presses: bool,
+		/// Where this PC's own pointer waits while held back.
+		holding: Option<(i32, i32)>,
+		/// How far this PC's own hand moved it meanwhile.
+		wandered: (i32, i32),
 	}
 	impl Default for Recorder {
 		fn default() -> Self {
@@ -926,6 +968,9 @@ mod tests {
 				captured: false,
 				pointer: None,
 				target: Target::Open,
+				presses: false,
+				holding: None,
+				wandered: (0, 0),
 			}
 		}
 	}
@@ -941,6 +986,21 @@ mod tests {
 		}
 		fn target(&mut self, _pointer: Option<Option<(i32, i32)>>) -> Target {
 			self.target
+		}
+		fn host_presses(&self) -> bool {
+			self.presses
+		}
+		fn hold_host(&mut self, home: Option<(i32, i32)>) -> Option<(i32, i32)> {
+			match home {
+				Some(home) => {
+					self.holding = Some(home);
+					None
+				}
+				None => {
+					let (x, y) = self.holding.take()?;
+					Some((x + self.wandered.0, y + self.wandered.1))
+				}
+			}
 		}
 	}
 	impl Recorder {
@@ -1057,6 +1117,55 @@ mod tests {
 				}
 			]
 		);
+	}
+
+	#[test]
+	fn this_pcs_own_hand_and_the_controller_never_drag_each_others_presses() {
+		let mut out = Recorder::default();
+		let mut injector = Injector::new(SCREEN);
+		let left = |down| Input::Button {
+			button: MouseButton::Left,
+			down,
+		};
+		let to = |x, y| Input::Move { x, y, dx: 3, dy: 0 };
+		let home = (-1500, 900);
+		out.pointer = Some(home);
+		injector.apply_to(&mut out, to(0.5, 0.5), false, true);
+		// This PC's own hand holds a button: the controller's press, wheel and motion wait.
+		out.presses = true;
+		injector.apply_to(&mut out, left(true), false, true);
+		injector.apply_to(&mut out, Input::Wheel { dx: 0, dy: 120 }, false, true);
+		out.captured = true;
+		injector.apply_to(&mut out, to(0.5, 0.5), false, true);
+		out.captured = false;
+		injector.sync_held_to(&mut out, &[], &[MouseButton::Left], false, true);
+		assert!(out.take().is_empty());
+		assert!(!injector.restoring() && out.holding.is_none());
+		// It lets go: the controller's held button comes with their next snapshot, at their
+		// pointer, and this PC's own mouse waits meanwhile.
+		out.presses = false;
+		injector.sync_held_to(&mut out, &[], &[MouseButton::Left], false, true);
+		assert_eq!(
+			out.take(),
+			[
+				Out::Absolute { x: -960, y: 540 },
+				Out::Button {
+					button: MouseButton::Left,
+					down: true
+				}
+			]
+		);
+		assert_eq!(out.holding, Some(home));
+		// The controller drags; this PC's own hand moved 40 px right meanwhile, held back.
+		out.pointer = Some((-960, 540));
+		injector.apply_to(&mut out, to(0.25, 0.5), false, true);
+		out.pointer = Some((-1440, 540));
+		out.wandered = (40, 0);
+		injector.apply_to(&mut out, left(false), false, true);
+		out.take();
+		injector.settle_to(&mut out, true);
+		assert_eq!(out.take(), [Out::Absolute { x: -1460, y: 900 }]);
+		assert!(out.holding.is_none());
 	}
 
 	#[test]

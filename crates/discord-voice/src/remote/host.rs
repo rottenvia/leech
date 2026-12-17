@@ -3,7 +3,7 @@
 use super::{End, Input, Link, MouseButton, Permission, Shared, stopped, wire};
 use crate::screen::{AudioChunk, EncodedFrame, Settings, SourceId, Worker};
 use opus2::{Application, Bitrate, Channels, Encoder};
-use platform::peer_cursor::PeerCursor;
+use platform::peer_cursor::{PeerCursor, Shape};
 use platform::remote_input::{Helper, Injector, ScreenRect, cursor_hidden};
 use std::sync::{
 	Arc,
@@ -72,6 +72,8 @@ enum Command {
 	Screen(ScreenRect),
 	Helper(Option<Helper>),
 	WatchKeys([Option<(u16, bool)>; 2]),
+	/// The picture of the controller's own pointer.
+	Pointer(Shape),
 }
 
 pub struct Host {
@@ -297,6 +299,7 @@ fn launch(
 		taken: hand.0.subscribe(),
 		refused,
 		report: 0,
+		pieces: wire::PointerPieces::default(),
 	};
 	runtime.spawn(control.run(inbox, configs, worker));
 	Ok((config_send, weak))
@@ -325,7 +328,8 @@ fn inject_loop(
 ) {
 	let _resolution = crate::timer::Resolution::acquire();
 	let mut injector = Injector::new(rect);
-	// The controller's own pointer, beside this PC's; gone with the session.
+	// The controller's own pointer, beside this PC's, and the hook that keeps this PC's own
+	// mouse apart from it; gone with the session.
 	let mut peer = PeerCursor::start();
 	loop {
 		let command = if injector.restoring() {
@@ -335,6 +339,9 @@ fn inject_loop(
 				Err(mpsc::error::TryRecvError::Empty) => {
 					std::thread::sleep(Duration::from_millis(4));
 					injector.settle();
+					if let Some(peer) = &mut peer {
+						peer.place(injector.peer().filter(|_| !*taken.borrow()));
+					}
 					continue;
 				}
 				Err(mpsc::error::TryRecvError::Disconnected) => break,
@@ -363,6 +370,11 @@ fn inject_loop(
 				continue;
 			}
 			Command::WatchKeys(keys) => injector.watch_keys(keys),
+			Command::Pointer(shape) => {
+				if let Some(peer) = &mut peer {
+					peer.reshape(shape);
+				}
+			}
 		}
 		injector.settle();
 		if let Some(peer) = &mut peer {
@@ -417,6 +429,8 @@ struct Control {
 	refused: Arc<AtomicU8>,
 	/// Refusals going out with the next state.
 	report: u8,
+	/// The controller's pointer picture, coming in.
+	pieces: wire::PointerPieces,
 }
 
 impl Control {
@@ -545,6 +559,11 @@ impl Control {
 				} else if let Some(bitrate) = self.fast.take() {
 					self.max_bitrate = bitrate;
 					self.pace.store(FAST_PACE, Ordering::Release);
+				}
+			}
+			wire::POINTER => {
+				if let Some(shape) = self.pieces.take(payload) {
+					self.command(Command::Pointer(shape), false);
 				}
 			}
 			wire::KEYFRAME => {

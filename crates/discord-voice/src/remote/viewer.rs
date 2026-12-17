@@ -61,6 +61,8 @@ const FAST_DECODE: f32 = 0.0075;
 const SLOW_DECODE: f32 = 0.011;
 /// The decoder keys its state by user; remote control has one source.
 const SOURCE: u64 = 1;
+/// This PC's pointer picture goes to the host again this often, in case a piece got lost.
+const POINTER_EVERY: Duration = Duration::from_secs(2);
 
 pub struct Viewer {
 	link: Link,
@@ -371,6 +373,11 @@ async fn run(
 	let mut ticks = 0u32;
 	let mut sampled = (0, 0);
 	let mut seen = Seen::new();
+	// The host draws this PC's pointer as its user set it up.
+	let pointer = platform::peer_cursor::own_pointer()
+		.map(|shape| wire::pointer_pieces(&shape))
+		.unwrap_or_default();
+	let mut pointer_sent: Option<Instant> = None;
 	loop {
 		tokio::select! {
 			() = stopped(&mut stop) => break,
@@ -424,6 +431,12 @@ async fn run(
 				if ticks.is_multiple_of(VIEW_TICKS) && view.started() {
 					shared.send(wire::VIEW, &[view.flags.load(Ordering::Relaxed)]).await;
 				}
+				if view.started() && pointer_sent.is_none_or(|at| at.elapsed() >= POINTER_EVERY) {
+					pointer_sent = Some(Instant::now());
+					for piece in &pointer {
+						shared.send(wire::POINTER, piece).await;
+					}
+				}
 				if ticks.is_multiple_of(LOSS_TICKS) && view.started() {
 					let now = (shared.highest.load(Ordering::Relaxed), shared.received.load(Ordering::Relaxed));
 					let expected = now.0.saturating_sub(sampled.0);
@@ -435,6 +448,9 @@ async fn run(
 						seen.loss = seen.loss.max(permille);
 					}
 					seen.rtt(shared.rtt());
+					seen.screen = view.remote.lock().unwrap_or_else(PoisonError::into_inner).screen;
+					seen.hardware |= decoder.counters.hardware.load(Ordering::Relaxed) > 0;
+					seen.software |= decoder.counters.software.load(Ordering::Relaxed) > 0;
 				}
 			}
 		}
@@ -461,6 +477,11 @@ struct Seen {
 	loss: u16,
 	/// Round trips sampled every half second, up to an hour of them.
 	rtts: Vec<u32>,
+	/// The host's screen, in pixels.
+	screen: (u32, u32),
+	/// Pictures went through the graphics card's decoder, or software.
+	hardware: bool,
+	software: bool,
 }
 
 impl Seen {
@@ -471,6 +492,9 @@ impl Seen {
 			keyframes: 0,
 			loss: 0,
 			rtts: Vec::new(),
+			screen: (0, 0),
+			hardware: false,
+			software: false,
 		}
 	}
 
@@ -493,8 +517,16 @@ impl Seen {
 			}
 			_ => "round trip unknown".to_owned(),
 		};
+		let decoder = match (self.hardware, self.software) {
+			(true, true) => " (graphics card, then software)",
+			(true, false) => " (graphics card)",
+			(false, true) => " (software)",
+			(false, false) => "",
+		};
 		Some(format!(
-			"viewed {seconds:.0} s: {} pictures ({:.0} a second), {rtt}, decode {:.1} ms, {} keyframes asked, loss up to {}.{}%",
+			"viewed {seconds:.0} s of {}x{}: {} pictures ({:.0} a second), {rtt}, decode {:.1} ms{decoder}, {} keyframes asked, loss up to {}.{}%",
+			self.screen.0,
+			self.screen.1,
 			self.pictures,
 			self.pictures as f32 / seconds,
 			decode * 1000.0,
@@ -691,13 +723,15 @@ mod tests {
 		seen.pictures = 600;
 		seen.keyframes = 2;
 		seen.loss = 15;
+		seen.screen = (2560, 1440);
+		seen.hardware = true;
 		for rtt in [0, 30, 10, 20, 90, 25] {
 			seen.rtt(rtt);
 		}
 		assert_eq!(
 			seen.summary(0.004).as_deref(),
 			Some(
-				"viewed 10 s: 600 pictures (60 a second), round trip 10/25/30 ms (low/median/95%), decode 4.0 ms, 2 keyframes asked, loss up to 1.5%"
+				"viewed 10 s of 2560x1440: 600 pictures (60 a second), round trip 10/25/30 ms (low/median/95%), decode 4.0 ms (graphics card), 2 keyframes asked, loss up to 1.5%"
 			)
 		);
 	}
