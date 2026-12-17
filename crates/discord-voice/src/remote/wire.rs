@@ -3,6 +3,7 @@
 //! than one datagram's worth of data.
 use super::{Input, MouseButton, Permission};
 use chacha20poly1305::{AeadInPlace, ChaCha20Poly1305, KeyInit, Nonce, Tag};
+use platform::peer_cursor::{MAX_SIDE, Shape};
 use sha2::{Digest, Sha256};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
@@ -39,6 +40,9 @@ pub(super) const VIEW: u8 = 13;
 pub(super) const MOUSE: u8 = 14;
 /// Makes up for a lost fragment of a picture. Viewers before 0.1.30 ignore it.
 pub(super) const REPAIR: u8 = 15;
+/// Viewer to host, now and then while it views: the picture of the viewer's own pointer, in
+/// pieces, for the host to draw that pointer with. From 0.1.34; older hosts draw a pink arrow.
+pub(super) const POINTER: u8 = 16;
 
 /// The viewer is in another window: nothing it holds or sends counts.
 pub(super) const VIEW_AWAY: u8 = 1;
@@ -585,6 +589,113 @@ impl Held {
 	}
 }
 
+/// Picture id, piece index and count, then width, height and the pixel it points with.
+const POINTER_HEADER: usize = 8;
+/// Picture bytes in every piece but the last: 288 pixels.
+const POINTER_PIECE: usize = 1152;
+const _: () = assert!(POINTER_HEADER + POINTER_PIECE <= MAX_PAYLOAD);
+const _: () = assert!(((MAX_SIDE * MAX_SIDE * 4) as usize).div_ceil(POINTER_PIECE) <= 64);
+
+/// A pointer picture as [`POINTER`] payloads.
+pub(super) fn pointer_pieces(shape: &Shape) -> Vec<Vec<u8>> {
+	let bytes: Vec<u8> = shape
+		.pixels
+		.iter()
+		.flat_map(|pixel| pixel.to_le_bytes())
+		.collect();
+	// Tells pictures apart, so the host takes each one once.
+	let id = bytes
+		.iter()
+		.fold(shape.width ^ (shape.height << 8), |id, byte| {
+			id.rotate_left(5) ^ u32::from(*byte)
+		}) as u16;
+	let count = bytes.len().div_ceil(POINTER_PIECE) as u8;
+	bytes
+		.chunks(POINTER_PIECE)
+		.enumerate()
+		.map(|(index, piece)| {
+			let mut payload = Vec::with_capacity(POINTER_HEADER + piece.len());
+			payload.extend_from_slice(&id.to_le_bytes());
+			payload.extend_from_slice(&[
+				index as u8,
+				count,
+				shape.width as u8,
+				shape.height as u8,
+				shape.hot.0 as u8,
+				shape.hot.1 as u8,
+			]);
+			payload.extend_from_slice(piece);
+			payload
+		})
+		.collect()
+}
+
+/// Puts a pointer picture back together from its pieces, in any order.
+#[derive(Default)]
+pub(super) struct PointerPieces {
+	/// The picture coming in: id, then width, height and point.
+	coming: Option<(u16, [u8; 4])>,
+	data: Vec<u8>,
+	got: u64,
+	/// The last one put together, which its repeats bring again.
+	done: Option<u16>,
+}
+
+impl PointerPieces {
+	/// Takes one piece: the picture once its last piece came.
+	pub(super) fn take(&mut self, payload: &[u8]) -> Option<Shape> {
+		let mut reader = Reader(payload);
+		let id = reader.u16()?;
+		let (index, count) = (usize::from(reader.u8()?), usize::from(reader.u8()?));
+		let size: [u8; 4] = reader.array()?;
+		let piece = reader.0;
+		let (width, height) = (u32::from(size[0]), u32::from(size[1]));
+		let bytes = (width * height * 4) as usize;
+		let length = if index + 1 == count {
+			bytes.checked_sub(POINTER_PIECE * index)?
+		} else {
+			POINTER_PIECE
+		};
+		if self.done == Some(id)
+			|| width == 0
+			|| height == 0
+			|| width > MAX_SIDE
+			|| height > MAX_SIDE
+			|| count != bytes.div_ceil(POINTER_PIECE)
+			|| index >= count
+			|| piece.len() != length
+		{
+			return None;
+		}
+		if self.coming != Some((id, size)) {
+			self.coming = Some((id, size));
+			self.data.clear();
+			self.data.resize(bytes, 0);
+			self.got = 0;
+		}
+		self.data[POINTER_PIECE * index..][..length].copy_from_slice(piece);
+		self.got |= 1 << index;
+		if self.got.count_ones() as usize != count {
+			return None;
+		}
+		self.coming = None;
+		self.done = Some(id);
+		let pixels = self
+			.data
+			.as_chunks::<4>()
+			.0
+			.iter()
+			.map(|pixel| u32::from_le_bytes(*pixel))
+			.collect();
+		Shape::new(
+			width,
+			height,
+			(u32::from(size[2]), u32::from(size[3])),
+			pixels,
+		)
+	}
+}
+
 const STUN_COOKIE: u32 = 0x2112_a442;
 
 /// RFC 5389 Binding request.
@@ -865,6 +976,35 @@ mod tests {
 			assert!(stun_response(&response[..end]).is_none());
 		}
 		assert_eq!(&stun_request(&id)[8..], &id);
+	}
+
+	#[test]
+	fn a_pointer_picture_comes_together_from_its_pieces_in_any_order_once() {
+		let pixels = (0..48 * 48).map(|n| (n << 24) | (n % 200)).collect();
+		let shape = Shape::new(48, 48, (3, 5), pixels).unwrap();
+		let pieces = pointer_pieces(&shape);
+		assert_eq!(pieces.len(), (48 * 48 * 4_usize).div_ceil(POINTER_PIECE));
+		assert!(pieces.iter().all(|piece| piece.len() <= MAX_PAYLOAD));
+		let mut together = PointerPieces::default();
+		// The last piece first; a piece cut short or another picture's size is refused.
+		let (last, rest) = pieces.split_last().unwrap();
+		assert!(together.take(last).is_none());
+		assert!(together.take(&rest[0][..rest[0].len() - 1]).is_none());
+		let mut wrong = rest[0].clone();
+		wrong[4] = 0;
+		assert!(together.take(&wrong).is_none());
+		for piece in &rest[..rest.len() - 1] {
+			assert!(together.take(piece).is_none());
+		}
+		assert_eq!(together.take(&rest[rest.len() - 1]), Some(shape.clone()));
+		// Its repeats bring nothing new.
+		for piece in &pieces {
+			assert!(together.take(piece).is_none());
+		}
+		// Too big a side is refused.
+		let mut big = pieces[0].clone();
+		big[4] = MAX_SIDE as u8 + 1;
+		assert!(PointerPieces::default().take(&big).is_none());
 	}
 
 	#[test]
