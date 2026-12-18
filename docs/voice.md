@@ -716,7 +716,7 @@ an earlier place although a later one had arrived, sends plain motion from then 
 controller (`pinned` in the state, at once instead of with the next 100 ms tick). The controller's
 pointer stays where the button went down, still visible, until the button is up.
 
-**Two pointers (0.1.33, 0.1.34).** The host keeps its cursor and the controller gets a pointer of
+**Two pointers (0.1.33 to 0.1.35).** The host keeps its cursor and the controller gets a pointer of
 their own there, in a click-through window the capture leaves out, which fades 2.5 s after their
 mouse rests. Windows has one cursor, so the controller borrows it only for a press, the wheel or a
 drag, and it goes back 60 ms after, moved as far as the host's own mouse went meanwhile. From
@@ -730,6 +730,17 @@ holds a button the controller's presses, wheel and game motion wait; the held sn
 press that is still held once the host lets go. Where Windows skips the hook (a program running
 as administrator under the host's hand, unverified), the host's mouse still moves the borrowed
 cursor, as before 0.1.34.
+
+From 0.1.35 the hook tells the two hands apart by the injector's mark alone, not by Windows'
+injected flag, which mouse software sets on a real hand it replays. A button down that the hook
+missed counts as the host's too once the controller's own last button is 250 ms old (key state),
+and the host's session ends with a journal line of how many of its presses the hook saw and
+missed. A game that hides the cursor takes one mouse: the host's hand has it while it holds a
+button and until it rested 600 ms, and the controller's motion, presses and wheel wait meanwhile;
+a press of the controller's in a game holds the host's mouse back until it lets go, without
+moving the hidden cursor. A hook holds back the cursor and window messages but not raw input
+(tried: a move the hook swallows still arrives as `WM_INPUT`), so a game that reads raw input
+still turns with the host's hand during the controller's press; only a driver could stop that.
 
 **Another window (0.1.29).** Alt+Tab and the Windows key switch windows on the controller's own
 PC, and control waits until they come back; before 0.1.29 the Windows key ended it. Before 0.1.30
