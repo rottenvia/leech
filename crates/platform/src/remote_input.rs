@@ -50,6 +50,13 @@ pub enum MouseButton {
 	Forward,
 }
 
+impl MouseButton {
+	/// One bit per button.
+	pub(crate) fn bit(self) -> u8 {
+		1 << self as u8
+	}
+}
+
 /// The captured screen, in virtual-desktop pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScreenRect {
@@ -150,8 +157,9 @@ trait Output {
 	/// Where a press goes: the window in front for keys (`None`), or the one under the
 	/// pointer, at the pixel this injector last moved it to when it knows it.
 	fn target(&mut self, pointer: Option<Option<(i32, i32)>>) -> Target;
-	/// This PC's own hand holds a mouse button.
-	fn host_presses(&self) -> bool;
+	/// This PC's own hand has the mouse: it holds a button, or in a game (`game`) it used the
+	/// mouse lately.
+	fn host_hand(&self, game: bool) -> bool;
 	/// Holds this PC's own mouse back while the controller has the cursor (`Some`: where its
 	/// pointer is), or lets it go (`None`): where its pointer went meanwhile, when known.
 	fn hold_host(&mut self, home: Option<(i32, i32)>) -> Option<(i32, i32)>;
@@ -166,6 +174,11 @@ impl Output for System {
 	fn send(&mut self, events: &[Out]) {
 		if events.is_empty() {
 			return;
+		}
+		for event in events {
+			if let Out::Button { button, down } = *event {
+				crate::peer_cursor::peer_button(button.bit(), down);
+			}
 		}
 		if let Some(helper) = &mut self.helper {
 			if helper.send(events) {
@@ -188,8 +201,8 @@ impl Output for System {
 	fn target(&mut self, pointer: Option<Option<(i32, i32)>>) -> Target {
 		route(target(pointer), self.helper.is_some())
 	}
-	fn host_presses(&self) -> bool {
-		crate::peer_cursor::host_presses()
+	fn host_hand(&self, game: bool) -> bool {
+		crate::peer_cursor::host_hand(game)
 	}
 	fn hold_host(&mut self, home: Option<(i32, i32)>) -> Option<(i32, i32)> {
 		match home {
@@ -330,9 +343,16 @@ impl Injector {
 		let Some(at) = self.at else {
 			return;
 		};
+		self.lend(out, Some(at));
+		events.push(Out::Absolute { x: at.0, y: at.1 });
+	}
+
+	/// The controller has the host's cursor, put at `put` (`None`: where it is, for a game),
+	/// and this PC's own mouse waits until it comes back.
+	fn lend(&mut self, out: &mut impl Output, put: Option<(i32, i32)>) {
 		match &mut self.lent {
 			Some(lent) => {
-				lent.put = at;
+				lent.put = put.unwrap_or(lent.put);
 				lent.due = None;
 			}
 			None => {
@@ -340,13 +360,12 @@ impl Injector {
 					out.hold_host(Some(home));
 					Lent {
 						home,
-						put: at,
+						put: put.unwrap_or(home),
 						due: None,
 					}
 				});
 			}
 		}
-		events.push(Out::Absolute { x: at.0, y: at.1 });
 	}
 
 	/// After the controller's last button or wheel: the host's cursor goes home soon.
@@ -400,18 +419,22 @@ impl Injector {
 	}
 
 	/// Presses `button` for the controller at their pointer; false when it may not now. While
-	/// this PC's own hand holds a button the press waits: the viewer's held snapshots bring it
+	/// this PC's own hand has the mouse the press waits: the viewer's held snapshots bring it
 	/// again until it lets go.
 	fn press_to(&mut self, out: &mut impl Output, button: MouseButton) -> bool {
 		let first = self.buttons.is_empty();
 		if self.buttons.contains(&button)
-			|| (first && out.host_presses())
+			|| (first && out.host_hand(out.captured()))
 			|| !self.admits(out, true)
 		{
 			return false;
 		}
 		let mut events = Vec::with_capacity(2);
-		if first && !out.captured() {
+		if first && out.captured() {
+			// A game has the cursor: this PC's own presses and cursor wait, though the game
+			// still reads its raw motion.
+			self.lend(out, None);
+		} else if first {
 			self.borrow(out, &mut events);
 			if let Some(at) = self.at {
 				self.drag = Drag::default();
@@ -448,19 +471,19 @@ impl Injector {
 	fn apply_to(&mut self, out: &mut impl Output, input: Input, keyboard: bool, mouse: bool) {
 		match input {
 			Input::Move { x, y, dx, dy } if mouse => {
+				let at = (
+					pixel(x, self.screen.x, self.screen.width),
+					pixel(y, self.screen.y, self.screen.height),
+				);
 				let event = if out.captured() || self.pinned(out) {
-					// This PC's own drag keeps the motion it has.
-					if (dx == 0 && dy == 0) || (self.buttons.is_empty() && out.host_presses()) {
+					// A game takes one mouse: this PC's own hand keeps it while it plays.
+					if (dx == 0 && dy == 0) || (self.buttons.is_empty() && out.host_hand(true)) {
 						return;
 					}
 					self.at = None;
 					self.drag.trail.clear();
 					Out::Relative { dx, dy }
 				} else {
-					let at = (
-						pixel(x, self.screen.x, self.screen.width),
-						pixel(y, self.screen.y, self.screen.height),
-					);
 					self.at = Some(at);
 					// Resting, the controller's pointer is its own; only a drag takes the
 					// host's cursor along.
@@ -476,7 +499,9 @@ impl Injector {
 				out.send(&[event]);
 			}
 			Input::Wheel { dx, dy } if mouse => {
-				if (self.buttons.is_empty() && out.host_presses()) || !self.admits(out, true) {
+				if (self.buttons.is_empty() && out.host_hand(out.captured()))
+					|| !self.admits(out, true)
+				{
 					return;
 				}
 				let mut events = Vec::with_capacity(3);
@@ -956,6 +981,8 @@ mod tests {
 		target: Target,
 		/// This PC's own hand holds a button.
 		presses: bool,
+		/// This PC's own hand moved its mouse lately.
+		moving: bool,
 		/// Where this PC's own pointer waits while held back.
 		holding: Option<(i32, i32)>,
 		/// How far this PC's own hand moved it meanwhile.
@@ -969,6 +996,7 @@ mod tests {
 				pointer: None,
 				target: Target::Open,
 				presses: false,
+				moving: false,
 				holding: None,
 				wandered: (0, 0),
 			}
@@ -987,8 +1015,8 @@ mod tests {
 		fn target(&mut self, _pointer: Option<Option<(i32, i32)>>) -> Target {
 			self.target
 		}
-		fn host_presses(&self) -> bool {
-			self.presses
+		fn host_hand(&self, game: bool) -> bool {
+			self.presses || (game && self.moving)
 		}
 		fn hold_host(&mut self, home: Option<(i32, i32)>) -> Option<(i32, i32)> {
 			match home {
@@ -1117,6 +1145,76 @@ mod tests {
 				}
 			]
 		);
+	}
+
+	#[test]
+	fn a_game_takes_one_mouse_and_this_pcs_own_hand_keeps_it_while_it_plays() {
+		let mut out = Recorder::default();
+		let mut injector = Injector::new(SCREEN);
+		let right = |down| Input::Button {
+			button: MouseButton::Right,
+			down,
+		};
+		let turn = Input::Move {
+			x: 0.5,
+			y: 0.5,
+			dx: 7,
+			dy: -2,
+		};
+		out.pointer = Some((-960, 540));
+		// On the desktop this PC's moving hand and the controller's pointer are apart.
+		out.moving = true;
+		injector.apply_to(&mut out, turn, false, true);
+		injector.apply_to(&mut out, right(true), false, true);
+		assert_eq!(
+			out.take()[1..],
+			[Out::Button {
+				button: MouseButton::Right,
+				down: true
+			}]
+		);
+		injector.apply_to(&mut out, right(false), false, true);
+		injector.settle_to(&mut out, true);
+		out.take();
+		// A game hides the cursor and this PC's own hand plays it: the controller's motion,
+		// presses and wheel wait.
+		out.captured = true;
+		injector.apply_to(&mut out, turn, false, true);
+		injector.apply_to(&mut out, right(true), false, true);
+		injector.apply_to(&mut out, Input::Wheel { dx: 0, dy: 120 }, false, true);
+		assert!(out.take().is_empty());
+		// It rests: the game is the controller's, and their press holds this PC's own mouse
+		// back without taking the cursor anywhere.
+		out.moving = false;
+		injector.apply_to(&mut out, right(true), false, true);
+		injector.apply_to(&mut out, turn, false, true);
+		assert_eq!(
+			out.take(),
+			[
+				Out::Button {
+					button: MouseButton::Right,
+					down: true
+				},
+				Out::Relative { dx: 7, dy: -2 },
+			]
+		);
+		assert_eq!(out.holding, Some((-960, 540)));
+		// This PC's own hand moves meanwhile and cannot take the game from the press.
+		out.moving = true;
+		injector.apply_to(&mut out, turn, false, true);
+		assert_eq!(out.take(), [Out::Relative { dx: 7, dy: -2 }]);
+		// The press ends: this PC's own mouse is let go, and the hidden cursor stays put.
+		injector.apply_to(&mut out, right(false), false, true);
+		assert!(injector.restoring());
+		injector.settle_to(&mut out, true);
+		assert_eq!(
+			out.take(),
+			[Out::Button {
+				button: MouseButton::Right,
+				down: false
+			}]
+		);
+		assert!(out.holding.is_none() && !injector.restoring());
 	}
 
 	#[test]

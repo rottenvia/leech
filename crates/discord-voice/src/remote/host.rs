@@ -255,7 +255,7 @@ fn launch(
 	let refused = Arc::new(AtomicU8::new(0));
 	let (taken, noted) = (hand.0.subscribe(), refused.clone());
 	let (pointer, moved) = watch::channel(Pointer {
-		hidden: cursor_hidden(),
+		hidden: game_is_theirs(),
 		pinned: false,
 	});
 	std::thread::Builder::new()
@@ -313,6 +313,13 @@ fn rect(screen: (u32, u32)) -> ScreenRect {
 		width: screen.0 as i32,
 		height: screen.1 as i32,
 	}
+}
+
+/// A game hides this PC's cursor and this PC's own hand is not playing it: the controller's
+/// mouse goes there as motion. While this PC's own hand plays, the controller's mouse stays
+/// free on their PC.
+fn game_is_theirs() -> bool {
+	cursor_hidden() && !platform::peer_cursor::host_hand(true)
 }
 
 /// Owns the injector on its own MMCSS thread, so a game's load cannot delay input; dropping
@@ -381,7 +388,7 @@ fn inject_loop(
 			peer.place(injector.peer().filter(|_| !*taken.borrow()));
 		}
 		let now = Pointer {
-			hidden: cursor_hidden(),
+			hidden: game_is_theirs(),
 			pinned: injector.pointer_pinned(),
 		};
 		pointer.send_if_modified(|before| std::mem::replace(before, now) != now);
@@ -397,6 +404,13 @@ fn inject_loop(
 		}
 	}
 	admin.store(false, Ordering::Relaxed);
+	let (seen, missed) = platform::peer_cursor::own_presses();
+	if peer.is_some() && seen + missed > 0 {
+		client_core::journal::note(
+			"remote",
+			format!("this PC's own mouse: {seen} presses seen by the hook, {missed} it missed"),
+		);
+	}
 }
 
 struct Control {
@@ -481,7 +495,7 @@ impl Control {
 				_ = tick.tick() => {
 					ticks = ticks.wrapping_add(1);
 					// The input thread looks only while there is input.
-					let hidden = cursor_hidden();
+					let hidden = game_is_theirs();
 					self.report |= self.refused.swap(0, Ordering::Relaxed);
 					let mut changed = hidden != self.pointer.hidden || self.report != 0;
 					self.pointer.hidden = hidden;
