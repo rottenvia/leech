@@ -652,13 +652,6 @@ impl Receivers {
 	pub fn has_sources(&self) -> bool {
 		!self.sources.is_empty()
 	}
-	/// Ask every announced sender for a keyframe. Used when video stops without the
-	/// depacketizer seeing loss, which no per-picture signal would ever reveal.
-	pub fn require_all_keyframes(&mut self) {
-		for index in 0..self.sources.len() {
-			self.require_keyframe(self.sources[index].1);
-		}
-	}
 	/// Ask every announced sender for a keyframe without gating predictions. For a stall
 	/// that no loss explains: the reference chain is intact, so pictures may resume either
 	/// way, and a slow keyframe answer must not discard the predictions that follow it.
