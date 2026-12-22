@@ -146,6 +146,9 @@ impl Runtime {
 		if let Some(preview) = ui.notification_preview.take() {
 			sound = Some(preview);
 		}
+		// Out of sight means out of earshot too.
+		#[cfg(feature = "demo")]
+		let sound = sound.filter(|_| !crate::demo_offscreen());
 		if let Some(sound) = sound {
 			self.sounds.play(sound, options.volume, ctx);
 		}

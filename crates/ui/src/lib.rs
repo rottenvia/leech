@@ -84,6 +84,7 @@ mod profiles;
 mod slash_builtin;
 mod slash_commands;
 mod stickers;
+pub mod stream_ask;
 pub mod stream_viewers;
 /// Synthetic global profile used exclusively by the desktop's offline command adapter.
 #[cfg(any(test, feature = "demo"))]
@@ -430,6 +431,10 @@ pub struct MessagingUi {
 	pub remote: remote::Remote,
 	/// Who watches this device's share, over the desktop.
 	pub stream_viewers: stream_viewers::StreamViewers,
+	/// Asking someone in the call to share their screen, or being asked.
+	pub stream_ask: stream_ask::StreamAsk,
+	/// Where the main window showed the watched stream in its last frame, in points.
+	pub stream_shown: Option<egui::Rect>,
 	/// The monitors those windows of Leech's own go on; the desktop keeps them current.
 	pub monitors: overlay::Monitors,
 	/// The main window is minimized, hidden to the tray or closing: nothing in it shows.

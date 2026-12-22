@@ -540,6 +540,8 @@ impl Remote {
 					);
 				}
 			}
+			// About sharing a screen: `stream_ask` takes those.
+			Kind::Show | Kind::ShowYes | Kind::ShowNo => {}
 		}
 	}
 
@@ -1766,7 +1768,7 @@ fn end_text(end: End, host: bool) -> &'static str {
 	}
 }
 
-fn peer_name(state: &State, user: Id) -> String {
+pub(crate) fn peer_name(state: &State, user: Id) -> String {
 	let Some(call) = state.voice.active.as_ref() else {
 		return "Someone".to_owned();
 	};

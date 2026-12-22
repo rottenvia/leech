@@ -31,12 +31,12 @@ use std::{ops::RangeInclusive, sync::LazyLock, time::Instant};
 pub const NOTICE_SECS: f64 = 15.0;
 /// It slides in and out this fast.
 const NOTICE_ENTERS: f64 = 0.36;
-const NOTICE_LEAVES: f64 = 0.22;
+pub(crate) const NOTICE_LEAVES: f64 = 0.22;
 /// Its card, how far that stays from the edges of the screen, and the room around it for its
 /// shadow.
-const NOTICE_SIZE: egui::Vec2 = egui::vec2(356.0, 92.0);
-const NOTICE_EDGE: f32 = 16.0;
-const NOTICE_GAP: f32 = 24.0;
+pub(crate) const NOTICE_SIZE: egui::Vec2 = egui::vec2(356.0, 92.0);
+pub(crate) const NOTICE_EDGE: f32 = 16.0;
+pub(crate) const NOTICE_GAP: f32 = 24.0;
 /// How long the one who asked waits for an answer, the setup included.
 pub const ANSWER_SECS: f64 = 60.0;
 /// Control opens without the other screen's first picture after this long.
@@ -393,16 +393,16 @@ pub enum Phase {
 }
 
 /// The notification of a request, which stays after the request while it slides away.
-struct Notice {
-	peer: Id,
-	name: String,
-	give: bool,
+pub(crate) struct Notice {
+	pub(crate) peer: Id,
+	pub(crate) name: String,
+	pub(crate) give: bool,
 	/// When the request came in, for the countdown.
-	since: f64,
+	pub(crate) since: f64,
 	/// When it first showed: it slides in from there.
-	shown: Option<f64>,
+	pub(crate) shown: Option<f64>,
 	/// When the request was answered or gave up.
-	gone: Option<f64>,
+	pub(crate) gone: Option<f64>,
 }
 
 /// The call bar button's popover.
@@ -773,7 +773,7 @@ impl crate::MessagingUi {
 			.size()
 			.x;
 		ui.set_width((text + 72.0).clamp(272.0, 380.0));
-		if access_row(ui, &detail).clicked() {
+		if access_row(ui, "Access", &detail, paint_remote_glyph).clicked() {
 			match peers {
 				[peer] => self.remote.ask(*peer, peer_name(state, *peer)),
 				_ => self.remote.menu = Menu::Who,
@@ -1448,6 +1448,11 @@ impl crate::MessagingUi {
 		let corner = self.monitors.primary.max - egui::vec2(0.0, 48.0 + NOTICE_EDGE - NOTICE_GAP);
 		let user = state_user(state, notice.peer).cloned();
 		let mut clicked = None;
+		let title = if notice.give {
+			"offers you control of their PC"
+		} else {
+			"wants to control your PC"
+		};
 		overlay::window(
 			ctx,
 			overlay::REQUEST,
@@ -1459,6 +1464,7 @@ impl crate::MessagingUi {
 					user.as_ref(),
 					state.demo,
 					notice,
+					[title, "Click to answer in Leech"],
 					now,
 				);
 			},
@@ -1654,12 +1660,12 @@ pub(crate) fn scan_code(key: egui::Key) -> Option<(u16, bool)> {
 	Some((code, false))
 }
 
-fn state_user(state: &client_core::State, user: Id) -> Option<&model::User> {
+pub(crate) fn state_user(state: &client_core::State, user: Id) -> Option<&model::User> {
 	let channel = state.voice.active.as_ref()?.channel;
 	crate::voice::participant_user(state, channel, user)
 }
 
-fn peer_name(state: &client_core::State, user: Id) -> String {
+pub(crate) fn peer_name(state: &client_core::State, user: Id) -> String {
 	state_user(state, user).map_or_else(|| "Someone".to_owned(), |user| user.name.clone())
 }
 
@@ -1676,8 +1682,14 @@ fn row_hover(ui: &egui::Ui, response: &egui::Response, rect: egui::Rect) -> f32 
 	hover
 }
 
-/// The Access choice: the glyph on an accent plate, the title and what it does.
-fn access_row(ui: &mut egui::Ui, detail: &str) -> egui::Response {
+/// The Access choice, or another of its kind: the glyph on an accent plate, the title and what
+/// it does.
+pub(crate) fn access_row(
+	ui: &mut egui::Ui,
+	title: &str,
+	detail: &str,
+	paint: impl FnOnce(&egui::Painter, egui::Rect, egui::Color32),
+) -> egui::Response {
 	let colors = design::palette(ui);
 	let (rect, response) =
 		ui.allocate_exact_size(egui::vec2(ui.available_width(), 56.0), egui::Sense::click());
@@ -1688,12 +1700,12 @@ fn access_row(ui: &mut egui::Ui, detail: &str) -> egui::Response {
 	);
 	ui.painter()
 		.rect_filled(plate, 9, colors.accent.gamma_multiply(0.16 + 0.08 * hover));
-	paint_remote_glyph(ui.painter(), plate.shrink(8.0), colors.accent);
+	paint(ui.painter(), plate.shrink(8.0), colors.accent);
 	let left = plate.right() + 12.0;
 	ui.painter().text(
 		egui::pos2(left, rect.center().y - 9.0),
 		egui::Align2::LEFT_CENTER,
-		"Access",
+		title,
 		egui::FontId::new(14.5, design::semibold_family(ui.ctx())),
 		colors.text_strong,
 	);
@@ -1710,12 +1722,12 @@ fn access_row(ui: &mut egui::Ui, detail: &str) -> egui::Response {
 		galley,
 		colors.muted,
 	);
-	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Access"));
+	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), title));
 	response
 }
 
 /// One person to ask: avatar and name.
-fn person_row(
+pub(crate) fn person_row(
 	ui: &mut egui::Ui,
 	avatars: &mut crate::avatars::Avatars,
 	user: Option<&model::User>,
@@ -1783,7 +1795,12 @@ fn status_header(ui: &mut egui::Ui, title: &str, detail: &str, dot: egui::Color3
 }
 
 /// A small section title over menu rows, with an optional note at its right.
-fn menu_heading(ui: &mut egui::Ui, title: &str, note: Option<&str>, colors: &design::Palette) {
+pub(crate) fn menu_heading(
+	ui: &mut egui::Ui,
+	title: &str,
+	note: Option<&str>,
+	colors: &design::Palette,
+) {
 	ui.add_space(4.0);
 	let (rect, _) =
 		ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::hover());
@@ -2005,17 +2022,19 @@ const WAITING_WORDS: [&str; 6] = [
 
 /// How far an Access request got.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Wait {
+pub(crate) enum Wait {
 	/// The notification is out.
 	Asking,
 	/// They said yes; the two PCs are finding each other.
 	Connecting,
 	/// Connected; they choose what you can do and their pause key.
 	SettingUp,
+	/// Asked for a stream: they said yes and choose what to share.
+	Choosing,
 }
 
 /// Two screens and a signal travelling between them while the other side answers.
-fn waiting_scene(ui: &mut egui::Ui, name: &str, elapsed: f64, wait: Wait) {
+pub(crate) fn waiting_scene(ui: &mut egui::Ui, name: &str, elapsed: f64, wait: Wait) {
 	let colors = design::palette(ui);
 	let (rect, _) = ui.allocate_exact_size(
 		egui::vec2(ui.available_width(), 158.0),
@@ -2088,7 +2107,7 @@ fn waiting_scene(ui: &mut egui::Ui, name: &str, elapsed: f64, wait: Wait) {
 	let word = match wait {
 		Wait::Asking => WAITING_WORDS[((elapsed / 3.2) as usize).min(WAITING_WORDS.len() - 1)],
 		Wait::Connecting => "Connecting",
-		Wait::SettingUp => "Almost there",
+		Wait::SettingUp | Wait::Choosing => "Almost there",
 	};
 	let text = format!("{word}…");
 	let font = egui::FontId::new(14.0, design::medium_family(ui.ctx()));
@@ -2111,6 +2130,7 @@ fn waiting_scene(ui: &mut egui::Ui, name: &str, elapsed: f64, wait: Wait) {
 		Wait::Asking => format!("{name} has to accept · {}s", elapsed as u32),
 		Wait::Connecting => format!("{name} said yes"),
 		Wait::SettingUp => format!("{name} is choosing what you can do"),
+		Wait::Choosing => format!("{name} is choosing what to share"),
 	};
 	ui.painter().text(
 		egui::pos2(rect.center().x, rect.top() + 138.0),
@@ -2209,14 +2229,16 @@ fn drain_bar(ui: &mut egui::Ui, left: f32, color: egui::Color32) {
 	);
 }
 
-/// The notification's surface. Returns `Some(true)` when clicked, `Some(false)` when
-/// dismissed with its ×.
-fn notification_card(
+/// The notification's surface: `words` are what they want, after their name, and what a click
+/// does. Returns
+/// `Some(true)` when clicked, `Some(false)` when dismissed with its ×.
+pub(crate) fn notification_card(
 	ui: &mut egui::Ui,
 	avatars: &mut crate::avatars::Avatars,
 	user: Option<&model::User>,
 	demo: bool,
 	notice: &mut Notice,
+	words: [&str; 2],
 	now: f64,
 ) -> Option<bool> {
 	let colors = design::palette(ui);
@@ -2237,7 +2259,7 @@ fn notification_card(
 	ui.set_opacity(enter * (1.0 - leave));
 	let surface = ui.interact(
 		rect,
-		egui::Id::unique("remote-notification-card"),
+		egui::Id::unique(("remote-notification-card", words[1])),
 		egui::Sense::click(),
 	);
 	let hover = design::hover_motion(ui, &surface);
@@ -2270,27 +2292,33 @@ fn notification_card(
 	let text_left = avatar_rect.right() + 14.0;
 	let ring_center = egui::pos2(rect.right() - 40.0, rect.center().y + 4.0);
 	let wrap = ring_center.x - 30.0 - text_left;
-	let title = ui.painter().layout(
-		if notice.give {
-			format!("{name} offers you control of their PC")
-		} else {
-			format!("{name} wants to control your PC")
-		},
-		egui::FontId::new(14.0, design::semibold_family(ui.ctx())),
-		colors.text_strong,
-		wrap,
-	);
-	let title_height = title.size().y;
-	ui.painter().galley(
-		egui::pos2(text_left, rect.top() + 22.0),
-		title,
-		colors.text_strong,
-	);
-	ui.painter().text(
-		egui::pos2(text_left, rect.top() + 28.0 + title_height),
-		egui::Align2::LEFT_TOP,
-		"Click to answer in Leech",
+	let title = |name: &str| {
+		ui.painter().layout(
+			format!("{name} {}", words[0]),
+			egui::FontId::new(14.0, design::semibold_family(ui.ctx())),
+			colors.text_strong,
+			wrap,
+		)
+	};
+	// Two rows fit. A longer name gives way, not what its owner wants.
+	let mut short = name.to_owned();
+	let mut heading = title(name);
+	while heading.rows.len() > 2 && short.pop().is_some() {
+		heading = title(&format!("{}…", short.trim_end()));
+	}
+	let hint = ui.painter().layout_no_wrap(
+		words[1].to_owned(),
 		egui::FontId::proportional(12.0),
+		egui::Color32::PLACEHOLDER,
+	);
+	let gap = 6.0;
+	let top = rect.center().y - (heading.size().y + gap + hint.size().y) * 0.5;
+	let below = top + heading.size().y + gap;
+	ui.painter()
+		.galley(egui::pos2(text_left, top), heading, colors.text_strong);
+	ui.painter().galley(
+		egui::pos2(text_left, below),
+		hint,
 		colors.muted.lerp_to_gamma(colors.accent_text, hover),
 	);
 	// The countdown: a draining ring around the seconds left.
@@ -2331,7 +2359,7 @@ fn notification_card(
 	);
 	let close = ui.interact(
 		close_rect,
-		egui::Id::unique("remote-notification-close"),
+		egui::Id::unique(("remote-notification-close", words[1])),
 		egui::Sense::click(),
 	);
 	let close_hover = design::hover_motion(ui, &close);

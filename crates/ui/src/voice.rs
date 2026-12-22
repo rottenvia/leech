@@ -161,12 +161,11 @@ impl MessagingUi {
 			self.voice_pip = None;
 			return;
 		};
-		let name = participant_user(state, channel, user)
-			.map_or_else(|| "Participant".to_owned(), |user| user.name.clone());
+		let title = pip_title(state, channel, user);
 		// Only creation reads position, size, taskbar and focus; later frames repeat the same
 		// values, so the user's moves and resizes stand.
 		let builder = egui::ViewportBuilder::default()
-			.with_title(format!("{name}'s screen"))
+			.with_title(title)
 			.with_position(placement.min)
 			.with_inner_size(placement.size())
 			.with_min_inner_size([240.0, 135.0])
@@ -435,6 +434,13 @@ impl MessagingUi {
 	/// The watched share plays in its own picture-in-picture window.
 	pub fn voice_pip_open(&self) -> bool {
 		self.voice_pip.is_some()
+	}
+
+	/// The picture-in-picture window's title while it is open.
+	pub fn voice_pip_title(&self, state: &State) -> Option<String> {
+		let (user, _) = self.voice_pip?;
+		let channel = state.voice.active.as_ref()?.channel;
+		Some(pip_title(state, channel, user))
 	}
 
 	/// Effective screen-share audio level, independent of participant voice levels.
@@ -1889,6 +1895,8 @@ impl MessagingUi {
 			Some(texture) => {
 				let texture = *texture;
 				let content = fit_rect(rect, texture.size);
+				let shown = content.intersect(ui.clip_rect());
+				self.stream_shown = shown.is_positive().then_some(shown);
 				let response = tile.cloned().unwrap_or_else(|| {
 					ui.interact(
 						content,
@@ -4393,9 +4401,9 @@ impl MessagingUi {
 			label,
 			if enabled {
 				self.screen.capture_status.unwrap_or(if self.screen.busy {
-					"Stop sharing · right-click to show something only you see"
+					"Stop sharing · right-click for more"
 				} else if self.screen.status.is_empty() {
-					label
+					"Share your screen · right-click to ask for theirs"
 				} else {
 					self.screen.status
 				})
@@ -4452,9 +4460,8 @@ impl MessagingUi {
 		}
 		if response.clicked() {
 			self.screen.launch(state);
-		} else if response.secondary_clicked() {
-			self.screen.launch_local(state);
 		}
+		self.share_menu(&response, state);
 	}
 
 	/// How much of the LIVE badge shows for `entry` (0 to 1). This device's own share shows it
@@ -5460,7 +5467,6 @@ impl MessagingUi {
 					&& state.can_stream(channel_id));
 				let mut camera_clicked = false;
 				let mut share_clicked = false;
-				let mut share_local = false;
 				ui.horizontal(|ui| {
 					ui.spacing_mut().item_spacing.x = 8.0;
 					// Two equal halves. Camera and its settings chevron form one split cell
@@ -5529,24 +5535,22 @@ impl MessagingUi {
 							if let Some(status) = self.screen.capture_status {
 								status
 							} else if self.screen.busy {
-								"Stop sharing · right-click to show something only you see"
+								"Stop sharing · right-click for more"
 							} else {
-								"Share a screen or window"
+								"Share a screen or window · right-click for more"
 							}
 						} else {
 							"Screen sharing requires a connected call and video permission on a supported desktop."
 						},
 					);
 					share_clicked = share.clicked();
-					share_local = share.secondary_clicked();
+					self.share_menu(&share, state);
 				});
 				if camera_clicked && state.set_call_camera(!camera) {
 					self.voice_camera_status = "";
 				}
 				if share_clicked {
 					self.screen.launch(state);
-				} else if share_local {
-					self.screen.launch_local(state);
 				}
 			});
 		if connected && ui.is_rect_visible(ui.max_rect()) {
@@ -7618,6 +7622,11 @@ fn resolve_member<'a>(
 }
 
 /// Find a call participant's user from self, DM recipients or the roster.
+fn pip_title(state: &State, channel: Id, user: Id) -> String {
+	let name = participant_user(state, channel, user).map_or("Participant", |user| &user.name);
+	format!("{name}'s screen")
+}
+
 pub(super) fn participant_user(state: &State, channel: Id, user: Id) -> Option<&model::User> {
 	state
 		.user

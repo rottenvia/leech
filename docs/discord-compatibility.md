@@ -739,6 +739,15 @@ RTCP sender-clock synchronization remains absent. The
 [Discord-RE sender](https://github.com/Discord-RE/Discord-video-stream/blob/master/src/client/voice/WebRtcWrapper.ts)
 provides the comparison for pacing, feedback and retransmission behavior.
 
+Viewer attention (December 22, 2026) is Leech's own and no Discord feature: while this account
+watches a stream, some of its microphone packets in the call carry eight bytes of Opus padding
+(RFC 6716 section 3.2.5, framed as an experimental extension) inside the DAVE ciphertext,
+saying whether the stream is on the screen. While the microphone is silent they ride in
+encrypted silent packets: three on a change and one every two seconds, without a speaking
+state. Decoders skip padding. Watching announces the audio SSRC once more (opcode 5, and 12
+with a camera), so the others can map someone who never spoke. That Discord forwards these
+packets for a muted account is unverified live.
+
 September 15 transport follow-up: screen audio keeps stereo 48 kHz Opus, 20 ms
 frames, the stream connection's audio SSRC, and opcode 5 Soundshare. It now also
 marks each audio packet with the native speaking RTP extension (ID 9, value 4).
