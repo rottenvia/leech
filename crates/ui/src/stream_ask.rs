@@ -130,7 +130,12 @@ impl crate::MessagingUi {
 	/// device's user sees, and the faces put away over the desktop.
 	pub(crate) fn share_menu(&mut self, response: &egui::Response, state: &client_core::State) {
 		let ask = &mut self.stream_ask;
-		if response.secondary_clicked() {
+		// Also over a button that is off: asking someone else needs no right to share here.
+		if response.contains_pointer()
+			&& response
+				.ctx
+				.input(|input| input.pointer.secondary_clicked())
+		{
 			ask.menu = (!ask.menu_open(response.id)).then_some((response.id, Page::Main));
 		}
 		if let Some(page) = ask.open_menu.take() {

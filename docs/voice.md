@@ -33,7 +33,8 @@ unofficial and live-unverified. The offline debug check is
 The Audio menu provides saved Microphone gain and Speaker volume controls from 0% to
 200%, initially 100%. Reset levels restores both to 100%. Changes apply to the active call
 without reopening devices and survive restart/logout through device preferences. Demo edits
-remain session-only. Zero silences that signal; values above 100% boost and may clip.
+remain session-only. Zero silences that signal; values above 100% boost, and a limiter
+looks 1 ms ahead so that loud parts are turned down instead of cut off.
 These are software levels, not system mixer settings or automatic gain control. Existing mute,
 deafen, push-to-talk, permission and encrypted-readiness gates continue taking precedence.
 Opening settings or changing a level never starts a call or opens a microphone.
@@ -46,7 +47,8 @@ the received signal. Screen-share audio has its own mix and is unaffected. Overr
 in device preferences and restored before the first UI frame,
 so they carry across calls, device changes, restart and logout. Demo edits remain session-only.
 At most 64 custom levels are retained; a full table replaces its first retained entry.
-Nothing is sent to Discord. Boosting may clip; physical listening and
+Nothing is sent to Discord. The same limiter covers a boosted person and several people at
+once. Physical listening and
 native slider interaction remain unverified.
 
 Guild voice participant menus also offer **Server mute / Server unmute**, **Move to**,

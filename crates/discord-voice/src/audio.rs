@@ -2,6 +2,7 @@
 //! CPAL callbacks use preallocated lock-free rings; codecs and channels stay off them.
 use crate::Frame;
 use crate::diagnostics::{Metrics, Scope, Stage};
+use crate::limiter::Limiter;
 mod echo;
 use model::voice_settings::{MAX_NOISE_REDUCTION, NoiseSuppression, Processing, VoiceProcessing};
 #[cfg(target_os = "macos")]
@@ -212,6 +213,7 @@ impl Audio {
 				let mut metrics = Metrics::new(Scope::Audio);
 				let mut streams: Option<(u64, Streams)> = None;
 				let mut echo = echo::Echo::new();
+				let (mut spoken, mut played) = (Limiter::default(), Limiter::default());
 				let mut opened_at: Option<Instant> = None;
 				let mut last_selection: Option<Devices> = None;
 				let mut opened_once = false;
@@ -455,13 +457,11 @@ impl Audio {
 								}
 							};
 							metrics.add(Stage::Noise, heard.noise_time);
-							let gain =
-								f32::from(worker_gate.input_gain.load(Ordering::Relaxed)) / 100.0;
-							heard.level_db =
-								(heard.level_db + 20.0 * gain.log10()).clamp(-100.0, 0.0);
-							for sample in &mut frame {
-								*sample = amplify(*sample, gain);
-							}
+							let percent = worker_gate.input_gain.load(Ordering::Relaxed);
+							heard.level_db = (heard.level_db
+								+ 20.0 * (f32::from(percent) / 100.0).log10())
+							.clamp(-100.0, 0.0);
+							louder(&mut frame, percent, &mut spoken);
 							if worker_gate.capture()
 								&& !worker_gate.echo_reset.load(Ordering::Acquire)
 							{
@@ -482,10 +482,13 @@ impl Audio {
 						}
 					}
 					for _ in 0..8 {
-						let Ok(frame) = playback.try_recv() else {
+						let Ok(mut frame) = playback.try_recv() else {
 							break;
 						};
 						if worker_gate.playback() && !testing {
+							// Only what goes past full volume; the callback turns down at once.
+							let percent = worker_gate.output_gain.load(Ordering::Relaxed).max(100);
+							louder(&mut frame, percent, &mut played);
 							drops += u64::from(active.output.push(frame).is_err());
 						}
 					}
@@ -1001,6 +1004,19 @@ where
 			_ => "Could not open speaker device: audio driver failed; check system sound settings",
 		})
 }
+/// Scales by `percent`. Past 100% the limiter keeps loud parts from being cut off, which crackles.
+fn louder(frame: &mut Frame, percent: u16, limiter: &mut Limiter) {
+	let gain = f32::from(percent) / 100.0;
+	if percent > 100 {
+		frame.iter_mut().for_each(|sample| *sample *= gain);
+		limiter.apply(frame);
+	} else {
+		limiter.reset();
+		for sample in frame {
+			*sample = amplify(*sample, gain);
+		}
+	}
+}
 fn amplify(sample: f32, gain: f32) -> f32 {
 	if sample.is_finite() {
 		(sample * gain).clamp(-1.0, 1.0)
@@ -1112,7 +1128,8 @@ impl Playback {
 				self.reference.sample(0.0);
 			}
 		} else {
-			let gain = f32::from(gate.output_gain.load(Ordering::Relaxed)) / 100.0;
+			// Anything above was added before, where the limiter could look ahead.
+			let gain = f32::from(gate.output_gain.load(Ordering::Relaxed).min(100)) / 100.0;
 			for frame in data.chunks_mut(channels) {
 				let sample = amplify(self.sample(), gain);
 				frame.fill(T::from_sample(sample));
@@ -1453,18 +1470,25 @@ mod tests {
 				.gate
 				.acknowledge(audio.gate.revision.load(Ordering::Acquire))
 		);
-		for (percent, expected) in [(0, 0.0), (100, 0.75), (200, 1.0), (u16::MAX, 1.0)] {
+		for (percent, expected) in [(0, 0.0), (100, 0.75), (200, 0.75), (u16::MAX, 0.75)] {
 			audio.set_gain(percent, percent);
+			let percent = audio.gate.output_gain.load(Ordering::Relaxed);
+			for (sample, boosted) in [(0.25, 0.5), (0.75, 0.98), (f32::NAN, 0.0)] {
+				let mut frame = [sample; 960];
+				louder(&mut frame, percent, &mut Limiter::default());
+				let wanted = if percent > 100 {
+					boosted
+				} else {
+					amplify(sample, f32::from(percent) / 100.0)
+				};
+				assert!(frame[48..].iter().all(|s| (s - wanted).abs() < 1e-4));
+			}
 			for sample in [0.75_f32, -0.75] {
 				let expected = expected * sample.signum();
 				let (send, mut receive) = rtrb::RingBuffer::new(8);
 				let mut capture = Capture::new(48_000, send);
 				capture.process(&[sample; 961], 1, &audio.gate);
 				assert!(receive.pop().unwrap().iter().all(|s| *s == sample));
-				assert_eq!(
-					amplify(sample, f32::from(percent.min(200)) / 100.0),
-					expected
-				);
 				let (mut send, receive) = rtrb::RingBuffer::new(8);
 				send.push([sample; 960]).unwrap();
 				let mut playback = Playback::new(48_000, receive, rtrb::RingBuffer::new(8).0);
