@@ -1560,7 +1560,7 @@ async fn run_stream_inner(
 				crate::stream_log::add(crate::stream_log::Count::SentFrames,1);
 				crate::stream_log::add(crate::stream_log::Count::SentBytes,packets.iter().map(|packet| (packet.header.len()+packet.payload.len()) as u64).sum());
 				queued_at=Some(Instant::now());
-				outgoing.queue(packets,Instant::now());
+				outgoing.queue(packets,Instant::now(),rate.unlimited());
 				outgoing_keyframe=frame.keyframe;
 				metrics.finish(crate::diagnostics::Stage::VideoSend,start);
 			},
