@@ -651,6 +651,37 @@ fn main() -> eframe::Result {
 		}),
 	)
 }
+/// Notes what Leech started on: its version, the system, the graphics cards and the displays.
+fn note_start(window: &winit::window::Window) {
+	let displays: Vec<String> = window
+		.available_monitors()
+		.map(|monitor| {
+			let size = monitor.size();
+			format!(
+				"{}x{} at {} Hz, {}%",
+				size.width,
+				size.height,
+				monitor
+					.refresh_rate_millihertz()
+					.unwrap_or(0)
+					.div_ceil(1000),
+				(monitor.scale_factor() * 100.0).round()
+			)
+		})
+		.collect();
+	// Asking for the graphics cards takes a while.
+	std::thread::spawn(move || {
+		client_core::journal::note(
+			"app",
+			format!(
+				"Leech {} started on {}; displays: {}",
+				env!("CARGO_PKG_VERSION"),
+				discord_voice::stream_log::system(),
+				displays.join(", ")
+			),
+		);
+	});
+}
 /// Offline updater flow and settings rendering; never opens an account or installs a package.
 #[cfg(feature = "demo")]
 fn demo_check_updates() {
@@ -1880,6 +1911,12 @@ impl Desktop {
 				.filter(|_| !demo)
 				.map(|root| root.join("logs")),
 		);
+		if !demo {
+			perf_stats::watch_panics(
+				local_store::data_dir().ok().map(|root| root.join("logs")),
+				messaging.performance_stats,
+			);
+		}
 		// Present the client the last webview sign-in came from, before any connection.
 		if !demo && let Ok(root) = local_store::data_dir() {
 			identity::load(&root);
@@ -2459,6 +2496,7 @@ impl Desktop {
 			.winit_window()
 			.ok_or("Native window unavailable")?
 			.clone();
+		note_start(&window);
 		messaging.hide_window_decorations = cfg!(target_os = "linux") && !window.is_decorated();
 		app_settings.current.hide_window_decorations = messaging.hide_window_decorations;
 		#[cfg(target_os = "windows")]
@@ -7900,6 +7938,7 @@ impl eframe::App for Desktop {
 					self.state.demo,
 				) {
 				self.state.status = error;
+				self.messaging.refuse("image", error);
 			}
 			if let Some(request) = self.messaging.attachment_paste_requested.take()
 				&& let Some(channel) = self.state.selected
@@ -7930,6 +7969,7 @@ impl eframe::App for Desktop {
 					self.window.clone(),
 				) {
 				self.state.status = error;
+				self.messaging.refuse("attach", error);
 			}
 			if std::mem::take(&mut self.messaging.downloads().dismiss_requested) {
 				self.downloads.dismiss();
@@ -7948,6 +7988,7 @@ impl eframe::App for Desktop {
 					self.window.clone(),
 				) {
 				self.state.status = error;
+				self.messaging.refuse("download", error);
 			}
 			if let Some(attachment) = self.messaging.downloads().copy_request.take()
 				&& !self.state.demo
@@ -7957,6 +7998,7 @@ impl eframe::App for Desktop {
 						.start_copy(attachment, self.runtime.handle(), &ctx)
 			{
 				self.state.status = error;
+				self.messaging.refuse("copy file", error);
 			}
 			if let Some(attachment) = self.messaging.downloads().request.take()
 				&& !self.state.demo
@@ -7968,6 +8010,7 @@ impl eframe::App for Desktop {
 					self.window.clone(),
 				) {
 				self.state.status = error;
+				self.messaging.refuse("download", error);
 			}
 
 			if let Some(scope) = self.messaging.take_profile_picture_request() {
@@ -8384,6 +8427,7 @@ impl eframe::App for Desktop {
 		self.frame_metrics.finish();
 		if let Some(summary) = self.perf_stats.finish(
 			self.messaging.performance_stats,
+			self.messaging.screen_name(&self.state),
 			&self.messaging.gpu_adapter,
 			self.monitor_period,
 		) {

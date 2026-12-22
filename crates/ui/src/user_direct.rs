@@ -230,10 +230,12 @@ impl crate::MessagingUi {
 	) {
 		if self.user_direct.is_some() {
 			state.status = "Wait for the current direct message action to finish";
+			self.refuse("direct message", state.status);
 			return;
 		}
 		if matches!(intent, Intent::Call) && (state.demo || !self.voice_available) {
 			state.status = "Calls are unavailable in this session";
+			self.refuse("call", state.status);
 			return;
 		}
 		if !state.can_open_user_dm(&user)
@@ -245,6 +247,7 @@ impl crate::MessagingUi {
 		{
 			self.profile.finish_message(user.id, false);
 			state.status = "This direct message action is unavailable; your message was kept";
+			self.refuse("direct message", state.status);
 			return;
 		}
 		let pending = Pending {
@@ -321,13 +324,16 @@ impl crate::MessagingUi {
 			Intent::Call => {
 				if let Some(reason) = self.call_unavailable(state, channel) {
 					state.status = reason;
+					self.refuse("call", reason);
 				} else {
 					self.profile.close();
 					self.request_call(state, channel, true, commands);
 				}
 			}
 			Intent::Send(content) => {
-				if let Some(command) = state.prepare_text_send(&content) {
+				if let Some(command) =
+					self.attempt(state, "send", |state| state.prepare_text_send(&content))
+				{
 					commands.push(command);
 					self.profile.finish_message(pending.user.id, true);
 					self.profile.close();

@@ -317,7 +317,7 @@ impl AuditLogUi {
 							.user_id
 							.and_then(|id| page.users.iter().find(|user| user.id == id))
 						{
-							avatars.show(ui, user, 36.0, state.demo);
+							avatars.show_plain(ui, user, 36.0, state.demo);
 						} else {
 							icons::paint(ui.painter(), icons::Icon::Profile, avatar, colors.muted);
 						}

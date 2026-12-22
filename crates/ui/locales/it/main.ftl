@@ -3510,7 +3510,7 @@ settings-storage-page-messages-and-drafts-are-cached-on-this-device-inside-bound
 # Context: storage_page
 settings-storage-page-removes-cached-messages-and-media-drafts-and-your-login-stay = Rimuove i messaggi e i contenuti multimediali memorizzati nella cache. Le bozze e il tuo login rimangono.
 # Context: storage_page
-settings-storage-page-leech-does-not-collect-telemetry-or-upload-diagnostics-discord-retains = Leech non raccoglie dati di telemetria né carica dati diagnostici. Discord conserva i dati sul lato servizio secondo le proprie politiche.
+settings-storage-page-statistics-and-discord-data = Leech invia statistiche sulle prestazioni e ciò che è andato storto al suo sviluppatore; puoi disattivarlo in Impostazioni → Aggiornamenti. Non invia mai messaggi, nomi, server o canali. Discord conserva i dati sul lato servizio secondo le proprie politiche.
 # Context: storage_page
 settings-storage-page-your-privacy = La tua privacy
 # Context: cosmetic_settings
@@ -3963,7 +3963,7 @@ updates-update-settings-download-updates-in-the-background-restart-when-you-are-
 # Context: performance_statistics
 updates-performance-statistics = Statistiche sulle prestazioni
 # Context: performance_statistics
-updates-performance-statistics-description = Conserva tempo di avvio, tempi dei fotogrammi, uso della memoria e qualità dello stream e inviali allo sviluppatore di Leech. La diagnostica copiata li include. Vengono inviati anche gli eventi di connessione, per rintracciare disconnessioni e chiamate cadute.
+updates-performance-statistics-description = Conserva tempo di avvio, tempi dei fotogrammi, uso della memoria e qualità dello stream e inviali allo sviluppatore di Leech. La diagnostica copiata li include. Vengono inviati anche eventi di connessione, arresti anomali, blocchi, problemi audio e clic rifiutati, per capire cosa è andato storto.
 # Context: performance_statistics
 updates-performance-notice-title = Statistiche sulle prestazioni
 # Context: performance_statistics

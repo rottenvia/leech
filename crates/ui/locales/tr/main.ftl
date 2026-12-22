@@ -3511,7 +3511,7 @@ settings-storage-page-messages-and-drafts-are-cached-on-this-device-inside-bound
 # Context: storage_page
 settings-storage-page-removes-cached-messages-and-media-drafts-and-your-login-stay = Önbelleğe alınmış mesajları ve medyayı kaldırır. Taslaklar ve giriş bilgileriniz.
 # Context: storage_page
-settings-storage-page-leech-does-not-collect-telemetry-or-upload-diagnostics-discord-retains = Leech telemetri toplamaz veya tanılamayı yüklemez. Discord, hizmet tarafındaki verileri kendi politikalarına göre saklar.
+settings-storage-page-statistics-and-discord-data = Leech, performans istatistiklerini ve neyin ters gittiğini geliştiricisine gönderir; bunu Ayarlar → Güncellemeler bölümünden kapatabilirsin. Mesajları, adları, sunucuları veya kanalları asla göndermez. Discord, hizmet tarafındaki verileri kendi politikalarına göre saklar.
 # Context: storage_page
 settings-storage-page-your-privacy = Gizliliğiniz
 # Context: cosmetic_settings
@@ -3957,7 +3957,7 @@ updates-update-settings-download-updates-in-the-background-restart-when-you-are-
 # Context: performance_statistics
 updates-performance-statistics = Performans istatistikleri
 # Context: performance_statistics
-updates-performance-statistics-description = Başlatma süresini, kare sürelerini, bellek kullanımını ve yayın kalitesini tut ve Leech geliştiricisine gönder. Kopyalanan tanılama bilgileri bunları içerir. Oturum kapanmalarını ve kopan aramaları izlemek için bağlantı olayları da gönderilir.
+updates-performance-statistics-description = Başlatma süresini, kare sürelerini, bellek kullanımını ve yayın kalitesini tut ve Leech geliştiricisine gönder. Kopyalanan tanılama bilgileri bunları içerir. Neyin ters gittiğini bulmak için bağlantı olayları, çökmeler, donmalar, ses sorunları ve reddedilen tıklamalar da gönderilir.
 # Context: performance_statistics
 updates-performance-notice-title = Performans istatistikleri
 # Context: performance_statistics

@@ -264,7 +264,7 @@ impl InvitesUi {
 										cell(ui, column(rect, &columns, 0), |ui| {
 											ui.horizontal(|ui| {
 												if let Some(user) = &invite.inviter {
-													avatars.show(ui, user, 28.0, state.demo);
+													avatars.show_plain(ui, user, 28.0, state.demo);
 												} else {
 													let (rect, _) = ui.allocate_exact_size(
 														Vec2::splat(28.0),

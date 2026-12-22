@@ -3521,7 +3521,7 @@ settings-storage-page-messages-and-drafts-are-cached-on-this-device-inside-bound
 # Context: storage_page
 settings-storage-page-removes-cached-messages-and-media-drafts-and-your-login-stay = Odstraní zprávy a média z mezipaměti. Koncepty a vaše přihlášení zůstávají.
 # Context: storage_page
-settings-storage-page-leech-does-not-collect-telemetry-or-upload-diagnostics-discord-retains = Leech neshromažďuje telemetrii ani nenahrává diagnostiku. Discord uchovává data na straně služeb podle svých vlastních zásad.
+settings-storage-page-statistics-and-discord-data = Leech posílá svému vývojáři statistiky výkonu a záznam toho, co se pokazilo; vypnete to v Nastavení → Aktualizace. Nikdy neposílá zprávy, jména, servery ani kanály. Discord uchovává data na straně služeb podle svých vlastních zásad.
 # Context: storage_page
 settings-storage-page-your-privacy = Vaše soukromí
 # Context: cosmetic_settings
@@ -3976,7 +3976,7 @@ updates-update-settings-download-updates-in-the-background-restart-when-you-are-
 # Context: performance_statistics
 updates-performance-statistics = Statistiky výkonu
 # Context: performance_statistics
-updates-performance-statistics-description = Uchovávat dobu spuštění, časy snímků, využití paměti a kvalitu streamu a odesílat je vývojáři Leech. Zkopírovaná diagnostika je obsahuje. Odesílají se i události připojení, aby šlo dohledat odhlášení a spadlé hovory.
+updates-performance-statistics-description = Uchovávat dobu spuštění, časy snímků, využití paměti a kvalitu streamu a odesílat je vývojáři Leech. Zkopírovaná diagnostika je obsahuje. Odesílají se i události připojení, pády, zamrznutí, potíže se zvukem a odmítnutá kliknutí, aby šlo dohledat, co se pokazilo.
 # Context: performance_statistics
 updates-performance-notice-title = Statistiky výkonu
 # Context: performance_statistics

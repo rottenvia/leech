@@ -237,17 +237,20 @@ impl crate::MessagingUi {
 		let invocation = parse(&source).expect("recognized builtin");
 		if !invocation.command.available(state, channel) {
 			state.status = "You don't have permission to use this command in this channel.";
+			self.refuse("command", state.status);
 			return true;
 		}
 		let action = match invocation.action() {
 			Ok(action) => action,
 			Err(error) => {
 				state.status = error;
+				self.refuse("command", error);
 				return true;
 			}
 		};
 		if state.selected != Some(channel) || self.editing.is_some() || self.upload_busy {
 			state.status = "Finish editing or uploading before using a slash command.";
+			self.refuse("command", state.status);
 			return true;
 		}
 		match action {
@@ -258,12 +261,15 @@ impl crate::MessagingUi {
 				{
 					state.status =
 						"Slash command exceeds the session input budget. Your draft was kept.";
+					self.refuse("command", state.status);
 					return true;
 				}
 				let original = state.drafts.insert(channel, content).expect("source draft");
 				let files = self.selected_files();
 				let names: Vec<_> = files.iter().map(|(name, _)| name.as_str()).collect();
-				if let Some(command) = state.prepare_send_with_attachments(&names) {
+				if let Some(command) = self.attempt(state, "send", |state| {
+					state.prepare_send_with_attachments(&names)
+				}) {
 					self.stage_pending_upload(ctx, &command);
 					self.clear_draft(state, channel);
 					self.timeline.follow_latest(state);
@@ -286,22 +292,26 @@ impl crate::MessagingUi {
 			} => {
 				if self.attachment.is_some() || !self.attachment_files.is_empty() {
 					state.status = "Send or remove the selected attachments before using /msg.";
+					self.refuse("command", state.status);
 					return true;
 				}
 				if self.slash_direct.is_some() {
 					state.status = "Wait for the previous direct message to open.";
+					self.refuse("command", state.status);
 					return true;
 				}
 				let user = match recipient(state, channel, query) {
 					Ok(user) => user,
 					Err(error) => {
 						state.status = error;
+						self.refuse("command", error);
 						return true;
 					}
 				};
 				let text = text.to_owned();
 				if state.draft_bytes() + source.capacity() + text.capacity() > MAX_DRAFT_BYTES {
 					state.status = "Clear some draft space before using /msg. Your draft was kept.";
+					self.refuse("command", state.status);
 					return true;
 				}
 				let pending = PendingMessage {
@@ -314,6 +324,7 @@ impl crate::MessagingUi {
 				if let Some(target) = direct_channel(state, user) {
 					if let Err(error) = self.check_slash_direct(state, &pending, target) {
 						state.status = error;
+						self.refuse("command", error);
 						return true;
 					}
 					if let Some(command) = state.select(target) {
@@ -324,6 +335,7 @@ impl crate::MessagingUi {
 					}
 				} else if state.friend(user).is_none() {
 					state.status = "Open a DM with this user first, or choose a friend with /msg.";
+					self.refuse("command", state.status);
 				} else if let Some(command) = state.open_friend_dm(user) {
 					self.slash_direct = Some(pending);
 					commands.push(command);
@@ -347,7 +359,10 @@ impl crate::MessagingUi {
 		{
 			match self.check_slash_direct(state, &pending, target) {
 				Ok(()) => self.stage_slash_direct(state, pending, target),
-				Err(error) => state.status = error,
+				Err(error) => {
+					state.status = error;
+					self.refuse("command", error);
+				}
 			}
 		} else if state.selected == Some(pending.origin) && state.user_action_pending() {
 			self.slash_direct = Some(pending);

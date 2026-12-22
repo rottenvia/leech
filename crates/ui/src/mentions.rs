@@ -807,7 +807,7 @@ fn row(
 	let primary = match candidate {
 		Candidate::User { user, name } => {
 			let mut child = ui.new_child(egui::UiBuilder::new().max_rect(icon));
-			avatars.show(&mut child, user, 24.0, demo);
+			avatars.show_quiet(&mut child, user, 24.0, demo);
 			name.clone()
 		}
 		Candidate::Mass { .. } | Candidate::Role { .. } => {

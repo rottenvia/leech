@@ -91,6 +91,7 @@ pub fn prepare(title: &str, place: Option<[i32; 4]>, through: bool, private: boo
 		if opening {
 			cloak(1);
 			let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+			client_core::journal::note("overlay", format!("{title} shown"));
 		}
 		// What Windows painted into it along the way would shine through the toolkit's own
 		// picture. Nothing else paints there: anything but black is left of that.

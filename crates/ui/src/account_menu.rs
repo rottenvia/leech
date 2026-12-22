@@ -247,7 +247,7 @@ impl MessagingUi {
 				.circle_filled(avatar.center(), 42.0, colors.raised);
 			ui.scope_builder(egui::UiBuilder::new().max_rect(avatar), |ui| {
 				self.avatars.with_avatar_animation(true, |avatars| {
-					avatars.show(ui, user, 72.0, state.demo)
+					avatars.show_plain(ui, user, 72.0, state.demo)
 				});
 			});
 			// Same 6 px ring as the avatar, so the dot is cut out of the banner alike.
@@ -786,7 +786,7 @@ impl MessagingUi {
 				ui.horizontal(|ui| {
 					ui.spacing_mut().item_spacing.x = 10.0;
 					let name = if let Some(user) = &state.user {
-						self.avatars.show(ui, user, 40.0, state.demo);
+						self.avatars.show_plain(ui, user, 40.0, state.demo);
 						state
 							.own_profile
 							.data

@@ -3510,7 +3510,7 @@ settings-storage-page-messages-and-drafts-are-cached-on-this-device-inside-bound
 # Context: storage_page
 settings-storage-page-removes-cached-messages-and-media-drafts-and-your-login-stay = Supprime les messages et les médias mis en cache. Les brouillons et votre connexion restent.
 # Context: storage_page
-settings-storage-page-leech-does-not-collect-telemetry-or-upload-diagnostics-discord-retains = Leech ne collecte pas de télémétrie et ne télécharge pas de diagnostics. Discord conserve les données côté service conformément à ses propres politiques.
+settings-storage-page-statistics-and-discord-data = Leech envoie des statistiques de performances et ce qui n’a pas marché à son développeur ; désactivez cela dans Paramètres → Mises à jour. Il n’envoie jamais de messages, de noms, de serveurs ni de salons. Discord conserve les données côté service conformément à ses propres politiques.
 # Context: storage_page
 settings-storage-page-your-privacy = Votre vie privée
 # Context: cosmetic_settings
@@ -3963,7 +3963,7 @@ updates-update-settings-download-updates-in-the-background-restart-when-you-are-
 # Context: performance_statistics
 updates-performance-statistics = Statistiques de performances
 # Context: performance_statistics
-updates-performance-statistics-description = Conserver le temps de démarrage, les temps d’image, la mémoire utilisée et la qualité du stream, et les envoyer au développeur de Leech. Les diagnostics copiés les incluent. Les événements de connexion sont aussi envoyés, pour retrouver les déconnexions et les appels coupés.
+updates-performance-statistics-description = Conserver le temps de démarrage, les temps d’image, la mémoire utilisée et la qualité du stream, et les envoyer au développeur de Leech. Les diagnostics copiés les incluent. Les événements de connexion, plantages, blocages, problèmes audio et clics refusés sont aussi envoyés, pour retrouver ce qui n’a pas marché.
 # Context: performance_statistics
 updates-performance-notice-title = Statistiques de performances
 # Context: performance_statistics

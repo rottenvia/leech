@@ -3554,7 +3554,7 @@ settings-storage-page-messages-and-drafts-are-cached-on-this-device-inside-bound
 # Context: storage_page
 settings-storage-page-removes-cached-messages-and-media-drafts-and-your-login-stay = Removes cached messages and media. Drafts and your login stay.
 # Context: storage_page
-settings-storage-page-leech-does-not-collect-telemetry-or-upload-diagnostics-discord-retains = Leech does not collect telemetry or upload diagnostics. Discord retains service-side data according to its own policies.
+settings-storage-page-statistics-and-discord-data = Leech sends performance statistics and what went wrong to its developer; turn that off in Settings → Updates. It never sends messages, names, servers or channels. Discord retains service-side data according to its own policies.
 # Context: storage_page
 settings-storage-page-your-privacy = Your privacy
 # Context: cosmetic_settings
@@ -4121,7 +4121,7 @@ updates-update-settings-download-updates-in-the-background-restart-when-you-are-
 # Context: performance_statistics
 updates-performance-statistics = Performance statistics
 # Context: performance_statistics
-updates-performance-statistics-description = Keep startup time, frame times, memory use and stream quality, and send them to Leech's developer. Copied diagnostics include them. Connection events go too, to trace sign-outs and dropped calls.
+updates-performance-statistics-description = Keep startup time, frame times, memory use and stream quality, and send them to Leech's developer. Copied diagnostics include them. Connection events, crashes, freezes, audio trouble and refused clicks go too, to trace what went wrong.
 # Context: performance_statistics
 updates-performance-notice-title = Performance statistics
 # Context: performance_statistics

@@ -98,7 +98,7 @@ impl MessagingUi {
 		self.friends.query.clear();
 		self.friends.focus_search = true;
 	}
-	#[cfg(feature = "demo")]
+	#[cfg(any(test, feature = "demo"))]
 	pub fn preview_friends_tab(&mut self, tab: &str) {
 		self.friends.tab = match tab {
 			"all" => Tab::All,

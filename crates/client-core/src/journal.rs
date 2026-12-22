@@ -1,6 +1,7 @@
 //! Connection journal: what the connection did, kept to trace sign-outs and dropped calls.
 //! Every REST request (method, route with IDs removed, status, time, Discord's error code),
-//! gateway and voice socket opens, closes and close codes, and why a session ended.
+//! gateway and voice socket opens, closes and close codes, why a session ended, and what went
+//! wrong on this device: panics, frozen frames, audio devices, refused clicks, update steps.
 //!
 //! Entries are fixed labels, numbers and Discord's own close reasons: never a token, message,
 //! name or ID. Each is at most `DETAIL` bytes and at most `PENDING` wait to be written, so a
@@ -10,7 +11,7 @@ use std::collections::VecDeque;
 use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Unix milliseconds, kind (`rest`, `gateway`, `voice`, `session`) and detail.
+/// Unix milliseconds, kind (`rest`, `gateway`, `voice`, `session`, ...) and detail.
 pub type Entry = (u64, &'static str, String);
 
 const PENDING: usize = 4000;
@@ -22,27 +23,52 @@ struct Journal {
 	pending: VecDeque<Entry>,
 	recent: VecDeque<Entry>,
 	dropped: u64,
+	/// The last entry as it was noted, while it waits to be written, and how often in a row.
+	last: Option<(Entry, u32)>,
 }
 
 static JOURNAL: Mutex<Journal> = Mutex::new(Journal {
 	pending: VecDeque::new(),
 	recent: VecDeque::new(),
 	dropped: 0,
+	last: None,
 });
 
-pub fn note(kind: &'static str, detail: impl Into<String>) {
-	let mut detail = detail.into();
-	if detail.len() > DETAIL {
-		let mut end = DETAIL;
-		while !detail.is_char_boundary(end) {
+fn cut(text: &mut String, mut end: usize) {
+	if text.len() > end {
+		while !text.is_char_boundary(end) {
 			end -= 1;
 		}
-		detail.truncate(end);
+		text.truncate(end);
 	}
+}
+
+/// Notes one event. The same one again, with nothing in between, only counts up.
+pub fn note(kind: &'static str, detail: impl Into<String>) {
+	let mut detail = detail.into();
+	cut(&mut detail, DETAIL);
 	let at = SystemTime::now()
 		.duration_since(UNIX_EPOCH)
 		.map_or(0, |since| since.as_millis() as u64);
 	let mut journal = JOURNAL.lock().unwrap_or_else(PoisonError::into_inner);
+	let journal = &mut *journal;
+	if let Some(((first, last_kind, last), times)) = &mut journal.last
+		&& *last_kind == kind
+		&& *last == detail
+	{
+		*times += 1;
+		let count = format!(" ({times} times in {} s)", at.saturating_sub(*first) / 1000);
+		cut(&mut detail, DETAIL - count.len());
+		detail.push_str(&count);
+		for entry in [journal.pending.back_mut(), journal.recent.back_mut()]
+			.into_iter()
+			.flatten()
+		{
+			entry.2.clone_from(&detail);
+		}
+		return;
+	}
+	journal.last = Some(((at, kind, detail.clone()), 1));
 	if journal.recent.len() == RECENT {
 		journal.recent.pop_front();
 	}
@@ -57,6 +83,7 @@ pub fn note(kind: &'static str, detail: impl Into<String>) {
 /// Everything not yet written, oldest first; says how many were dropped for room.
 pub fn take() -> Vec<Entry> {
 	let mut journal = JOURNAL.lock().unwrap_or_else(PoisonError::into_inner);
+	journal.last = None;
 	let dropped = std::mem::take(&mut journal.dropped);
 	let mut entries: Vec<Entry> = journal.pending.drain(..).collect();
 	if dropped > 0 {
@@ -130,6 +157,18 @@ mod tests {
 		);
 		assert!(entries.iter().all(|entry| entry.2.len() <= DETAIL));
 		assert!(take().len() < 10);
+		for _ in 0..3 {
+			note("test", "again");
+		}
+		note("test", "z".repeat(DETAIL));
+		note("test", "z".repeat(DETAIL));
+		let entries = take();
+		assert_eq!(entries.len(), 2, "{entries:?}");
+		assert_eq!(entries[0].2, "again (3 times in 0 s)");
+		assert!(entries[1].2.ends_with("z (2 times in 0 s)") && entries[1].2.len() == DETAIL);
+		// Written: a repeat afterwards is a new entry.
+		note("test", "z".repeat(DETAIL));
+		assert_eq!(take()[0].2, "z".repeat(DETAIL));
 		assert_eq!(
 			super::recent().len(),
 			RECENT,

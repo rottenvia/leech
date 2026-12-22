@@ -1054,7 +1054,7 @@ impl RolesUi {
 					ui.set_width((ui.available_width() - 32.0).max(100.0));
 					ui.horizontal_top(|ui| {
 						if let Some(user) = &state.user {
-							avatars.show(ui, user, 40.0, state.demo);
+							avatars.show_plain(ui, user, 40.0, state.demo);
 						}
 						ui.vertical(|ui| {
 							ui.horizontal(|ui| {
@@ -1238,7 +1238,7 @@ impl RolesUi {
 				let assigned = member.roles.contains(&role);
 				let width = ui.available_width();
 				ui.horizontal(|ui| {
-					avatars.show(ui, &member.user, 32.0, state.demo);
+					avatars.show_plain(ui, &member.user, 32.0, state.demo);
 					fixed_label(
 						ui,
 						member.nick.as_deref().unwrap_or(&member.user.name),

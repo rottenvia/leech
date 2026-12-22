@@ -68,6 +68,8 @@ pub struct TimelineView {
 	pub(super) present_control: Option<egui::Rect>,
 	highlighted: Option<(Id, f64)>,
 	target_browsing: bool,
+	/// Why a message asked for could not be shown, said once.
+	pub(super) missing: Option<&'static str>,
 	hold_read_ack: bool,
 	initial_read_checked: bool,
 	pub(super) unread_jump: bool,
@@ -2552,6 +2554,7 @@ impl TimelineView {
 					self.mark_read = None;
 					state.status =
 						"Message was not returned; it may have been removed or become unavailable";
+					self.missing = Some(state.status);
 				}
 			} else {
 				state.restore_scroll = false;
@@ -2869,6 +2872,7 @@ impl TimelineView {
 									reference_spine(ui, &colors);
 									let avatar =
 										avatars.show(ui, &interaction.user, 16.0, state.demo);
+									profile.person_click(ui, &avatar, None, &interaction.user);
 									surface.keep(&avatar);
 									let name = ui.add(
 										egui::Label::new(
@@ -2877,8 +2881,10 @@ impl TimelineView {
 												.family(crate::design::semibold_family(ui.ctx()))
 												.color(colors.text),
 										)
+										.sense(egui::Sense::click())
 										.truncate(),
 									);
+									profile.person_click(ui, &name, None, &interaction.user);
 									surface.keep(&name);
 									let used = ui.add(
 										egui::Label::new(
