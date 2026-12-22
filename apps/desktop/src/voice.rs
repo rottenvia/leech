@@ -235,6 +235,8 @@ struct CallMedia {
 pub struct Voice {
 	camera_test: Option<CameraTest>,
 	mic_preview: Option<MicPreview>,
+	/// The call the microphone test last saw; the test ends with a call and when one starts.
+	mic_test_call: Option<u64>,
 	screen: crate::screen::Screen,
 	watch: crate::watch::Watch,
 	call: Option<CallMedia>,
@@ -462,9 +464,15 @@ impl Voice {
 			|| deafened
 			|| (ui.voice_push_to_talk && !ui.voice_ptt_active)
 			|| ui.voice_ptm_active;
+		// The test only borrows the microphone: mute and deafen keep their state for afterwards,
+		// and the transport stays muted so nothing of it can leave this device.
+		let testing = ui.voice_preview_requested;
 		media.audio.set_controls(muted, deafened);
+		media.audio.set_testing(testing);
 		media.audio.set_processing(ui.voice_processing.effective());
-		media.audio.set_input_enabled(state.can_speak(call.channel));
+		media
+			.audio
+			.set_input_enabled(testing || state.can_speak(call.channel));
 		media
 			.audio
 			.set_gain(ui.voice_gain.input_percent, ui.voice_gain.output_percent);
@@ -475,6 +483,8 @@ impl Voice {
 			.effective()
 			.sensitivity_db
 			.unwrap_or(-70);
+		let hears_level = testing || !muted;
+		let muted = muted || testing;
 		media.controls.send_if_modified(|control| {
 			let next = (
 				muted,
@@ -540,11 +550,20 @@ impl Voice {
 		}
 		ui.voice_privacy_code = media.privacy_code.clone();
 		ui.voice_microphone_unavailable = media.audio.microphone_unavailable();
-		if ui.voice_settings_open() {
+		if std::mem::take(&mut ui.voice_level_wanted) && hears_level {
 			ui.voice_preview_level = Some(media.audio.preview_level_db());
 			ctx.request_repaint_after(Duration::from_millis(50));
 		}
 		let devices_ready = media.audio.is_ready();
+		if testing {
+			ui.voice_preview_status = if ui.voice_microphone_unavailable {
+				"voice-mic-test-unavailable"
+			} else if devices_ready {
+				"voice-mic-test-playing"
+			} else {
+				"voice-mic-test-waits-for-call"
+			};
+		}
 		let mut failure = media.failure.get().copied();
 		let report = match media.connected {
 			Some(_) if !devices_ready => {
@@ -679,21 +698,38 @@ impl Voice {
 		}
 	}
 	fn poll_mic_preview(&mut self, state: &State, ui: &mut ui::MessagingUi, ctx: &egui::Context) {
-		if state.demo
-			|| !ui.voice_available
+		let calling = state.voice.active.as_ref().map(|call| call.request);
+		if std::mem::replace(&mut self.mic_test_call, calling) != calling
 			|| !ui.voice_settings_open()
-			|| state.voice.active.is_some()
-			|| self.call.is_some()
+			|| ui.window_hidden
 		{
+			// Nobody may stay silent in a call because of a test they can no longer see.
 			ui.voice_preview_requested = false;
 			ui.voice_preview_status = "";
+		} else if ui.voice_preview_requested {
+			let refusal = if state.demo || state.voice.simulated {
+				Some("voice-mic-test-demo")
+			} else if !ui.voice_available {
+				Some(
+					"voice-voice-settings-content-install-a-voice-enabled-build-to-use-these-controls",
+				)
+			} else {
+				None
+			};
+			if let Some(reason) = refusal {
+				ui.voice_preview_requested = false;
+				ui.voice_preview_status = reason;
+			}
 		}
-		if !ui.voice_preview_requested {
-			if self.mic_preview.is_some() {
+		ui.voice_preview_level = None;
+		if !ui.voice_preview_requested || calling.is_some() {
+			if self.mic_preview.take().is_some() {
 				ui.voice_preview_status = "";
 			}
-			self.mic_preview = None;
-			ui.voice_preview_level = None;
+			// The call's own audio runs the test, in `poll_call`.
+			if ui.voice_preview_requested {
+				ui.voice_preview_status = "voice-mic-test-waits-for-call";
+			}
 			return;
 		}
 		if self.mic_preview.is_none() {
@@ -749,12 +785,10 @@ impl Voice {
 		preview.audio.set_ready(true);
 		let error = preview.failure.get().copied().or_else(|| {
 			if preview.audio.is_stopped() {
-				Some("Microphone test stopped; try again.")
+				Some("voice-mic-test-stopped")
 			} else if !preview.audio.is_ready() && preview.started.elapsed() >= DEVICE_OPEN_TIMEOUT
 			{
-				Some(
-					"Audio devices did not open; check device selection and microphone permission.",
-				)
+				Some("voice-mic-test-did-not-open")
 			} else {
 				None
 			}
@@ -768,11 +802,11 @@ impl Voice {
 		}
 		ui.voice_preview_level = Some(preview.audio.preview_level_db());
 		ui.voice_preview_status = if preview.audio.microphone_unavailable() {
-			"Microphone unavailable; check permission or choose another input. Retrying…"
+			"voice-mic-test-unavailable"
 		} else if preview.audio.is_ready() {
-			"Playing your microphone through the selected speakers."
+			"voice-mic-test-playing"
 		} else {
-			"Opening microphone and speakers…"
+			"voice-mic-test-opening"
 		};
 		ctx.request_repaint_after(Duration::from_millis(50));
 	}
@@ -1350,6 +1384,65 @@ pub fn debug_call_cues_check() {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn the_microphone_test_ends_with_a_call_and_says_why_it_cannot_run() {
+		let ctx = egui::Context::default();
+		let mut state = State::default();
+		let mut view = ui::MessagingUi::default();
+		view.voice_available = true;
+		view.preview_settings("voice");
+		let mut voice = Voice::default();
+		let call = |request| voice::Call {
+			channel: Id(25),
+			guild: None,
+			connected_at: None,
+			channel_started_at: None,
+			server_muted: false,
+			server_deafened: false,
+			request,
+			phase: voice::Phase::Connected,
+			muted: true,
+			deafened: false,
+			participants: Vec::new(),
+			camera: false,
+			watching: None,
+		};
+		state.voice.active = Some(call(1));
+		voice.poll_mic_preview(&state, &mut view, &ctx);
+		// In a call the test runs on the call's own microphone and opens none itself.
+		view.voice_preview_requested = true;
+		for _ in 0..2 {
+			voice.poll_mic_preview(&state, &mut view, &ctx);
+			assert!(view.voice_preview_requested && voice.mic_preview.is_none());
+		}
+		assert!(state.voice.active.as_ref().is_some_and(|call| call.muted));
+		for after in [Some(call(2)), None] {
+			state.voice.active = after;
+			view.voice_preview_requested = true;
+			voice.poll_mic_preview(&state, &mut view, &ctx);
+			assert!(!view.voice_preview_requested && voice.mic_preview.is_none());
+		}
+		// Out of sight it ends too, so nobody stays silent by accident.
+		state.voice.active = Some(call(3));
+		voice.poll_mic_preview(&state, &mut view, &ctx);
+		view.voice_preview_requested = true;
+		view.window_hidden = true;
+		voice.poll_mic_preview(&state, &mut view, &ctx);
+		assert!(!view.voice_preview_requested);
+		view.window_hidden = false;
+		view.voice_preview_requested = true;
+		view.preview_settings("appearance");
+		voice.poll_mic_preview(&state, &mut view, &ctx);
+		assert!(!view.voice_preview_requested);
+		// Refused, the button says why instead of doing nothing.
+		view.preview_settings("voice");
+		state.demo = true;
+		view.voice_preview_requested = true;
+		voice.poll_mic_preview(&state, &mut view, &ctx);
+		assert!(!view.voice_preview_requested);
+		assert_eq!(view.voice_preview_status, "voice-mic-test-demo");
+	}
 
 	#[test]
 	fn call_cues_track_joins_and_departures_without_reconnect_noise() {

@@ -3044,6 +3044,8 @@ impl MessagingUi {
 		}
 	}
 
+	/// Hear yourself as others would. In a call the call's own microphone is used, and the call
+	/// hears nothing of it.
 	fn microphone_preview_controls(&mut self, ui: &mut egui::Ui, active: bool) {
 		let colors = design::palette(ui);
 		ui.label(design::medium(
@@ -3052,8 +3054,8 @@ impl MessagingUi {
 			15.0,
 		));
 		ui.label(
-			RichText::new(crate::i18n::translate_if_key(if active {
-				"voice-microphone-preview-controls-leave-the-call-to-test-your-microphone-locally"
+			RichText::new(crate::i18n::translate(if active {
+				"voice-microphone-preview-controls-in-call"
 			} else {
 				"voice-microphone-preview-controls-hear-yourself-through-your-selected-speakers-use-headphones-to-avoid"
 			}))
@@ -3062,30 +3064,27 @@ impl MessagingUi {
 		);
 		ui.horizontal(|ui| {
 			ui.spacing_mut().item_spacing.x = 12.0;
-			ui.add_enabled_ui(!active, |ui| {
-				if design::button(
-					ui,
-					&crate::i18n::translate_if_key(if self.voice_preview_requested {
-						"voice-microphone-preview-controls-stop-testing"
-					} else {
-						"voice-microphone-preview-controls-start-testing"
-					}),
-					if self.voice_preview_requested {
-						design::ButtonKind::Outline
-					} else {
-						design::ButtonKind::Primary
-					},
-				)
-				.clicked()
-				{
-					self.voice_preview_requested = !self.voice_preview_requested;
-					self.voice_preview_status = "";
-					self.voice_preview_level = None;
-					ui.ctx().request_repaint();
-				}
-			});
-			if self.voice_preview_requested || active {
-				let db = self.voice_preview_level.unwrap_or(-100.0);
+			if design::button(
+				ui,
+				&crate::i18n::translate(if self.voice_preview_requested {
+					"voice-microphone-preview-controls-stop-testing"
+				} else {
+					"voice-microphone-preview-controls-start-testing"
+				}),
+				if self.voice_preview_requested {
+					design::ButtonKind::Outline
+				} else {
+					design::ButtonKind::Primary
+				},
+			)
+			.clicked()
+			{
+				self.voice_preview_requested = !self.voice_preview_requested;
+				self.voice_preview_status = "";
+				self.voice_preview_level = None;
+				ui.ctx().request_repaint();
+			}
+			if let Some(db) = self.voice_preview_level {
 				ui.label(
 					RichText::new(format!(
 						"{} {db:.0} dBFS",
@@ -3096,7 +3095,14 @@ impl MessagingUi {
 				);
 			}
 		});
-		level_meter(ui, self.voice_preview_level, 18.0);
+		self.level_meter(ui, 18.0);
+		if active && self.voice_preview_requested {
+			design::notice(
+				ui,
+				design::Level::Warning,
+				"voice-microphone-preview-controls-others-cannot-hear-you",
+			);
+		}
 		if !self.voice_preview_status.is_empty() {
 			ui.label(
 				RichText::new(crate::i18n::translate_if_key(self.voice_preview_status))
@@ -3104,6 +3110,12 @@ impl MessagingUi {
 					.color(colors.muted),
 			);
 		}
+	}
+
+	/// The live microphone level. Drawing it asks the desktop for the next reading.
+	fn level_meter(&mut self, ui: &mut egui::Ui, height: f32) {
+		self.voice_level_wanted = true;
+		level_meter(ui, self.voice_preview_level, height);
 	}
 
 	/// The voice card's noise suppression popover: one switch, the filter and its strength,
@@ -3202,30 +3214,34 @@ impl MessagingUi {
 				),
 			);
 		}
-		ui.add_enabled_ui(!demo && self.voice_available, |ui| {
-			if compact {
+		let enabled = !demo && self.voice_available;
+		if compact {
+			ui.add_enabled_ui(enabled, |ui| {
 				self.voice_audio_controls(ui);
 				egui::CollapsingHeader::new(crate::i18n::translate(
 					"voice-voice-settings-content-voice-processing-input-mode",
 				))
 				.show(ui, |ui| self.voice_processing_controls(ui));
-			} else {
-				design::group(
-					ui,
-					&crate::i18n::translate("voice-voice-settings-content-devices-levels"),
-					|ui| {
-						self.voice_audio_controls(ui);
-						design::card_divider(ui);
-						self.microphone_preview_controls(ui, active);
-					},
-				);
-				design::group(
-					ui,
-					&crate::i18n::translate("voice-voice-settings-content-voice-processing"),
-					|ui| self.voice_processing_controls(ui),
-				);
-			}
-		});
+			});
+		} else {
+			design::group(
+				ui,
+				&crate::i18n::translate("voice-voice-settings-content-devices-levels"),
+				|ui| {
+					ui.add_enabled_ui(enabled, |ui| self.voice_audio_controls(ui));
+					design::card_divider(ui);
+					// Always clickable: a test that cannot run says why.
+					self.microphone_preview_controls(ui, active);
+				},
+			);
+			design::group(
+				ui,
+				&crate::i18n::translate("voice-voice-settings-content-voice-processing"),
+				|ui| {
+					ui.add_enabled_ui(enabled, |ui| self.voice_processing_controls(ui));
+				},
+			);
+		}
 		if !compact {
 			crate::keybinds::show_voice(
 				ui,
@@ -3581,6 +3597,7 @@ impl MessagingUi {
 				ui.add_space(4.0);
 				design::slider(ui, db, -80..=0, " dBFS");
 			}
+			self.voice_level_wanted = true;
 			if let Some(level) = self.voice_preview_level {
 				ui.add(
 					egui::ProgressBar::new(((level + 80.0) / 80.0).clamp(0.0, 1.0))
@@ -8875,6 +8892,72 @@ mod tests {
 					);
 				}
 			}
+		}
+	}
+
+	#[test]
+	fn the_microphone_test_can_be_clicked_in_a_call_and_says_others_wait() {
+		for (demo, active) in [(false, false), (false, true), (true, false)] {
+			let ctx = egui::Context::default();
+			crate::design::apply(&ctx);
+			let mut view = MessagingUi {
+				voice_available: true,
+				..Default::default()
+			};
+			let frame = |view: &mut MessagingUi, events: Vec<egui::Event>| {
+				let output = ctx.run_ui(
+					egui::RawInput {
+						screen_rect: Some(egui::Rect::from_min_size(
+							egui::Pos2::ZERO,
+							egui::vec2(700.0, 1600.0),
+						)),
+						focused: true,
+						events,
+						..Default::default()
+					},
+					|ui| view.voice_settings_content(ui, demo, active, false),
+				);
+				let text: Vec<(String, egui::Rect)> = output
+					.shapes
+					.iter()
+					.filter_map(|shape| match &shape.shape {
+						egui::Shape::Text(text) => Some((
+							text.galley.job.text.clone(),
+							egui::Rect::from_min_size(text.pos, text.galley.size()),
+						)),
+						_ => None,
+					})
+					.collect();
+				output.drop_without_applying_deltas();
+				text
+			};
+			let text = frame(&mut view, vec![]);
+			let button = text
+				.iter()
+				.find(|(text, _)| text == "Start testing")
+				.expect("test button")
+				.1
+				.center();
+			for pressed in [true, false] {
+				frame(
+					&mut view,
+					vec![
+						egui::Event::PointerMoved(button),
+						egui::Event::PointerButton {
+							pos: button,
+							button: egui::PointerButton::Primary,
+							pressed,
+							modifiers: egui::Modifiers::NONE,
+						},
+					],
+				);
+			}
+			assert!(view.voice_preview_requested, "demo {demo}, call {active}");
+			assert!(view.voice_level_wanted);
+			let told = frame(&mut view, vec![])
+				.iter()
+				.any(|(text, _)| text.starts_with("Others can't hear you"));
+			assert_eq!(told, active);
 		}
 	}
 

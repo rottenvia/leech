@@ -4345,13 +4345,29 @@ voice-microphone-preview-controls-hear-yourself-through-your-selected-speakers-u
 # Context: microphone_preview_controls
 voice-microphone-preview-controls-input-level = Input level
 # Context: microphone_preview_controls
-voice-microphone-preview-controls-leave-the-call-to-test-your-microphone-locally = Leave the call to test your microphone locally.
-# Context: microphone_preview_controls
 voice-microphone-preview-controls-microphone-test = Microphone test
 # Context: microphone_preview_controls
 voice-microphone-preview-controls-start-testing = Start testing
 # Context: microphone_preview_controls
 voice-microphone-preview-controls-stop-testing = Stop testing
+# Context: voice settings
+voice-microphone-preview-controls-in-call = Hear yourself the way the call does. Use headphones to avoid feedback.
+# Context: voice settings
+voice-microphone-preview-controls-others-cannot-hear-you = Others can't hear you during the test, and you don't hear them.
+# Context: voice settings
+voice-mic-test-playing = Playing your microphone through the selected speakers.
+# Context: voice settings
+voice-mic-test-opening = Opening microphone and speakers…
+# Context: voice settings
+voice-mic-test-unavailable = Microphone unavailable. Check its permission or choose another input. Retrying…
+# Context: voice settings
+voice-mic-test-waits-for-call = The test starts once the call is connected.
+# Context: voice settings
+voice-mic-test-stopped = The microphone test stopped. Try again.
+# Context: voice settings
+voice-mic-test-did-not-open = Your audio devices did not open. Check the selected devices and the microphone permission.
+# Context: voice settings
+voice-mic-test-demo = The demo keeps your microphone closed.
 # Context: mute_toggle
 voice-mute-toggle-applies-to-your-next-call = applies to your next call.
 # Context: mute_toggle

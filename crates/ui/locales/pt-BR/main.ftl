@@ -4187,8 +4187,6 @@ voice-microphone-preview-controls-hear-yourself-through-your-selected-speakers-u
 # Context: microphone_preview_controls
 voice-microphone-preview-controls-input-level = Nível de entrada
 # Context: microphone_preview_controls
-voice-microphone-preview-controls-leave-the-call-to-test-your-microphone-locally = Saia da chamada para testar seu microfone localmente.
-# Context: microphone_preview_controls
 voice-microphone-preview-controls-microphone-test = Teste de microfone
 # Context: microphone_preview_controls
 voice-microphone-preview-controls-start-testing = Comece a testar

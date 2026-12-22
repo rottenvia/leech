@@ -77,6 +77,9 @@ pub struct Gate {
 	echo_reset: AtomicBool,
 	preview_level: AtomicU16,
 	processing_ready: AtomicBool,
+	/// The microphone test: its processed sound comes back out of this device's speakers and
+	/// goes nowhere else, whether or not the call is muted or deafened.
+	testing: AtomicBool,
 }
 impl Default for Gate {
 	fn default() -> Self {
@@ -101,6 +104,7 @@ impl Default for Gate {
 			echo_reset: AtomicBool::new(false),
 			preview_level: AtomicU16::new(0),
 			processing_ready: AtomicBool::new(true),
+			testing: AtomicBool::new(false),
 		}
 	}
 }
@@ -145,12 +149,12 @@ impl Gate {
 			&& self.input_enabled.load(Ordering::Acquire)
 			&& self.input_failed_revision.load(Ordering::Acquire)
 				!= self.revision.load(Ordering::Acquire)
-			&& !self.muted.load(Ordering::Acquire)
+			&& (!self.muted.load(Ordering::Acquire) || self.testing.load(Ordering::Acquire))
 			&& !self.stopped.load(Ordering::Acquire)
 	}
 	fn playback(&self) -> bool {
 		self.is_ready()
-			&& !self.deafened.load(Ordering::Acquire)
+			&& (!self.deafened.load(Ordering::Acquire) || self.testing.load(Ordering::Acquire))
 			&& !self.stopped.load(Ordering::Acquire)
 	}
 }
@@ -168,7 +172,7 @@ impl Audio {
 		playback: mpsc::Receiver<Frame>,
 		emit: impl Fn(Result<(), &'static str>) + Send + 'static,
 	) -> Result<Self, &'static str> {
-		Self::start_inner(settings, capture, playback, emit, false)
+		Self::start_inner(settings, capture, playback, emit, Gate::default())
 	}
 	/// Local loopback only: never creates a transport or retains a recording.
 	pub fn preview(
@@ -177,7 +181,11 @@ impl Audio {
 	) -> Result<Self, &'static str> {
 		let (capture, _) = mpsc::sync_channel(1);
 		let (_, playback) = mpsc::sync_channel(1);
-		Self::start_inner(settings, capture, playback, emit, true)
+		let gate = Gate {
+			testing: AtomicBool::new(true),
+			..Gate::default()
+		};
+		Self::start_inner(settings, capture, playback, emit, gate)
 	}
 	pub fn preview_level_db(&self) -> f32 {
 		if !self.gate.capture() {
@@ -190,9 +198,9 @@ impl Audio {
 		capture: mpsc::SyncSender<Frame>,
 		playback: mpsc::Receiver<Frame>,
 		emit: impl Fn(Result<(), &'static str>) + Send + 'static,
-		preview: bool,
+		gate: Gate,
 	) -> Result<Self, &'static str> {
-		let gate = Arc::new(Gate::default());
+		let gate = Arc::new(gate);
 		let worker_gate = gate.clone();
 		let (settings, mut selected) = tokio::sync::watch::channel(settings);
 		let (processing, mut selected_processing) =
@@ -318,7 +326,8 @@ impl Audio {
 					silence_armed |= heard != active.input_heard;
 					// Silence counts only while an open call microphone is unmuted.
 					if heard != active.input_heard
-						|| preview || active._input.is_none()
+						|| worker_gate.testing.load(Ordering::Acquire)
+						|| active._input.is_none()
 						|| !worker_gate.capture()
 					{
 						active.input_heard = heard;
@@ -379,7 +388,11 @@ impl Audio {
 							emit(Ok(()));
 						}
 					}
-					let reset = worker_gate.echo_reset.swap(false, Ordering::AcqRel);
+					// Read once: a frame recorded for the test must never reach the call, so what
+					// is buffered goes when the test starts or ends, before the first new frame.
+					let testing = worker_gate.testing.load(Ordering::Acquire);
+					let reset = worker_gate.echo_reset.swap(false, Ordering::AcqRel)
+						| (std::mem::replace(&mut active.testing, testing) != testing);
 					let mut drops = 0;
 					let mut noise_frames = 0;
 					if reset {
@@ -456,7 +469,7 @@ impl Audio {
 								let audible = active
 									.input_gate
 									.apply(&mut frame, processing.sensitivity_db);
-								if preview {
+								if testing {
 									drops += u64::from(active.output.push(frame).is_err());
 								} else if audible {
 									drops += u64::from(capture.try_send(frame).is_err());
@@ -468,7 +481,7 @@ impl Audio {
 						let Ok(frame) = playback.try_recv() else {
 							break;
 						};
-						if worker_gate.playback() {
+						if worker_gate.playback() && !testing {
 							drops += u64::from(active.output.push(frame).is_err());
 						}
 					}
@@ -553,6 +566,15 @@ impl Audio {
 			self.gate.playback_generation.fetch_add(1, Ordering::AcqRel);
 		}
 	}
+	/// Starts or ends the microphone test inside a call. Mute and deafen keep their state, and
+	/// the test ignores both; nobody else is heard while it runs, and nobody hears it.
+	pub fn set_testing(&self, testing: bool) {
+		if self.gate.testing.swap(testing, Ordering::AcqRel) != testing {
+			self.gate.capture_generation.fetch_add(1, Ordering::AcqRel);
+			self.gate.playback_generation.fetch_add(1, Ordering::AcqRel);
+			self.thread.unpark();
+		}
+	}
 	/// Changes are coalesced and applied on the worker, never in device callbacks.
 	pub fn set_processing(&self, mut settings: Processing) {
 		settings.suppression_level = settings.suppression_level.min(3);
@@ -595,6 +617,7 @@ struct Streams {
 	host: cpal::Host,
 	processing: Processing,
 	input_gate: crate::activity::InputGate,
+	testing: bool,
 	input_callbacks: u64,
 	input_activity: Instant,
 	input_heard: u64,
@@ -733,6 +756,7 @@ impl Streams {
 			reference: reference_read,
 			processing: VoiceProcessing::from_legacy(false).effective(),
 			input_gate: crate::activity::InputGate::default(),
+			testing: gate.testing.load(Ordering::Acquire),
 			output_id,
 			input_id,
 		})
@@ -1235,6 +1259,28 @@ mod tests {
 			thread: std::thread::current(),
 			done: None,
 		}
+	}
+
+	#[test]
+	fn a_microphone_test_runs_through_mute_and_deafen_and_leaves_both_alone() {
+		let audio = audio_without_devices();
+		let gate = &audio.gate;
+		audio.set_ready(true);
+		assert!(gate.acknowledge(gate.revision.load(Ordering::Acquire)));
+		audio.set_controls(true, true);
+		assert!(!gate.capture() && !gate.playback());
+		let recorded = gate.capture_generation.load(Ordering::Acquire);
+		audio.set_testing(true);
+		assert!(gate.capture() && gate.playback());
+		audio.set_testing(true);
+		audio.set_testing(false);
+		assert!(!gate.capture() && !gate.playback());
+		assert!(gate.muted.load(Ordering::Acquire) && gate.deafened.load(Ordering::Acquire));
+		// Half-recorded frames go at both ends, so none of the test reaches the call.
+		assert_eq!(
+			gate.capture_generation.load(Ordering::Acquire),
+			recorded + 2
+		);
 	}
 
 	#[test]

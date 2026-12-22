@@ -1406,8 +1406,13 @@ Voice & Video settings has an explicit Start testing / Stop testing control, a l
 input meter and local playback through the selected speaker. Use headphones to avoid feedback.
 The preview shares native device selection, microphone gain, speaker volume and the
 selected processing profile with calls. It opens no Discord transport and records nothing. Opening settings
-alone never opens streams. Leaving the voice settings page, joining a call, logout and exit
-stop the preview. Testing is disabled during calls and in offline demo mode.
+alone never opens streams. In a call the test borrows the call's own microphone: its frames go
+to the speakers instead of the transport, which stays muted, and everyone else's audio waits.
+The call's mute and deafen state is not touched, so both are as before when the test ends, and
+what was recorded for the test is dropped before the first frame for the call. Leaving the voice
+settings page, hiding the window, joining or leaving a call, logout and exit stop the test. The
+button always answers: where the test cannot run, as in the offline demo, it says why.
+The test inside a call is not checked live yet.
 The existing eight-frame rings bound loopback PCM; meter state is one atomic value and is not
 persisted. The meter is measured before the sensitivity gate; playback follows the gate.
 `cargo run --locked -p leech --features demo -- --demo --demo-check-mic-preview`

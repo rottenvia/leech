@@ -4333,13 +4333,29 @@ voice-microphone-preview-controls-hear-yourself-through-your-selected-speakers-u
 # Context: microphone_preview_controls
 voice-microphone-preview-controls-input-level = Входной уровень
 # Context: microphone_preview_controls
-voice-microphone-preview-controls-leave-the-call-to-test-your-microphone-locally = Выйдите из звонка, чтобы локально проверить микрофон.
-# Context: microphone_preview_controls
 voice-microphone-preview-controls-microphone-test = Тест микрофона
 # Context: microphone_preview_controls
 voice-microphone-preview-controls-start-testing = Начать тестирование
 # Context: microphone_preview_controls
 voice-microphone-preview-controls-stop-testing = Остановить тестирование
+# Context: voice settings
+voice-microphone-preview-controls-in-call = Услышьте себя так, как вас слышат в звонке. Используйте наушники, чтобы избежать эха.
+# Context: voice settings
+voice-microphone-preview-controls-others-cannot-hear-you = Во время проверки другие вас не слышат, а вы не слышите их.
+# Context: voice settings
+voice-mic-test-playing = Ваш микрофон звучит через выбранные динамики.
+# Context: voice settings
+voice-mic-test-opening = Включаем микрофон и динамики…
+# Context: voice settings
+voice-mic-test-unavailable = Микрофон недоступен. Проверьте разрешение или выберите другой вход. Пробуем снова…
+# Context: voice settings
+voice-mic-test-waits-for-call = Проверка начнётся, как только звонок подключится.
+# Context: voice settings
+voice-mic-test-stopped = Проверка микрофона остановилась. Попробуйте ещё раз.
+# Context: voice settings
+voice-mic-test-did-not-open = Аудиоустройства не открылись. Проверьте выбранные устройства и доступ к микрофону.
+# Context: voice settings
+voice-mic-test-demo = В демо микрофон не включается.
 # Context: mute_toggle
 voice-mute-toggle-applies-to-your-next-call = относится к вашему следующему звонку.
 # Context: mute_toggle
