@@ -43,6 +43,10 @@ pub(super) const REPAIR: u8 = 15;
 /// Viewer to host, now and then while it views: the picture of the viewer's own pointer, in
 /// pieces, for the host to draw that pointer with. From 0.1.34; older hosts draw a pink arrow.
 pub(super) const POINTER: u8 = 16;
+/// Host to viewer, as it moves and now and then: where the host's own pointer is, which the
+/// picture leaves out, and what the cursor looks like under the viewer's. The host's pointer
+/// picture comes as [`POINTER`] the other way round. From 0.1.36.
+pub(super) const PLACE: u8 = 17;
 
 /// The viewer is in another window: nothing it holds or sends counts.
 pub(super) const VIEW_AWAY: u8 = 1;
@@ -589,6 +593,48 @@ impl Held {
 	}
 }
 
+/// [`PLACE`]: the host's own pointer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Place {
+	/// Counts up, so a late datagram never moves it back.
+	pub(super) sequence: u16,
+	/// As fractions of the captured screen; `None` while it is hidden or on another display.
+	pub(super) at: Option<(f32, f32)>,
+	/// A `platform::peer_cursor::LOOKS` index.
+	pub(super) look: u8,
+}
+
+impl Place {
+	pub(super) fn encode(&self) -> [u8; 12] {
+		let mut out = [0; 12];
+		let (x, y) = self.at.unwrap_or_default();
+		out[..2].copy_from_slice(&self.sequence.to_le_bytes());
+		out[2] = u8::from(self.at.is_some());
+		out[3] = self.look;
+		out[4..8].copy_from_slice(&x.to_le_bytes());
+		out[8..].copy_from_slice(&y.to_le_bytes());
+		out
+	}
+
+	pub(super) fn read(payload: &[u8]) -> Option<Self> {
+		let mut reader = Reader(payload);
+		let sequence = reader.u16()?;
+		let (shown, look) = (reader.u8()? & 1 != 0, reader.u8()?);
+		let mut part = || {
+			reader
+				.array()
+				.map(f32::from_le_bytes)
+				.filter(|part| (0.0..=1.0).contains(part))
+		};
+		let at = part().zip(part());
+		(at.is_some() || !shown).then_some(Self {
+			sequence,
+			at: at.filter(|_| shown),
+			look,
+		})
+	}
+}
+
 /// Picture id, piece index and count, then width, height and the pixel it points with.
 const POINTER_HEADER: usize = 8;
 /// Picture bytes in every piece but the last: 288 pixels.
@@ -1005,6 +1051,26 @@ mod tests {
 		let mut big = pieces[0].clone();
 		big[4] = MAX_SIDE as u8 + 1;
 		assert!(PointerPieces::default().take(&big).is_none());
+	}
+
+	#[test]
+	fn the_hosts_pointer_travels_and_nonsense_does_not() {
+		let place = Place {
+			sequence: 65_535,
+			at: Some((0.25, 1.0)),
+			look: 3,
+		};
+		assert_eq!(Place::read(&place.encode()), Some(place));
+		let hidden = Place { at: None, ..place };
+		assert_eq!(Place::read(&hidden.encode()), Some(hidden));
+		for x in [f32::NAN, -0.1, 1.5] {
+			let place = Place {
+				at: Some((x, 0.5)),
+				..place
+			};
+			assert_eq!(Place::read(&place.encode()), None);
+		}
+		assert_eq!(Place::read(&place.encode()[..11]), None);
 	}
 
 	#[test]

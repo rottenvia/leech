@@ -5,6 +5,7 @@ use super::{
 	wire,
 };
 use crate::video_receive::{self, DecoderQueue, Encoded, VideoSink};
+use platform::peer_cursor::Shape;
 use platform::video::Picture;
 use std::sync::{
 	Arc, Mutex, PoisonError,
@@ -41,6 +42,12 @@ pub struct ViewerStatus {
 	/// (x, y, width, height); the rest is letterbox. Draw this part and map the pointer over
 	/// it to [`Input::Move`] fractions. Valid once `started`.
 	pub content: [f32; 4],
+	/// The host's own pointer, as fractions of its screen, while it shows there. The picture
+	/// leaves it out.
+	pub their_pointer: Option<(f32, f32)>,
+	/// What the cursor looks like under this side's pointer: a `platform::peer_cursor::LOOKS`
+	/// index.
+	pub look: u8,
 }
 
 /// Frames waiting for missing fragments are given up after this.
@@ -84,6 +91,8 @@ struct View {
 	/// [`wire::VIEW_AWAY`] and [`wire::VIEW_FAST`].
 	flags: AtomicU8,
 	decoding: Mutex<Decoding>,
+	/// The host's own pointer picture, until the window takes it.
+	pointer: Mutex<Option<Shape>>,
 }
 
 /// How long pictures take through the decoder, to ask for as many as it can do.
@@ -136,6 +145,7 @@ impl Viewer {
 			volume: Arc::new(AtomicU32::new(1f32.to_bits())),
 			flags: AtomicU8::new(0),
 			decoding: Mutex::new(Decoding::default()),
+			pointer: Mutex::new(None),
 		});
 		let picture = Arc::new(Mutex::new(None));
 		let slot = picture.clone();
@@ -179,6 +189,15 @@ impl Viewer {
 	/// Newest decoded picture since the last call.
 	pub fn take_picture(&self) -> Option<Picture> {
 		self.picture
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+			.take()
+	}
+
+	/// The picture of the host's own pointer, once it came or changed.
+	pub fn take_pointer(&self) -> Option<Shape> {
+		self.view
+			.pointer
 			.lock()
 			.unwrap_or_else(PoisonError::into_inner)
 			.take()
@@ -378,6 +397,8 @@ async fn run(
 		.map(|shape| wire::pointer_pieces(&shape))
 		.unwrap_or_default();
 	let mut pointer_sent: Option<Instant> = None;
+	let mut pieces = wire::PointerPieces::default();
+	let mut placed: Option<u16> = None;
 	loop {
 		tokio::select! {
 			() = stopped(&mut stop) => break,
@@ -413,6 +434,26 @@ async fn run(
 					wire::MOUSE => {
 						if let Some(dpi) = wire::Reader(&payload).u16() {
 							view.remote.lock().unwrap_or_else(PoisonError::into_inner).dpi = (dpi > 0).then_some(dpi);
+						}
+					}
+					wire::PLACE => {
+						if let Some(place) = wire::Place::read(&payload)
+							&& placed.is_none_or(|last| place.sequence.wrapping_sub(last) as i16 > 0)
+						{
+							placed = Some(place.sequence);
+							let mut remote = view.remote.lock().unwrap_or_else(PoisonError::into_inner);
+							let changed = (remote.their_pointer, remote.look) != (place.at, place.look);
+							(remote.their_pointer, remote.look) = (place.at, place.look);
+							drop(remote);
+							if changed {
+								wake();
+							}
+						}
+					}
+					wire::POINTER => {
+						if let Some(shape) = pieces.take(&payload) {
+							*view.pointer.lock().unwrap_or_else(PoisonError::into_inner) = Some(shape);
+							wake();
 						}
 					}
 					wire::AUDIO => player

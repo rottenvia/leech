@@ -107,6 +107,7 @@ fn measure(moving: bool) {
 	.unwrap();
 	let host = Host::start(
 		host_link,
+		"Test",
 		HostConfig {
 			permission: Some(Permission::Keyboard),
 			paused: true,

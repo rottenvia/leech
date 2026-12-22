@@ -90,12 +90,16 @@ struct Session {
 	refusals: [(u32, Option<Instant>); 2],
 	/// This PC is controlled: the helper for programs running as administrator.
 	elevation: Elevation,
+	/// How often Leech here was in the controller's way, as far as it was moved aside.
+	in_the_way: u32,
 }
 
-/// The administrator helper on the controlled PC (`platform::remote_input::helper`): follows
-/// the Admin apps switch, which the host acknowledges when accepting the request.
+/// The administrator helper on the controlled PC (`platform::remote_input::helper`). It belongs
+/// to every session: accepting the request says that the controller gets every app.
 #[derive(Default)]
 struct Elevation {
+	/// Windows' prompt was declined or the helper is gone: not again in this session.
+	off: bool,
 	/// Windows may be asking; the helper arrives here.
 	asking: Option<mpsc::Receiver<Result<Helper, helper::Failure>>>,
 	/// Started during the setup, for when control starts.
@@ -107,67 +111,55 @@ struct Elevation {
 }
 
 impl Elevation {
-	/// Starts, hands over or stops the helper so it matches `wanted`, which is cleared when
-	/// the helper cannot run. `host` is the session once control started. Returns a toast.
+	/// Starts the helper and hands it over once control started. `host` is the session from then
+	/// on. Returns why there is none, once.
 	fn sync(
 		&mut self,
-		wanted: &mut bool,
 		host: Option<(&Host, HostStatus)>,
 		shared: &Arc<Mutex<Shared>>,
 		ctx: &egui::Context,
 	) -> Option<&'static str> {
-		if !*wanted {
-			if self.running
-				&& let Some((host, _)) = host
-			{
-				host.use_helper(None);
-				client_core::journal::note("remote", "admin helper turned off".to_owned());
-			}
-			*self = Self::default();
+		if self.off {
 			return None;
-		}
-		if self.running && host.is_some_and(|(_, status)| !status.admin) {
-			*self = Self::default();
-			*wanted = false;
-			client_core::journal::note("remote", "admin helper stopped".to_owned());
-			return Some("Admin apps are off again: the helper stopped");
 		}
 		let arrived = match self.asking.as_ref().map(mpsc::Receiver::try_recv) {
 			Some(Ok(result)) => Some(result),
 			Some(Err(mpsc::TryRecvError::Disconnected)) => Some(Err(helper::Failure::Failed)),
 			Some(Err(mpsc::TryRecvError::Empty)) | None => None,
 		};
-		if let Some(result) = arrived {
-			self.asking = None;
-			let (outcome, toast) = match result {
-				Ok(helper) => {
+		let failed = if self.running && host.is_some_and(|(_, status)| !status.admin) {
+			Some(("stopped", "Leech's helper stopped"))
+		} else {
+			match arrived {
+				Some(Ok(helper)) => {
+					self.asking = None;
 					self.ready = Some(helper);
-					("started", None)
+					client_core::journal::note("remote", "admin helper started".to_owned());
+					None
 				}
-				Err(helper::Failure::Declined) => (
-					"declined",
-					Some(
-						"Admin apps stay off: Windows' prompt was declined. Right-click the remote control button to turn them on",
-					),
-				),
-				Err(helper::Failure::Failed) => (
-					"failed",
-					Some("Admin apps stay off: the helper did not start"),
-				),
-			};
-			client_core::journal::note("remote", format!("admin helper {outcome}"));
-			if toast.is_some() {
-				*wanted = false;
-				return toast;
+				Some(Err(helper::Failure::Declined)) => {
+					Some(("declined", "Windows' prompt was declined"))
+				}
+				Some(Err(helper::Failure::Failed)) => {
+					Some(("failed", "Leech's helper did not start"))
+				}
+				None => None,
 			}
+		};
+		if let Some((outcome, why)) = failed {
+			client_core::journal::note("remote", format!("admin helper {outcome}"));
+			*self = Self {
+				off: true,
+				..Self::default()
+			};
+			return Some(why);
 		}
 		if let Some((host, _)) = host
 			&& let Some(helper) = self.ready.take()
 		{
 			self.running = host.use_helper(Some(helper));
-			*wanted = self.running;
 		}
-		if self.asking.is_none() && self.ready.is_none() && !self.running && *wanted {
+		if self.asking.is_none() && self.ready.is_none() && !self.running {
 			self.asking = Some(start_helper(shared, ctx));
 		}
 		None
@@ -401,6 +393,8 @@ pub struct Outcome {
 	pub commands: Vec<Command>,
 	/// Bring the main window forward.
 	pub focus: bool,
+	/// Move the main window out of the controller's way.
+	pub aside: bool,
 }
 
 impl Remote {
@@ -497,9 +491,8 @@ impl Remote {
 					held_at: Instant::now(),
 					refusals: [(0, None); 2],
 					elevation: Elevation::default(),
+					in_the_way: 0,
 				});
-				// On unless the host turns it off while accepting; nothing starts before that.
-				ui.remote.admin_apps = !give;
 				ui.remote.phase = Phase::Incoming {
 					peer: from,
 					name,
@@ -587,6 +580,7 @@ impl Remote {
 					held_at: Instant::now(),
 					refusals: [(0, None); 2],
 					elevation: Elevation::default(),
+					in_the_way: 0,
 				});
 			}
 			Request::Answer(true) => {
@@ -702,8 +696,11 @@ impl Remote {
 				Some(grant) => {
 					let wake = ctx.clone();
 					let config = config(grant, ui.remote.mouse.counts());
-					match Host::start(link, config, runtime, move || wake.request_repaint()) {
+					let wake = move || wake.request_repaint();
+					match Host::start(link, &session.name, config, runtime, wake) {
 						Ok(host) => {
+							// It is in front after accepting, and it takes no clicks from outside.
+							out.aside = true;
 							session.config = Some(config);
 							ui.remote.phase = Phase::Hosting {
 								peer: session.peer,
@@ -733,6 +730,10 @@ impl Remote {
 					*connected = status.connected;
 					*away = status.away;
 				}
+				if status.in_the_way != session.in_the_way {
+					session.in_the_way = status.in_the_way;
+					out.aside = true;
+				}
 				let config = session
 					.grant
 					.map(|grant| config(grant, ui.remote.mouse.counts()));
@@ -759,6 +760,11 @@ impl Remote {
 						ui.remote.menu = ui::remote::Menu::None;
 						out.focus = true;
 					}
+					if let Some(shape) = lock(&viewer).take_pointer() {
+						viewing.their_shape = Some(pointer_texture(ctx, &shape));
+					}
+					viewing.their_pointer = status.their_pointer;
+					viewing.look = cursor_icon(status.look);
 					if let Some(picture) = picture {
 						viewing.texture = session.texture.upload(
 							ctx,
@@ -819,9 +825,14 @@ impl Remote {
 				Stage::Hosting(host) => Some((host, host.status())),
 				_ => None,
 			};
-			let wanted = &mut ui.remote.admin_apps;
-			if let Some(text) = session.elevation.sync(wanted, host, &self.shared, ctx) {
-				ui.toasts.push(ui::design::Level::Warning, text);
+			if let Some(why) = session.elevation.sync(host, &self.shared, ctx) {
+				ui.toasts.push(
+					ui::design::Level::Warning,
+					format!(
+						"{why}: {} can't use apps that run as administrator this time",
+						session.name
+					),
+				);
 			}
 		}
 		if let Some(error) = failed {
@@ -857,7 +868,6 @@ impl Remote {
 			}
 		}
 		ui.remote.phase = Phase::Idle;
-		ui.remote.admin_apps = false;
 		ui.remote.binding = None;
 		ui.remote.dialog = false;
 		ui.remote.menu = ui::remote::Menu::None;
@@ -1012,11 +1022,11 @@ impl Remote {
 		for ((seen, shown), (count, text)) in refusals.iter_mut().zip([
 			(
 				status.refused_own,
-				"Leech on {name}'s PC ignores your clicks and keys, so their call stays theirs. Click another window there to type",
+				"Leech on {name}'s PC ignores your clicks, so their call stays theirs. It moves out of your way",
 			),
 			(
 				status.refused_elevated,
-				"That app runs as administrator on {name}'s PC: Windows blocks your mouse and keyboard there until they turn on Admin apps",
+				"That app runs as administrator, and {name}'s PC did not allow those this time",
 			),
 		]) {
 			if count == *seen {
@@ -1245,6 +1255,50 @@ impl Remote {
 	}
 }
 
+/// The host's own pointer as they set it up, for the interface to draw.
+fn pointer_texture(
+	ctx: &egui::Context,
+	shape: &platform::peer_cursor::Shape,
+) -> ui::remote::Pointer {
+	let pixels = shape
+		.pixels
+		.iter()
+		.map(|pixel| {
+			let [blue, green, red, alpha] = pixel.to_le_bytes();
+			egui::Color32::from_rgba_premultiplied(red, green, blue, alpha)
+		})
+		.collect();
+	let size = [shape.width as usize, shape.height as usize];
+	ui::remote::Pointer {
+		texture: ctx.load_texture(
+			"remote-pointer",
+			egui::ColorImage::new(size, pixels),
+			egui::TextureOptions::LINEAR,
+		),
+		hot: egui::vec2(shape.hot.0 as f32, shape.hot.1 as f32),
+	}
+}
+
+/// This PC's pointer looks like the cursor on the other one.
+fn cursor_icon(look: u8) -> egui::CursorIcon {
+	use platform::peer_cursor::{LOOKS, Look};
+	match LOOKS.get(usize::from(look)).copied().unwrap_or(Look::Arrow) {
+		Look::Arrow => egui::CursorIcon::Default,
+		Look::Text => egui::CursorIcon::Text,
+		Look::Hand => egui::CursorIcon::PointingHand,
+		Look::Vertical => egui::CursorIcon::ResizeVertical,
+		Look::Horizontal => egui::CursorIcon::ResizeHorizontal,
+		Look::Falling => egui::CursorIcon::ResizeNwSe,
+		Look::Rising => egui::CursorIcon::ResizeNeSw,
+		Look::All => egui::CursorIcon::Move,
+		Look::Wait => egui::CursorIcon::Wait,
+		Look::Progress => egui::CursorIcon::Progress,
+		Look::No => egui::CursorIcon::NotAllowed,
+		Look::Cross => egui::CursorIcon::Crosshair,
+		Look::Help => egui::CursorIcon::Help,
+	}
+}
+
 #[cfg(feature = "demo")]
 impl Remote {
 	/// `--demo --demo-call --demo-remote=<phase>`: one phase with the call's peer, for
@@ -1253,7 +1307,17 @@ impl Remote {
 	/// access-away, opening, viewing, paused, taken, stage, viewer-menu.
 	fn demo(&mut self, ui: &mut ui::MessagingUi, state: &State, ctx: &egui::Context) {
 		use ui::remote::{Menu, Step};
-		if !state.demo || self.demo.is_some() {
+		if !state.demo {
+			return;
+		}
+		if self.demo.is_some() {
+			// Their pointer moves, so the name beside it shows.
+			if let Phase::Viewing(viewing) = &mut ui.remote.phase
+				&& viewing.their_pointer.is_some()
+			{
+				let (y, x) = (ui::remote::clock() as f32).sin_cos();
+				viewing.their_pointer = Some((0.62 + 0.03 * x, 0.44 + 0.05 * y));
+			}
 			return;
 		}
 		let Some(which) =
@@ -1317,6 +1381,9 @@ impl Remote {
 			viewing.permission = Some(Permission::Full);
 			viewing.dpi = Some(800);
 			viewing.shown = started;
+			viewing.their_pointer = Some((0.62, 0.44));
+			viewing.their_shape =
+				platform::peer_cursor::own_pointer().map(|shape| pointer_texture(ctx, &shape));
 			Phase::Viewing(Box::new(viewing))
 		};
 		let hosting = |paused: bool, away: bool| Phase::Hosting {
@@ -1397,7 +1464,6 @@ impl Remote {
 			});
 		}
 		ui.remote.phase = phase;
-		ui.remote.admin_apps = true;
 		ui.remote.mouse.found = (!silent).then_some(1600);
 		ui.remote.dialog = dialog;
 		ui.remote.menu = menu;

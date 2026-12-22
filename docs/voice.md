@@ -629,7 +629,8 @@ Leech on the controlled PC never takes the controller's presses: a click, wheel 
 would go to one of Leech's own windows (the window under the pointer, or the one in front
 for keys) is dropped, so the controller cannot leave the call, hang up or change settings
 there. Moving over Leech, Shift, Ctrl, Alt and Alt+Tab still pass, so the controller can
-switch away. Input for a program running as administrator is noted too: Windows drops it
+switch away. From 0.1.36 Leech's window minimizes when control starts, because it is in front right
+after accepting, and again when the controller presses into it while the host's hand rests. Input for a program running as administrator is noted too: Windows drops it
 when Leech is not elevated (UIPI). Each kind tells the controller at most every 30 s.
 
 **Admin apps (0.1.27).** Windows' User Interface Privilege Isolation drops input that a
@@ -639,13 +640,12 @@ Roblox was on the owner's PC). An elevated copy of Leech now replays the input f
 (`platform/src/remote_input/helper.rs`):
 
 - **Acknowledged on accept.** The answer dialog says that accepting gives the controller this
-  PC's mouse and keyboard in every app. Its **Admin apps too** switch, on by default, covers
-  programs running as administrator. Accepting with it on starts
+  PC's mouse and keyboard in every app, also ones running as administrator. Accepting starts
   `leech.exe --remote-input-helper <pipe>` through `ShellExecuteEx` "runas", before capture
   begins. Nothing starts before the answer. Windows' own UAC prompt usually asks too, but not
   on every PC (with `ConsentPromptBehaviorAdmin=0` it elevates silently), so the dialog is the
   acknowledgement that counts. If the prompt is declined, control goes on without admin apps.
-  **Admin apps** in the host's right-click menu turns them on or off during the session.
+  Before 0.1.36 a switch in the dialog and in the right-click menu could leave them out.
 - **The controller cannot turn it on.** Leech refuses their presses into its own windows, and
   the UAC prompt runs at System integrity, usually on the secure desktop, which screen capture
   does not show. `SendInput` does not reach it, from the helper either.
@@ -677,11 +677,11 @@ Roblox was on the owner's PC). An elevated copy of Leech now replays the input f
   makes no decisions: the injector in Leech still checks every press, so Leech's own windows
   still refuse them and the permission works as before. With the helper running, elevated
   windows count as any other and the controller is no longer told about them.
-- **Lifetime.** The helper belongs to the session. Declining the setup, turning Admin apps off,
+- **Lifetime.** The helper belongs to the session. Declining the setup,
   ending control, losing the connection, quitting Leech or Leech crashing closes the pipe and
   the helper exits; a helper nobody connects to within 10 s, or whose parent is gone first,
   exits too. If a write fails, Leech drops the helper, goes back to its own `SendInput` and
-  tells the host that admin apps are off again.
+  tells the host; it does not ask again in that session.
 
 What remains: while the helper runs, the controller can do anything an administrator at this PC
 can, and any program that can drive the non-elevated Leech (programs of the same user can)
@@ -716,31 +716,40 @@ an earlier place although a later one had arrived, sends plain motion from then 
 controller (`pinned` in the state, at once instead of with the next 100 ms tick). The controller's
 pointer stays where the button went down, still visible, until the button is up.
 
-**Two pointers (0.1.33 to 0.1.35).** The host keeps its cursor and the controller gets a pointer of
-their own there, in a click-through window the capture leaves out, which fades 2.5 s after their
-mouse rests. Windows has one cursor, so the controller borrows it only for a press, the wheel or a
-drag, and it goes back 60 ms after, moved as far as the host's own mouse went meanwhile. From
-0.1.34 the pointer is the controller's own arrow, in their scheme and size (`POINTER`, its
-premultiplied pixels in pieces of 1152 bytes, again every two seconds; at most 128 px a side); a
-host before that, or a viewer that sends none, shows a pink arrow. While the controller has the
-cursor, a low-level mouse hook on the host holds the host's own mouse back: its motion moves a
-stand-in of the host's pointer, in the picture, and the cursor goes there afterwards, so the
-host's hand never drags what the controller holds. The other way round, while the host's own hand
-holds a button the controller's presses, wheel and game motion wait; the held snapshots bring a
-press that is still held once the host lets go. Where Windows skips the hook (a program running
-as administrator under the host's hand, unverified), the host's mouse still moves the borrowed
-cursor, as before 0.1.34.
+**Two pointers (0.1.36).** Windows has one cursor, and two hands use it here
+(`platform/src/peer_cursor.rs`, `remote_input.rs`). The rule is the same on every PC and in every
+app: the hand that moves has it, and the host's own hand always wins.
 
-From 0.1.35 the hook tells the two hands apart by the injector's mark alone, not by Windows'
-injected flag, which mouse software sets on a real hand it replays. A button down that the hook
-missed counts as the host's too once the controller's own last button is 250 ms old (key state),
-and the host's session ends with a journal line of how many of its presses the hook saw and
-missed. A game that hides the cursor takes one mouse: the host's hand has it while it holds a
-button and until it rested 600 ms, and the controller's motion, presses and wheel wait meanwhile;
-a press of the controller's in a game holds the host's mouse back until it lets go, without
-moving the hidden cursor. A hook holds back the cursor and window messages but not raw input
-(tried: a move the hook swallows still arrives as `WM_INPUT`), so a game that reads raw input
-still turns with the host's hand during the controller's press; only a driver could stop that.
+- **The host's hand rests** (350 ms without its mouse). The cursor follows the controller, so
+  everything under their pointer answers as it does to a mouse: hover, menus, tooltips, the text
+  cursor. A stand-in shows the host's own pointer where they left it.
+- **The host touches the mouse.** The mouse hook brings the cursor home to the stand-in before the
+  first motion, press or wheel step counts. If the controller was holding a button, it goes up
+  first, where it is, and stays up until they let go of it.
+- **Both hands move.** The cursor is the host's. The controller's pointer is drawn, and it borrows
+  the cursor for a press, the wheel or a drag only, then gives it back 60 ms later. The host's
+  motion moves the stand-in meanwhile. While the host drags, the controller's press waits; the
+  held snapshots bring it again.
+- **A game hides the cursor** (for more than 250 ms, because typing hides it too). There is no
+  pointer to keep apart: both hands reach the game, as two mice on one PC do, and nothing is held
+  back. Before 0.1.36 each hand blocked the other's mouse there, so the view stood still while the
+  other one held a button.
+
+The stand-in and the controller's pointer are click-through windows that no capture shows. The
+controller's is their own arrow, in their scheme and size (`POINTER`, its premultiplied pixels in
+pieces of 1152 bytes, again every two seconds; at most 128 px a side), with their name beside it,
+and fades 2.5 s after it rests. The cursor moves by `SetCursorPos`, which no hook reports, so what
+the hook reports without the injector's mark is the host's hand, also when mouse software replays
+it. Where Windows skips the hook (a program running as administrator under the pointer), a cursor
+that is not where the controller put it counts as the host's hand too. The session ends with a
+journal line of how often the host pressed and took the cursor back.
+
+The picture no longer contains the host's cursor. Its place and the look of the cursor under the
+controller go out beside it (`PLACE`, 12 bytes, up to every 8 ms while something changes and every
+250 ms otherwise), and its picture as `POINTER` in the other direction. The viewer draws it, with
+the host's name while it moves, so it keeps up with the hand and costs no picture. The viewer's own
+pointer takes the shape the cursor has there. A viewer before 0.1.36 does not see the host's
+pointer.
 
 **Another window (0.1.29).** Alt+Tab and the Windows key switch windows on the controller's own
 PC, and control waits until they come back; before 0.1.29 the Windows key ended it. Before 0.1.30
@@ -850,8 +859,7 @@ Leech does not use.
 - **Video:** the primary display, captured and encoded like a Go Live share at the display's own
   size (from 0.1.31; before, 1080p or 720p, so a 1440p screen arrived scaled down and blurred),
   up to 3440×1440 worth of pixels, larger displays scaled to fit; at 60 a second, or 120 as
-  described under Latency; low-latency CBR without B-frames; from 0.1.33 the host's own
-  cursor is in the picture, beside the controller's pointer drawn there. Frames go in datagrams of at most 1200 bytes,
+  described under Latency; low-latency CBR without B-frames; no cursor is in the picture. Frames go in datagrams of at most 1200 bytes,
   keyframes paced 32 fragments per millisecond. From 0.1.30 one repair (`REPAIR`, XOR) follows for
   every eight fragments and makes up for any one of them. Neighbours belong to different repairs,
   so a short run of losses is covered too. An incomplete frame is dropped after 150 ms
@@ -877,8 +885,8 @@ Leech does not use.
 Not verified on real networks yet: NAT traversal beyond loopback (the router port was checked
 against the owner's router only), adding the firewall rule through the UAC prompt, behaviour
 under real loss.
-Windows only for being controlled; injection reaches elevated windows only while admin apps
-are allowed (or Leech itself is elevated), and never the UAC prompt or the lock screen.
+Windows only for being controlled; injection reaches elevated windows only while the
+helper runs (or Leech itself is elevated), and never the UAC prompt or the lock screen.
 
 **Latency (0.1.25).** Windows Graphics Capture only delivers a picture when the screen
 changes. The capture used to drop a picture that came sooner than the frame interval after

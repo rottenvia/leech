@@ -7222,6 +7222,10 @@ impl eframe::App for Desktop {
 		if remote.focus {
 			self.tray_window.show(ctx);
 		}
+		if remote.aside {
+			let window = egui::ViewportId::ROOT;
+			ctx.send_viewport_cmd_to(window, egui::ViewportCommand::Minimized(true));
+		}
 		self.place_overlays(ctx);
 		let audio = self.audio.poll();
 		let player = self.messaging.audio();
