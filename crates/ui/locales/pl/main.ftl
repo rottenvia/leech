@@ -3970,19 +3970,15 @@ updates-performance-statistics-description = Przechowuj czas uruchamiania, czasy
 # Context: performance_statistics
 updates-performance-notice-title = Statystyki wydajności
 # Context: performance_statistics
-updates-performance-notice-body = Leech przechowuje statystyki wydajności i wysyła je swojemu twórcy, by znaleźć i naprawić to, co go spowalnia:
+updates-performance-notice-body = Leech wysyła swojemu twórcy, jak działa: szybkość, zużycie pamięci i jakość streamów, swoją wersję oraz twój system, karty graficzne i monitory.
 # Context: performance_statistics
-updates-performance-notice-speed = Czas uruchamiania, czasy klatek i użycie pamięci
+updates-performance-notice-events = Zapisuje też połączenia, awarie, zawieszenia, odrzucone kliknięcia, zmiany urządzeń audio i aktualizacje, by znajdować i naprawiać problemy.
 # Context: performance_statistics
-updates-performance-notice-streams = Jakość streamu, podsumowana dla każdego streamu: liczba klatek, czas kodowania, przepływność, utrata pakietów i opóźnienie
+updates-performance-notice-never = Nigdy wiadomości, nazwy, tokeny, identyfikatory Discorda, dźwięk ani obraz.
 # Context: performance_statistics
-updates-performance-notice-system = Wersja Leech, system, karta graficzna i częstotliwość odświeżania ekranu
+updates-performance-notice-later = Zmienisz to później w Ustawienia → Aktualizacje.
 # Context: performance_statistics
-updates-performance-notice-connection = Zdarzenia połączenia: logowania, rozłączenia, kody błędów Discorda i powód zakończenia sesji lub rozmowy
-# Context: performance_statistics
-updates-performance-notice-never = Nigdy wiadomości, nazwy, serwery, kanały, dane konta, dźwięk ani obraz. Wyłączysz to w każdej chwili w Ustawienia → Aktualizacje.
-# Context: performance_statistics
-updates-performance-notice-got-it = Rozumiem
+updates-performance-notice-keep = Zostaw włączone
 # Context: performance_statistics
 updates-performance-notice-turn-off = Wyłącz
 # Context: updater_status

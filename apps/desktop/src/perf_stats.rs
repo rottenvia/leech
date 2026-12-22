@@ -2,8 +2,8 @@
 //! memory use, with the version, system and graphics card they came from, and the connection
 //! journal (`client_core::journal`: requests, disconnects, close codes, why a session ended).
 //! The lines are also sent to Leech's own receiver (`tools/stats-worker`), which only its
-//! developer can read, once everyone has been told so. Stream and call quality stay in
-//! `stream.log`. Nothing names a person, server, channel or message, and the file is bounded
+//! developer can read, once the notice about them has been answered. Stream and call quality
+//! stay in `stream.log`. Nothing names a person, server, channel or message, and the file is bounded
 //! like the stream log.
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,10 +20,10 @@ const RECEIVER: &str = "https://leech-stats.leech-stats.workers.dev/v1/performan
 const SENT: &str = "performance.sent";
 /// A random name for this installation, so its lines can be told apart from others'.
 const INSTALL: &str = "performance.id";
-/// Holds `NOTICE_VERSION` once the notice that statistics are kept and sent was shown. An
-/// older notice said less, so it is shown again when what is sent grows.
+/// Holds `NOTICE_VERSION` once the notice asking whether statistics may be kept and sent was
+/// answered. An older notice said less, so it asks again when what is sent grows.
 const NOTICE: &str = "performance.notice";
-const NOTICE_VERSION: &str = "2";
+const NOTICE_VERSION: &str = "3";
 /// Journal entries per line, so one line stays far below the receiver's request limit.
 const LOG_LINE: usize = 200;
 /// Lines go at launch and then at most this often; each request carries at most `BATCH`.
@@ -53,6 +53,8 @@ pub struct Stats {
 	next_send: Option<Instant>,
 	sending: Arc<AtomicBool>,
 	notice_recorded: bool,
+	/// The lines kept earlier were deleted when statistics were turned off.
+	forgotten: bool,
 }
 
 impl Stats {
@@ -85,8 +87,8 @@ impl Stats {
 		self.next_send = Some(self.next_send.map_or(soon, |next| next.min(soon)));
 	}
 
-	/// Records that the notice was shown, so no launch shows it again, answered or not.
-	pub fn notice_shown(&mut self) {
+	/// Records that the notice was answered, so no launch shows it again.
+	pub fn notice_answered(&mut self) {
 		if std::mem::replace(&mut self.notice_recorded, true) {
 			return;
 		}
@@ -138,14 +140,22 @@ impl Stats {
 			// Streams summed up and the journal kept while statistics are off are dropped too.
 			discord_voice::stream_log::take_summaries();
 			client_core::journal::take();
+			// So are the lines not sent yet, or turning statistics on again would send them.
+			if let Some(directory) = self.directory.as_ref().filter(|_| !self.forgotten) {
+				for file in [FILE, PREVIOUS, SENT] {
+					let _ = std::fs::remove_file(directory.join(file));
+				}
+			}
 			*self = Self {
 				next_send: self.next_send,
 				sending: self.sending.clone(),
 				notice_recorded: self.notice_recorded,
+				forgotten: true,
 				..Self::new(self.directory.take())
 			};
 			return None;
 		}
+		self.forgotten = false;
 		let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
 		self.buckets[LIMITS.partition_point(|limit| *limit < micros)] += 1;
 		self.max_micros = self.max_micros.max(micros);
@@ -434,10 +444,18 @@ mod tests {
 		);
 		assert!(stats.summary().starts_with("frames 1"));
 
-		// Turning statistics off forgets the interval.
+		// The notice asks until it is answered.
+		assert!(stats.notice_due());
+		stats.notice_answered();
+		assert!(!stats.notice_due());
+
+		// Turning statistics off forgets the interval and the lines kept, sent or not.
+		assert!(!unsent(&directory).0.is_empty());
 		stats.begin();
 		stats.finish(false, "", None);
 		assert_eq!(stats.session_frames, 0);
+		assert!(!path.exists() && unsent(&directory).0.is_empty());
+		assert!(!stats.notice_due(), "the answer stays");
 
 		// A full file rolls over once.
 		std::fs::write(&path, vec![b'x'; MAX_BYTES as usize]).unwrap();

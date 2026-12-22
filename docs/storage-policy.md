@@ -9,9 +9,9 @@ Each later line holds frame-time buckets of the UI callback, the slowest frame, 
 working set and its peak in MB, and the launch-to-ready time once. Nothing names a person,
 server, channel or message. The file is cut at 512 KiB and kept once as
 `performance.previous.jsonl`. Settings → Updates → Performance statistics turns it off, which
-also drops the interval in progress and stops sending. Copied issue diagnostics add this
-session's frame count, frames over 16 ms and memory. `AppPreferences` gains
-`performance_stats` (default on).
+also drops the interval in progress, deletes both files and stops sending. Copied issue
+diagnostics add this session's frame count, frames over 16 ms and memory. `AppPreferences`
+gains `performance_stats` (default on).
 
 The same lines are sent to the owner's receiver (`tools/stats-worker`, a Cloudflare Worker
 with D1 that only the owner's account can read), at launch and then at most hourly, with a
@@ -23,24 +23,26 @@ seconds or more is summed up instead, in one `{"at", "stream"}` line of `perform
 (its size, frame rate and Mbps asked for, the encoder, average and slow-second frame rates,
 encode and send times, bitrate, loss, round trip, repairs and GPU and CPU use), written with
 the next summary or at close, even if Leech drew no frame meanwhile, and sent about ten seconds
-later instead of with the hourly send. Nothing is sent before everyone
-has been told once, in a notice listing what is kept and what is sent; it counts as shown once
-it is on screen, answered or not, recorded in `logs/performance.notice`. While the
-receiver address in `perf_stats.rs` is empty, nothing is sent and no notice is due.
+later instead of with the hourly send. Nothing is sent before a notice saying what is sent has
+been answered with **Keep on** or **Turn off**. Nothing else closes it, and it returns at the
+next launch until one of the two is pressed and the choice is saved, which
+`logs/performance.notice` records. Nor is anything sent while the saved settings, which may
+hold a "Turn off", cannot be read. While the receiver address in `perf_stats.rs` is empty,
+nothing is sent and no notice is due.
 
 From 0.1.17 the same file and sends also carry the connection journal (`client_core::journal`,
 on the owner's request, to trace sign-outs): every Discord REST request as method, route with
 every ID and query removed, status, time and Discord's error code; gateway connects, HELLO,
 identify or resume, READY, RESUMED, op 7 and op 9, close codes and reasons, socket errors and
 heartbeat timeouts; voice and stream socket losses and close codes; which noise suppressor the
-microphone runs; and why a session ended, with the `connection.rs` line that ended it. Entries
-are fixed labels and numbers, never a token, message, name or ID, and at most 300 bytes each.
-At most 4,000 wait in memory and they go into `{"at", "version", "log"}` lines of at most 200
-entries with the next write. A session that ends is written and sent within seconds. The notice
-gained a line for it, and `logs/performance.notice` now holds `2`, so everyone who saw the
-shorter notice sees it once more before anything new is sent. Turning statistics off drops the
-journal too. Copied sign-in failure details include the installation name and the latest 60
-entries.
+microphone runs; and why a session ended,
+with the `connection.rs` line that ended it. Entries are fixed labels and numbers, never a
+token, message, name or ID, and at most 300 bytes each. At most 4,000 wait in memory and they
+go into `{"at", "version", "log"}` lines of at most 200 entries with the next write. A session
+that ends is written and sent within seconds. The notice gained a line for it, and
+`logs/performance.notice` now holds `2`, so everyone who saw the shorter notice sees it once
+more before anything new is sent. Turning statistics off drops the journal too. Copied
+sign-in failure details include the installation name and the latest 60 entries.
 
 ## Sign-in identity (November 5, 2026)
 

@@ -502,10 +502,10 @@ pub struct MessagingUi {
 	pub restore_ms: u32,
 	/// Keep performance statistics and send them to Leech's developer.
 	pub performance_stats: bool,
-	/// The one-time performance statistics notice is still to be shown or answered.
+	/// The one-time performance statistics notice still waits for an answer.
 	pub performance_notice_pending: bool,
-	/// The notice was on screen this session, so it counts as shown.
-	pub performance_notice_shown: bool,
+	/// One of the notice's buttons was pressed this session.
+	pub performance_notice_answered: bool,
 	/// The conversation shown and when the switch to it began, for the content fade.
 	conversation_fade: Option<(Option<Id>, f64)>,
 	/// Session-only visibility of the selected guild voice channel's chat.

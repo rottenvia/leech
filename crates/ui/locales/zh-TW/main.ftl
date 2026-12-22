@@ -3999,19 +3999,15 @@ updates-performance-statistics-description = 保存啟動時間、影格時間�
 # Context: performance_statistics
 updates-performance-notice-title = 效能統計
 # Context: performance_statistics
-updates-performance-notice-body = Leech 會保存效能統計並傳送給開發者，用來找出並修正變慢的原因：
+updates-performance-notice-body = Leech 會把執行情況傳送給開發者：速度、記憶體用量、直播品質、版本，以及你的系統、顯示卡和螢幕。
 # Context: performance_statistics
-updates-performance-notice-speed = 啟動時間、影格時間和記憶體使用量
+updates-performance-notice-events = 它還會記錄連線、當機、卡住、被拒絕的點擊、音訊裝置變更和更新，用來找出並修正問題。
 # Context: performance_statistics
-updates-performance-notice-streams = 直播品質（按每次直播彙總）：影格率、編碼時間、位元率、封包遺失和延遲
+updates-performance-notice-never = 絕不包含訊息、名稱、權杖、Discord ID、音訊或影片。
 # Context: performance_statistics
-updates-performance-notice-system = Leech 版本、系統、顯示卡和螢幕更新率
+updates-performance-notice-later = 之後可在 設定 → 更新 中變更。
 # Context: performance_statistics
-updates-performance-notice-connection = 連線事件：登入、斷線、Discord 錯誤代碼，以及工作階段或通話結束的原因
-# Context: performance_statistics
-updates-performance-notice-never = 絕不包含訊息、名稱、伺服器、頻道、帳號資訊、音訊或影片。可隨時在 設定 → 更新 中關閉。
-# Context: performance_statistics
-updates-performance-notice-got-it = 知道了
+updates-performance-notice-keep = 保持開啟
 # Context: performance_statistics
 updates-performance-notice-turn-off = 關閉
 # Context: updater_status

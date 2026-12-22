@@ -1884,7 +1884,7 @@ impl Desktop {
 		if !demo && let Ok(root) = local_store::data_dir() {
 			identity::load(&root);
 		}
-		// Everyone is told once that statistics are kept and sent, before any line goes.
+		// Everyone is asked once whether statistics may be kept and sent, before any line goes.
 		messaging.performance_notice_pending = perf_stats.notice_due();
 		#[cfg(feature = "demo")]
 		{
@@ -8383,12 +8383,17 @@ impl eframe::App for Desktop {
 		) {
 			self.messaging.updates.performance = summary;
 		}
-		if self.messaging.performance_notice_shown {
-			self.perf_stats.notice_shown();
+		// Only once the choice itself is saved: otherwise the next launch asks again.
+		if self.messaging.performance_notice_answered && !self.app_settings.state.needs_attention()
+		{
+			self.perf_stats.notice_answered();
 		}
+		// Unreadable settings may hold a "Turn off", so nothing goes until they load.
 		self.perf_stats.send(
 			&self.runtime,
-			self.messaging.performance_stats && !self.messaging.performance_notice_pending,
+			self.messaging.performance_stats
+				&& !self.messaging.performance_notice_pending
+				&& self.app_settings.loaded,
 		);
 	}
 }

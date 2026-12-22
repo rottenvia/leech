@@ -3980,19 +3980,15 @@ updates-performance-statistics-description = Uchovávat dobu spuštění, časy 
 # Context: performance_statistics
 updates-performance-notice-title = Statistiky výkonu
 # Context: performance_statistics
-updates-performance-notice-body = Leech uchovává statistiky výkonu a odesílá je svému vývojáři, aby šlo najít a opravit, co ho zpomaluje:
+updates-performance-notice-body = Leech posílá svému vývojáři, jak běží: rychlost, využití paměti a kvalitu streamů, svou verzi a váš systém, grafické karty a monitory.
 # Context: performance_statistics
-updates-performance-notice-speed = Doba spuštění, časy snímků a využití paměti
+updates-performance-notice-events = Zaznamenává také připojení, pády, zamrznutí, odmítnutá kliknutí, změny zvukových zařízení a aktualizace, aby šly problémy najít a opravit.
 # Context: performance_statistics
-updates-performance-notice-streams = Kvalita streamu, shrnutá za každý stream: snímková frekvence, doba kódování, datový tok, ztráta paketů a latence
+updates-performance-notice-never = Nikdy zprávy, jména, tokeny, ID z Discordu, zvuk ani video.
 # Context: performance_statistics
-updates-performance-notice-system = Verze Leech, systém, grafická karta a obnovovací frekvence displeje
+updates-performance-notice-later = Později to změníte v Nastavení → Aktualizace.
 # Context: performance_statistics
-updates-performance-notice-connection = Události připojení: přihlášení, odpojení, chybové kódy Discordu a proč relace nebo hovor skončily
-# Context: performance_statistics
-updates-performance-notice-never = Nikdy zprávy, jména, servery, kanály, údaje o účtu, zvuk ani video. Vypnout to můžete kdykoli v Nastavení → Aktualizace.
-# Context: performance_statistics
-updates-performance-notice-got-it = Rozumím
+updates-performance-notice-keep = Nechat zapnuté
 # Context: performance_statistics
 updates-performance-notice-turn-off = Vypnout
 # Context: updater_status

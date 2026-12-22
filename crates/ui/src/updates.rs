@@ -615,83 +615,60 @@ impl MessagingUi {
 		);
 	}
 
-	/// Tells everyone once that Leech keeps performance statistics and sends some to its
-	/// developer, and what they hold.
+	/// Asks everyone once whether Leech may keep statistics and send them to its developer.
+	/// Only its two buttons answer: a stray click beside it used to count as a yes.
 	pub(super) fn performance_notice(&mut self, ctx: &egui::Context) {
 		if !self.performance_notice_pending {
 			return;
 		}
-		self.performance_notice_shown = true;
-		let response = crate::dialog::Dialog::new(
+		let answer = crate::dialog::Dialog::new(
 			"performance-notice",
 			crate::i18n::translate("updates-performance-notice-title"),
 		)
 		.icon(icons::Icon::Leech)
 		.width(420.0)
+		.needs_answer()
 		.show(ctx, |d| {
-			d.content(|ui| {
+			// The header and the footer take 160, so the buttons stay in a short window.
+			d.scroll(160.0, |ui| {
 				let colors = design::palette(ui);
-				ui.spacing_mut().item_spacing.y = 8.0;
-				ui.label(
-					egui::RichText::new(crate::i18n::translate("updates-performance-notice-body"))
-						.size(13.5)
-						.color(colors.text),
-				);
-				for key in [
-					"updates-performance-notice-speed",
-					"updates-performance-notice-streams",
-					"updates-performance-notice-system",
-					"updates-performance-notice-connection",
+				ui.spacing_mut().item_spacing.y = 10.0;
+				for (key, color) in [
+					("updates-performance-notice-body", colors.text),
+					("updates-performance-notice-events", colors.text),
+					("updates-performance-notice-never", colors.text),
+					("updates-performance-notice-later", colors.muted),
 				] {
-					ui.horizontal_top(|ui| {
-						ui.spacing_mut().item_spacing.x = 8.0;
-						let (dot, _) =
-							ui.allocate_exact_size(egui::vec2(6.0, 18.0), egui::Sense::hover());
-						ui.painter().circle_filled(dot.center(), 2.5, colors.accent);
-						ui.add(
-							egui::Label::new(
-								egui::RichText::new(crate::i18n::translate(key))
-									.size(13.5)
-									.color(colors.text),
-							)
-							.wrap(),
-						);
-					});
+					ui.label(
+						egui::RichText::new(crate::i18n::translate(key))
+							.size(13.5)
+							.color(color),
+					);
 				}
-				ui.label(
-					egui::RichText::new(crate::i18n::translate("updates-performance-notice-never"))
-						.size(12.5)
-						.color(colors.muted),
-				);
 			});
-			let mut choice = None;
 			d.footer(|ui| {
-				if crate::dialog::action(
+				let keep = crate::dialog::action(
 					ui,
-					"updates-performance-notice-got-it",
+					"updates-performance-notice-keep",
 					crate::dialog::Action::Primary,
-				)
-				.clicked()
-				{
-					choice = Some(true);
-				}
-				if crate::dialog::action(
+				);
+				let off = crate::dialog::action(
 					ui,
 					"updates-performance-notice-turn-off",
-					crate::dialog::Action::Neutral,
-				)
-				.clicked()
-				{
-					choice = Some(false);
+					crate::dialog::Action::Outline,
+				);
+				if keep.clicked() {
+					Some(true)
+				} else {
+					off.clicked().then_some(false)
 				}
-			});
-			choice
-		});
-		if let Some(keep) = response.inner {
+			})
+		})
+		.inner;
+		if let Some(keep) = answer {
 			self.performance_stats = keep;
 			self.performance_notice_pending = false;
-		} else if response.close {
-			self.performance_notice_pending = false;
+			self.performance_notice_answered = true;
 		}
 	}
 }
@@ -978,5 +955,84 @@ mod tests {
 			text.iter()
 				.any(|(label, rect)| label == "Restart to update" && rect.top() > 100.0)
 		);
+	}
+
+	#[test]
+	fn only_a_button_answers_the_statistics_notice() {
+		// The smallest window, one below it as on a scaled small screen, and a large one.
+		for size in [
+			egui::vec2(760.0, 520.0),
+			egui::vec2(480.0, 320.0),
+			egui::vec2(1920.0, 1080.0),
+		] {
+			for (label, keep) in [("Keep on", true), ("Turn off", false)] {
+				let ctx = egui::Context::default();
+				crate::design::apply(&ctx);
+				let mut view = MessagingUi {
+					performance_stats: true,
+					performance_notice_pending: true,
+					..Default::default()
+				};
+				let frame = |view: &mut MessagingUi, events: Vec<egui::Event>| {
+					let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+					let output = ctx.run_ui(
+						egui::RawInput {
+							screen_rect: Some(screen),
+							focused: true,
+							events,
+							..Default::default()
+						},
+						|ui| view.performance_notice(ui.ctx()),
+					);
+					let button = output.shapes.iter().find_map(|shape| match &shape.shape {
+						egui::Shape::Text(text) if text.galley.job.text == label => {
+							let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+							shape
+								.clip_rect
+								.intersect(screen)
+								.contains_rect(rect)
+								.then_some(rect.center())
+						}
+						_ => None,
+					});
+					output.drop_without_applying_deltas();
+					button
+				};
+				let click = |pos| {
+					[true, false].map(|pressed| {
+						vec![
+							egui::Event::PointerMoved(pos),
+							egui::Event::PointerButton {
+								pos,
+								button: egui::PointerButton::Primary,
+								pressed,
+								modifiers: egui::Modifiers::NONE,
+							},
+						]
+					})
+				};
+				frame(&mut view, vec![]);
+				for events in click(egui::pos2(4.0, 4.0)) {
+					frame(&mut view, events);
+				}
+				frame(
+					&mut view,
+					vec![egui::Event::Key {
+						key: egui::Key::Escape,
+						physical_key: None,
+						pressed: true,
+						repeat: false,
+						modifiers: egui::Modifiers::NONE,
+					}],
+				);
+				assert!(view.performance_notice_pending && !view.performance_notice_answered);
+				let button = frame(&mut view, vec![]).expect("the button is on screen");
+				for events in click(button) {
+					frame(&mut view, events);
+				}
+				assert!(!view.performance_notice_pending && view.performance_notice_answered);
+				assert_eq!(view.performance_stats, keep, "{label} at {size}");
+			}
+		}
 	}
 }
