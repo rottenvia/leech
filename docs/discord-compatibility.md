@@ -1,6 +1,6 @@
 # Discord compatibility — checked 2026-09-10
 
-## Messages Leech cannot read — December 22, 2026
+## Messages Leech cannot read, and rate limits — December 22, 2026
 
 - **Gateway:** after READY one unreadable dispatch no longer ends the session. The journal gets
   the event's name (one of Leech's own constants) and which parser refused it, and the event is
@@ -9,6 +9,11 @@
   that. Unknown opcodes and binary frames are ignored. A refused login still ends the session.
 - **Large servers:** `GUILD_CREATE` may use the whole 64 MiB Gateway budget instead of the
   4 MiB of one REST reply.
+- **Rate limits:** the wait after a 429 comes from the body's `retry_after`. A message that hit
+  one is sent again with the same nonce after that wait, at most five times and one minute.
+  Slowmode (code 20016) fails that message at once with its reason and no longer holds back
+  every other request. Reading the account and the Gateway address at sign-in waits out short
+  limits too.
 
 Checked against a local HTTP server and recorded-shape frames; live behavior is unverified.
 
