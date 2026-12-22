@@ -144,10 +144,6 @@ impl Mixer {
 			}
 			speaker.activity = crate::activity::hold(energy, speaker.activity);
 		}
-		// ponytail: hard limiting bounds simultaneous speakers; add a soft limiter if clipping is audible.
-		output
-			.iter_mut()
-			.for_each(|sample| *sample = sample.clamp(-1.0, 1.0));
 		(active.then_some(output), heard)
 	}
 }
@@ -189,7 +185,7 @@ mod tests {
 		assert!(a.iter().any(|s| s.abs() > 0.01));
 		assert!(b.iter().any(|s| s.abs() > 0.01));
 		for i in 0..960 {
-			assert!((mixed[i] - (a[i] + b[i]).clamp(-1.0, 1.0)).abs() < 0.0001);
+			assert!((mixed[i] - (a[i] + b[i])).abs() < 0.0001);
 		}
 		together.remove(1);
 		assert_eq!(together.user(11), None);

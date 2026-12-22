@@ -6,6 +6,7 @@ mod capture;
 mod crypto;
 mod diagnostics;
 mod jitter;
+mod limiter;
 mod mixer;
 pub mod remote;
 pub mod screen;

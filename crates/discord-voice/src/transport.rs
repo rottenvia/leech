@@ -498,6 +498,7 @@ async fn run_inner(
 	let mut video_tick = tokio::time::interval(Duration::from_millis(2));
 	video_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 	let mut mixer = crate::mixer::Mixer::default();
+	let mut limiter = crate::limiter::Limiter::default();
 	let mut stream_playout = crate::stream_playout::Playout::default();
 	let mut seq_ack: i64 = -1;
 	let mut heartbeat_ms: Option<u64> = None;
@@ -660,14 +661,15 @@ async fn run_inner(
 					// Keep the auxiliary stream close to live even if this clock misses a tick.
 					if let Some(aux)=&stream_audio && let Some(extra)=stream_playout.next(aux,control.stream_volume,true,stalled) {
 						match &mut frame {
-							Some(mixed)=>for (out,sample) in mixed.iter_mut().zip(extra.iter()) {*out=(*out+sample).clamp(-1.0,1.0);},
+							Some(mixed)=>for (out,sample) in mixed.iter_mut().zip(extra.iter()) {*out+=sample;},
 							None=>frame=Some(extra),
 						}
 					}
+					match &mut frame {Some(mixed)=>limiter.apply(mixed),None=>frame=limiter.finish()}
 					metrics.finish(crate::diagnostics::Stage::Mix, start);
 					if let Some(frame)=frame {drops = u64::from(playback.try_send(frame).is_err());}
 					if !heard && remote_audio {heard=true;emit(Status::RemoteAudio).map_err(|_|"Call interface closed")?;}
-				} else {mixer.clear();if let Some(aux)=&stream_audio {let _=stream_playout.next(aux,0,false,false);}}
+				} else {mixer.clear();limiter.reset();if let Some(aux)=&stream_audio {let _=stream_playout.next(aux,0,false,false);}}
 				metrics.poll(false, drops, stalled, 0);
 				if now >= speakers_at {
 					let mut users=[0;64];
