@@ -43,7 +43,7 @@ pub const MAX_ACCESS_UNIT: usize = 2 * 1024 * 1024 + 64 * 1024;
 pub type LiveFrame = Picture;
 
 /// Receives live pictures from the decoder's own thread, in decode order.
-pub type LiveSink = Box<dyn Fn(LiveFrame) + Send + Sync>;
+pub type LiveSink = Box<dyn Fn(&LiveFrame) + Send + Sync>;
 
 #[cfg(target_os = "linux")]
 mod gst;

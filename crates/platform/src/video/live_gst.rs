@@ -79,7 +79,7 @@ impl H264Decoder {
 						};
 						match picture(&sample) {
 							Ok(frame) => {
-								sink(frame);
+								sink(&frame);
 								delivered.fetch_add(1, Ordering::Release);
 								Ok(gst::FlowSuccess::Ok)
 							}
