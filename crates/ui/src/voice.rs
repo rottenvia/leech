@@ -7734,7 +7734,7 @@ fn gain_controls(ui: &mut egui::Ui, gain: &mut crate::VoiceGain) -> [egui::Respo
 	design::hint(
 		ui,
 		&crate::i18n::translate(
-			"voice-gain-controls-100-is-the-original-level-higher-levels-may-distort",
+			"voice-gain-controls-100-is-the-original-level",
 		),
 	);
 	responses

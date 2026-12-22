@@ -3967,19 +3967,15 @@ updates-performance-statistics-description = Guardar el tiempo de inicio, los ti
 # Context: performance_statistics
 updates-performance-notice-title = Estadísticas de rendimiento
 # Context: performance_statistics
-updates-performance-notice-body = Leech guarda estadísticas de rendimiento y las envía a su desarrollador para descubrir y corregir lo que lo hace lento:
+updates-performance-notice-body = Leech envía a su desarrollador cómo funciona: su velocidad, uso de memoria y calidad de las transmisiones, su versión, y tu sistema, tarjetas gráficas y pantallas.
 # Context: performance_statistics
-updates-performance-notice-speed = Tiempo de inicio, tiempos de fotograma y uso de memoria
+updates-performance-notice-events = También anota conexiones, cierres inesperados, bloqueos, clics rechazados, cambios de dispositivos de audio y actualizaciones, para encontrar y corregir problemas.
 # Context: performance_statistics
-updates-performance-notice-streams = Calidad de la transmisión, resumida por transmisión: fotogramas por segundo, tiempo de codificación, tasa de bits, pérdida de paquetes y latencia
+updates-performance-notice-never = Nunca mensajes, nombres, tokens, ID de Discord, audio ni vídeo.
 # Context: performance_statistics
-updates-performance-notice-system = La versión de Leech, el sistema, la tarjeta gráfica y la frecuencia de la pantalla
+updates-performance-notice-later = Puedes cambiarlo más tarde en Ajustes → Actualizaciones.
 # Context: performance_statistics
-updates-performance-notice-connection = Eventos de conexión: inicios de sesión, desconexiones, códigos de error de Discord y por qué terminó una sesión o llamada
-# Context: performance_statistics
-updates-performance-notice-never = Nunca mensajes, nombres, servidores, canales, datos de la cuenta, audio ni vídeo. Desactívalo cuando quieras en Ajustes → Actualizaciones.
-# Context: performance_statistics
-updates-performance-notice-got-it = Entendido
+updates-performance-notice-keep = Dejar activado
 # Context: performance_statistics
 updates-performance-notice-turn-off = Desactivar
 # Context: updater_status
@@ -4173,7 +4169,7 @@ voice-device-default = Valor predeterminado del sistema
 # Context: frame
 voice-frame-open-voice = voz abierta
 # Context: gain_controls
-voice-gain-controls-100-is-the-original-level-higher-levels-may-distort = 100% es el nivel original. Los niveles más altos pueden distorsionar.
+voice-gain-controls-100-is-the-original-level = 100% es el nivel original.
 # Context: labels
 voice-labels-choose-camera = Elige cámara
 # Context: live_badge

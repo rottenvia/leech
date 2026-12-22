@@ -3967,19 +3967,15 @@ updates-performance-statistics-description = Startzeit, Bildzeiten, Speichernutz
 # Context: performance_statistics
 updates-performance-notice-title = Leistungsstatistiken
 # Context: performance_statistics
-updates-performance-notice-body = Leech speichert Leistungsstatistiken und sendet sie an seinen Entwickler, um zu finden und zu beheben, was es langsam macht:
+updates-performance-notice-body = Leech sendet seinem Entwickler, wie gut es läuft: Geschwindigkeit, Speicherverbrauch und Streamqualität, seine Version sowie Ihr System, Ihre Grafikkarten und Bildschirme.
 # Context: performance_statistics
-updates-performance-notice-speed = Startzeit, Bildzeiten und Speichernutzung
+updates-performance-notice-events = Außerdem vermerkt es Verbindungen, Abstürze, Hänger, abgelehnte Klicks, Wechsel von Audiogeräten und Updates, um Probleme zu finden und zu beheben.
 # Context: performance_statistics
-updates-performance-notice-streams = Streamqualität, zusammengefasst pro Stream: Bildrate, Kodierzeit, Bitrate, Paketverlust und Latenz
+updates-performance-notice-never = Niemals Nachrichten, Namen, Tokens, Discord-IDs, Audio oder Video.
 # Context: performance_statistics
-updates-performance-notice-system = Die Leech-Version, das System, die Grafikkarte und die Bildwiederholrate
+updates-performance-notice-later = Später änderbar unter Einstellungen → Aktualisierungen.
 # Context: performance_statistics
-updates-performance-notice-connection = Verbindungsereignisse: Anmeldungen, Trennungen, Fehlercodes von Discord und warum eine Sitzung oder ein Anruf endete
-# Context: performance_statistics
-updates-performance-notice-never = Niemals Nachrichten, Namen, Server, Kanäle, Kontodaten, Audio oder Video. Jederzeit abschaltbar unter Einstellungen → Updates.
-# Context: performance_statistics
-updates-performance-notice-got-it = Verstanden
+updates-performance-notice-keep = Anlassen
 # Context: performance_statistics
 updates-performance-notice-turn-off = Ausschalten
 # Context: updater_status
@@ -4173,7 +4169,7 @@ voice-device-default = Systemstandard
 # Context: frame
 voice-frame-open-voice = Offene Stimme
 # Context: gain_controls
-voice-gain-controls-100-is-the-original-level-higher-levels-may-distort = 100 % ist das ursprüngliche Niveau. Höhere Werte können zu Verzerrungen führen.
+voice-gain-controls-100-is-the-original-level = 100 % ist das ursprüngliche Niveau.
 # Context: labels
 voice-labels-choose-camera = Wählen Sie eine Kamera
 # Context: live_badge

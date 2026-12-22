@@ -3961,19 +3961,15 @@ updates-performance-statistics-description = Başlatma süresini, kare süreleri
 # Context: performance_statistics
 updates-performance-notice-title = Performans istatistikleri
 # Context: performance_statistics
-updates-performance-notice-body = Leech, onu neyin yavaşlattığını bulup düzeltmek için performans istatistikleri tutar ve bunları geliştiricisine gönderir:
+updates-performance-notice-body = Leech, nasıl çalıştığını geliştiricisine gönderir: hızını, bellek kullanımını, yayın kalitesini, sürümünü ve sisteminizi, ekran kartlarınızı, ekranlarınızı.
 # Context: performance_statistics
-updates-performance-notice-speed = Başlatma süresi, kare süreleri ve bellek kullanımı
+updates-performance-notice-events = Sorunları bulup düzeltmek için bağlantıları, çökmeleri, donmaları, reddedilen tıklamaları, ses aygıtı değişikliklerini ve güncellemeleri de not eder.
 # Context: performance_statistics
-updates-performance-notice-streams = Yayın kalitesi, her yayın için özetlenir: kare hızı, kodlama süresi, bit hızı, paket kaybı ve gecikme
+updates-performance-notice-never = Asla mesajlar, adlar, token’lar, Discord kimlikleri, ses veya görüntü gönderilmez.
 # Context: performance_statistics
-updates-performance-notice-system = Leech sürümü, sistem, ekran kartı ve ekran yenileme hızı
+updates-performance-notice-later = Bunu daha sonra Ayarlar → Güncellemeler bölümünden değiştirebilirsiniz.
 # Context: performance_statistics
-updates-performance-notice-connection = Bağlantı olayları: girişler, bağlantı kopmaları, Discord hata kodları ve bir oturumun veya aramanın neden bittiği
-# Context: performance_statistics
-updates-performance-notice-never = Asla mesajlar, adlar, sunucular, kanallar, hesap bilgileri, ses veya görüntü değil. Ayarlar → Güncellemeler bölümünden istediğin zaman kapatabilirsin.
-# Context: performance_statistics
-updates-performance-notice-got-it = Anladım
+updates-performance-notice-keep = Açık kalsın
 # Context: performance_statistics
 updates-performance-notice-turn-off = Kapat
 # Context: updater_status
@@ -4167,7 +4163,7 @@ voice-device-default = Sistem varsayılanı
 # Context: frame
 voice-frame-open-voice = Sesi aç
 # Context: gain_controls
-voice-gain-controls-100-is-the-original-level-higher-levels-may-distort = %100 orijinal seviyedir. Daha yüksek seviyeler bozulabilir.
+voice-gain-controls-100-is-the-original-level = %100 orijinal seviyedir.
 # Context: labels
 voice-labels-choose-camera = Kamera seç
 # Context: live_badge

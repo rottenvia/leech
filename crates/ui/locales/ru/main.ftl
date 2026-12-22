@@ -4113,19 +4113,15 @@ updates-performance-statistics-description = Хранить время запу�
 # Context: performance_statistics
 updates-performance-notice-title = Статистика производительности
 # Context: performance_statistics
-updates-performance-notice-body = Leech собирает статистику производительности и отправляет её разработчику, чтобы находить и исправлять причины тормозов:
+updates-performance-notice-body = Leech отправляет разработчику, как он работает: скорость, расход памяти и качество трансляций, свою версию, а также вашу систему, видеокарты и мониторы.
 # Context: performance_statistics
-updates-performance-notice-speed = Время запуска, время кадров и расход памяти
+updates-performance-notice-events = Ещё он отмечает подключения, сбои, зависания, отклонённые нажатия, смену аудиоустройств и обновления, чтобы находить и исправлять проблемы.
 # Context: performance_statistics
-updates-performance-notice-streams = Качество трансляции, сводка по каждой трансляции: частота кадров, время кодирования, битрейт, потери пакетов и задержка
+updates-performance-notice-never = Никогда не отправляются сообщения, имена, токены, ID из Discord, звук и видео.
 # Context: performance_statistics
-updates-performance-notice-system = Версия Leech, система, видеокарта и частота обновления экрана
+updates-performance-notice-later = Изменить это можно позже: Настройки → Обновления.
 # Context: performance_statistics
-updates-performance-notice-connection = События подключения: входы, отключения, коды ошибок Discord и причина завершения сеанса или звонка
-# Context: performance_statistics
-updates-performance-notice-never = Никогда не сообщения, имена, серверы, каналы, данные аккаунта, звук или видео. Отключить можно в любой момент в Настройки → Обновления.
-# Context: performance_statistics
-updates-performance-notice-got-it = Понятно
+updates-performance-notice-keep = Оставить
 # Context: performance_statistics
 updates-performance-notice-turn-off = Отключить
 # Context: updater_status
@@ -4319,7 +4315,7 @@ voice-device-default = Система по умолчанию
 # Context: frame
 voice-frame-open-voice = Открытый голос
 # Context: gain_controls
-voice-gain-controls-100-is-the-original-level-higher-levels-may-distort = 100% — это исходный уровень. Более высокие уровни могут искажать.
+voice-gain-controls-100-is-the-original-level = 100% — это исходный уровень.
 # Context: labels
 voice-labels-choose-camera = Выберите камеру
 # Context: live_badge

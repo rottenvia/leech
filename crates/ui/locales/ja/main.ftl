@@ -3961,19 +3961,15 @@ updates-performance-statistics-description = 起動時間、フレーム時間�
 # Context: performance_statistics
 updates-performance-notice-title = パフォーマンス統計
 # Context: performance_statistics
-updates-performance-notice-body = Leech は、遅くなる原因を見つけて直すため、パフォーマンス統計を保存して開発者に送信します:
+updates-performance-notice-body = Leech は動作の状態を開発者に送信します。速さ、メモリ使用量、配信品質、バージョン、お使いのシステム、グラフィックカード、ディスプレイです。
 # Context: performance_statistics
-updates-performance-notice-speed = 起動時間、フレーム時間、メモリ使用量
+updates-performance-notice-events = 問題を見つけて直すため、接続、クラッシュ、フリーズ、拒否されたクリック、音声デバイスの変化、アップデートも記録します。
 # Context: performance_statistics
-updates-performance-notice-streams = 配信品質 (配信ごとのまとめ): フレームレート、エンコード時間、ビットレート、パケットロス、遅延
+updates-performance-notice-never = メッセージ、名前、トークン、Discord の ID、音声、映像は決して送信しません。
 # Context: performance_statistics
-updates-performance-notice-system = Leech のバージョン、システム、グラフィックカード、ディスプレイのリフレッシュレート
+updates-performance-notice-later = 後から 設定 → アップデート で変更できます。
 # Context: performance_statistics
-updates-performance-notice-connection = 接続イベント：サインイン、切断、Discord のエラーコード、セッションや通話が終了した理由
-# Context: performance_statistics
-updates-performance-notice-never = メッセージ、名前、サーバー、チャンネル、アカウント情報、音声、映像は含みません。設定 → アップデートでいつでもオフにできます。
-# Context: performance_statistics
-updates-performance-notice-got-it = OK
+updates-performance-notice-keep = オンのまま
 # Context: performance_statistics
 updates-performance-notice-turn-off = オフにする
 # Context: updater_status
@@ -4167,7 +4163,7 @@ voice-device-default = システムのデフォルト
 # Context: frame
 voice-frame-open-voice = オープンな声
 # Context: gain_controls
-voice-gain-controls-100-is-the-original-level-higher-levels-may-distort = 100% が元のレベルです。レベルを高くすると歪む可能性があります。
+voice-gain-controls-100-is-the-original-level = 100% が元のレベルです。
 # Context: labels
 voice-labels-choose-camera = カメラを選択してください
 # Context: live_badge

@@ -3967,19 +3967,15 @@ updates-performance-statistics-description = Manter o tempo de inicialização, 
 # Context: performance_statistics
 updates-performance-notice-title = Estatísticas de desempenho
 # Context: performance_statistics
-updates-performance-notice-body = O Leech mantém estatísticas de desempenho e as envia ao seu desenvolvedor para descobrir e corrigir o que o deixa lento:
+updates-performance-notice-body = O Leech envia ao seu desenvolvedor como ele funciona: velocidade, uso de memória e qualidade das transmissões, sua versão, e seu sistema, placas de vídeo e telas.
 # Context: performance_statistics
-updates-performance-notice-speed = Tempo de inicialização, tempos de quadro e uso de memória
+updates-performance-notice-events = Ele também anota conexões, falhas, travamentos, cliques recusados, mudanças de dispositivos de áudio e atualizações, para encontrar e corrigir problemas.
 # Context: performance_statistics
-updates-performance-notice-streams = Qualidade da transmissão, resumida por transmissão: taxa de quadros, tempo de codificação, taxa de bits, perda de pacotes e latência
+updates-performance-notice-never = Nunca mensagens, nomes, tokens, IDs do Discord, áudio ou vídeo.
 # Context: performance_statistics
-updates-performance-notice-system = A versão do Leech, o sistema, a placa de vídeo e a taxa de atualização da tela
+updates-performance-notice-later = Você pode mudar isso depois em Configurações → Atualizações.
 # Context: performance_statistics
-updates-performance-notice-connection = Eventos de conexão: entradas, desconexões, códigos de erro do Discord e por que uma sessão ou chamada terminou
-# Context: performance_statistics
-updates-performance-notice-never = Nunca mensagens, nomes, servidores, canais, dados da conta, áudio ou vídeo. Desative quando quiser em Configurações → Atualizações.
-# Context: performance_statistics
-updates-performance-notice-got-it = Entendi
+updates-performance-notice-keep = Manter ativado
 # Context: performance_statistics
 updates-performance-notice-turn-off = Desativar
 # Context: updater_status
@@ -4173,7 +4169,7 @@ voice-device-default = Padrão do sistema
 # Context: frame
 voice-frame-open-voice = Voz aberta
 # Context: gain_controls
-voice-gain-controls-100-is-the-original-level-higher-levels-may-distort = 100% é o nível original. Níveis mais altos podem distorcer.
+voice-gain-controls-100-is-the-original-level = 100% é o nível original.
 # Context: labels
 voice-labels-choose-camera = Escolha a câmera
 # Context: live_badge

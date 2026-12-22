@@ -3999,19 +3999,15 @@ updates-performance-statistics-description = 保存启动时间、帧时间、�
 # Context: performance_statistics
 updates-performance-notice-title = 性能统计
 # Context: performance_statistics
-updates-performance-notice-body = Leech 会保存性能统计并发送给开发者，用来找出并修复变慢的原因：
+updates-performance-notice-body = Leech 会把运行情况发送给开发者：速度、内存占用、直播质量、版本，以及你的系统、显卡和显示器。
 # Context: performance_statistics
-updates-performance-notice-speed = 启动时间、帧时间和内存占用
+updates-performance-notice-events = 它还会记录连接、崩溃、卡死、被拒绝的点击、音频设备变化和更新，用来发现并修复问题。
 # Context: performance_statistics
-updates-performance-notice-streams = 直播质量（按每次直播汇总）：帧率、编码时间、码率、丢包和延迟
+updates-performance-notice-never = 绝不包含消息、名称、令牌、Discord ID、音频或视频。
 # Context: performance_statistics
-updates-performance-notice-system = Leech 版本、系统、显卡和显示器刷新率
+updates-performance-notice-later = 之后可在 设置 → 更新 中更改。
 # Context: performance_statistics
-updates-performance-notice-connection = 连接事件：登录、断开连接、Discord 错误代码以及会话或通话结束的原因
-# Context: performance_statistics
-updates-performance-notice-never = 绝不包含消息、名称、服务器、频道、账户信息、音频或视频。可随时在 设置 → 更新 中关闭。
-# Context: performance_statistics
-updates-performance-notice-got-it = 知道了
+updates-performance-notice-keep = 保持开启
 # Context: performance_statistics
 updates-performance-notice-turn-off = 关闭
 # Context: updater_status
@@ -4205,7 +4201,7 @@ voice-device-default = 系统默认
 # Context: frame
 voice-frame-open-voice = 打开语音
 # Context: gain_controls
-voice-gain-controls-100-is-the-original-level-higher-levels-may-distort = 100% 是原始音量，过高可能失真。
+voice-gain-controls-100-is-the-original-level = 100% 是原始音量。
 # Context: labels
 voice-labels-choose-camera = 选择摄像头
 # Context: live_badge

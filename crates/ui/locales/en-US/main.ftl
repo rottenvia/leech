@@ -4125,19 +4125,15 @@ updates-performance-statistics-description = Keep startup time, frame times, mem
 # Context: performance_statistics
 updates-performance-notice-title = Performance statistics
 # Context: performance_statistics
-updates-performance-notice-body = Leech keeps performance statistics and sends them to its developer, to find and fix what makes it slow:
+updates-performance-notice-body = Leech sends its developer how well it runs: its speed, memory use and stream quality, its version, and your system, graphics cards and displays.
 # Context: performance_statistics
-updates-performance-notice-speed = Startup time, frame times and memory use
+updates-performance-notice-events = It also notes connections, crashes, freezes, refused clicks, audio device changes and updates, to find and fix problems.
 # Context: performance_statistics
-updates-performance-notice-streams = Stream quality, summed up per stream: frame rate, encode time, bitrate, packet loss and latency
+updates-performance-notice-never = Never messages, names, tokens, Discord IDs, audio or video.
 # Context: performance_statistics
-updates-performance-notice-system = The Leech version, system, graphics card and display refresh rate
+updates-performance-notice-later = You can change this later in Settings → Updates.
 # Context: performance_statistics
-updates-performance-notice-connection = Connection events: sign-ins, disconnects, Discord's error codes and why a session or call ended
-# Context: performance_statistics
-updates-performance-notice-never = Never messages, names, servers, channels, account details, audio or video. Turn this off any time in Settings → Updates.
-# Context: performance_statistics
-updates-performance-notice-got-it = Got it
+updates-performance-notice-keep = Keep on
 # Context: performance_statistics
 updates-performance-notice-turn-off = Turn off
 # Context: updater_status
@@ -4331,7 +4327,7 @@ voice-device-default = System default
 # Context: frame
 voice-frame-open-voice = Open voice
 # Context: gain_controls
-voice-gain-controls-100-is-the-original-level-higher-levels-may-distort = 100% is the original level. Higher levels may distort.
+voice-gain-controls-100-is-the-original-level = 100% is the original level.
 # Context: labels
 voice-labels-choose-camera = Choose camera
 # Context: live_badge
