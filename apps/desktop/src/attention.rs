@@ -53,8 +53,9 @@ impl Attention {
 						.clone();
 					// Nothing is said before the interface drew its first frame of it.
 					if let Some(place) = place {
-						if place.popped_out != popped_out {
-							(popped_out, since) = (place.popped_out.clone(), Instant::now());
+						// The first one counts as a move, too.
+						if popped_out.as_ref() != Some(&place.popped_out) {
+							(popped_out, since) = (Some(place.popped_out.clone()), Instant::now());
 						}
 						let sees = on_screen(&place, &mut window) || since.elapsed() < SETTLE;
 						tell(&controls, Some(!sees));
