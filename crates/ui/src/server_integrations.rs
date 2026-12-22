@@ -716,7 +716,7 @@ impl IntegrationsUi {
 		));
 		if let Some(user) = &integration.user {
 			ui.horizontal(|ui| {
-				avatars.show(ui, user, 24.0, state.demo);
+				avatars.show_plain(ui, user, 24.0, state.demo);
 				ui.label(format!(
 					"{} {}",
 					crate::i18n::translate("server-integrations-app-added-by"),
@@ -1024,7 +1024,7 @@ fn app_avatar(ui: &mut egui::Ui, integration: &Integration, avatars: &mut Avatar
 		.as_ref()
 		.and_then(|a| a.bot.as_ref())
 	{
-		avatars.show(ui, bot, 44.0, demo);
+		avatars.show_plain(ui, bot, 44.0, demo);
 	} else {
 		icons::inline(ui, icons::Icon::Activities, 44.0, design::palette(ui).muted);
 	}

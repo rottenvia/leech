@@ -1863,7 +1863,7 @@ impl State {
 				+ sticker.map_or(0, Sticker::heap_bytes)
 				+ 32 > MAX_DRAFT_BYTES
 		{
-			self.status = "Send exceeds the session input budget";
+			self.status = "This message is too long, or too many are still being sent";
 			return None;
 		}
 		let content = content.to_owned();

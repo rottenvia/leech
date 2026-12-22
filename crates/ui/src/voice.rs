@@ -1233,6 +1233,7 @@ impl MessagingUi {
 		if !live {
 			self.stream_preview_watch = None;
 			state.status = "This stream is no longer live";
+			self.refuse("watch", state.status);
 			return;
 		}
 		// Watching a stream elsewhere joins its channel first and watches once connected. An
@@ -1247,6 +1248,7 @@ impl MessagingUi {
 					} else {
 						state.status =
 							"This stream is not available in the connected voice channel";
+						self.refuse("watch", state.status);
 					}
 				}
 			}
@@ -1257,6 +1259,7 @@ impl MessagingUi {
 				{
 					self.stream_preview_watch = None;
 					state.status = "Could not join this stream's voice channel";
+					self.refuse("watch", state.status);
 				} else if active.is_some() {
 					self.stream_preview_watch = None;
 				}
@@ -2203,6 +2206,8 @@ impl MessagingUi {
 			Some(Some(user)) => {
 				if state.watch_stream(user) {
 					self.voice_focus = Some(StageFocus::Stream(user));
+				} else {
+					self.refuse("watch", "This stream is not available right now");
 				}
 			}
 			Some(None) => state.stop_watching(),
@@ -2628,7 +2633,9 @@ impl MessagingUi {
 		ring: bool,
 		commands: &mut Vec<Command>,
 	) {
-		let _ = self.request_call_audio(state, channel, ring, None, commands);
+		if let Err(reason) = self.request_call_audio(state, channel, ring, None, commands) {
+			self.refuse("join", &reason);
+		}
 	}
 
 	pub(crate) fn request_call_with_audio(
@@ -2697,6 +2704,7 @@ impl MessagingUi {
 			.is_err()
 		{
 			state.status = "Joining this call is no longer available";
+			self.refuse("join", state.status);
 		}
 	}
 
@@ -2967,11 +2975,12 @@ impl MessagingUi {
 				{
 					self.voice_refresh_devices = true;
 				}
-				if ui
-					.small_button(crate::i18n::translate(
-						"voice-voice-popup-content-reset-levels",
-					))
-					.clicked()
+				if self.voice_gain != crate::VoiceGain::default()
+					&& ui
+						.small_button(crate::i18n::translate(
+							"voice-voice-popup-content-reset-levels",
+						))
+						.clicked()
 				{
 					self.voice_gain = crate::VoiceGain::default();
 				}
@@ -5167,7 +5176,7 @@ impl MessagingUi {
 							}
 							Some(dm) if dm.kind == 1 && !dm.recipients.is_empty() => {
 								let user = &dm.recipients[0];
-								self.avatars.show(ui, user, 40.0, state.demo);
+								self.avatars.show_plain(ui, user, 40.0, state.demo);
 							}
 							_ => {
 								design::avatar(ui, &name, 40.0);

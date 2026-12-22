@@ -7894,6 +7894,7 @@ impl eframe::App for Desktop {
 					self.state.demo,
 				) {
 				self.state.status = error;
+				self.messaging.refuse("image", error);
 			}
 			if let Some(request) = self.messaging.attachment_paste_requested.take()
 				&& let Some(channel) = self.state.selected
@@ -7924,6 +7925,7 @@ impl eframe::App for Desktop {
 					self.window.clone(),
 				) {
 				self.state.status = error;
+				self.messaging.refuse("attach", error);
 			}
 			if std::mem::take(&mut self.messaging.downloads().dismiss_requested) {
 				self.downloads.dismiss();
@@ -7942,6 +7944,7 @@ impl eframe::App for Desktop {
 					self.window.clone(),
 				) {
 				self.state.status = error;
+				self.messaging.refuse("download", error);
 			}
 			if let Some(attachment) = self.messaging.downloads().copy_request.take()
 				&& !self.state.demo
@@ -7951,6 +7954,7 @@ impl eframe::App for Desktop {
 						.start_copy(attachment, self.runtime.handle(), &ctx)
 			{
 				self.state.status = error;
+				self.messaging.refuse("copy file", error);
 			}
 			if let Some(attachment) = self.messaging.downloads().request.take()
 				&& !self.state.demo
@@ -7962,6 +7966,7 @@ impl eframe::App for Desktop {
 					self.window.clone(),
 				) {
 				self.state.status = error;
+				self.messaging.refuse("download", error);
 			}
 
 			if let Some(scope) = self.messaging.take_profile_picture_request() {

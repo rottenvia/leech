@@ -55,8 +55,9 @@ impl MessagingUi {
 		}
 	}
 
-	/// Group heading with a quiet reset on the right, so the reset stays reachable above a tall card.
-	fn header_with_reset(ui: &mut egui::Ui, title: &str, reset: &str) -> bool {
+	/// Group heading with a quiet reset on the right, so the reset stays reachable above a tall
+	/// card. It only shows once something was `changed`: before that it would do nothing.
+	fn header_with_reset(ui: &mut egui::Ui, title: &str, reset: &str, changed: bool) -> bool {
 		let mut clicked = false;
 		if ui.min_rect().height() > 16.0 {
 			ui.add_space(12.0);
@@ -64,7 +65,15 @@ impl MessagingUi {
 		ui.horizontal(|ui| {
 			ui.label(design::heading(ui, title));
 			ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-				clicked = design::text_action(ui, reset).clicked();
+				clicked = ui
+					.scope(|ui| {
+						if !changed {
+							ui.set_invisible();
+						}
+						design::text_action(ui, reset)
+					})
+					.inner
+					.clicked();
 			});
 		});
 		clicked
@@ -73,10 +82,19 @@ impl MessagingUi {
 	/// Zoom, sidebar width and member list: the Layout group of the Appearance page.
 	pub fn layout_settings(&mut self, ui: &mut egui::Ui, demo: bool) {
 		let mut value = self.reading_preferences;
+		let defaults = ReadingPreferences::default();
+		let original = ReadingPreferences {
+			zoom_percent: defaults.zoom_percent,
+			sidebar_width: defaults.sidebar_width,
+			show_members: defaults.show_members,
+			show_members_dms: defaults.show_members_dms,
+			..value
+		};
 		let reset = Self::header_with_reset(
 			ui,
 			"reading-layout-settings-layout",
 			"reading-layout-settings-reset-layout",
+			original != value,
 		);
 		design::card(ui, |ui| {
 			self.zoom_row(ui, &mut value);
@@ -105,11 +123,7 @@ impl MessagingUi {
 			);
 		});
 		if reset {
-			let defaults = ReadingPreferences::default();
-			value.zoom_percent = defaults.zoom_percent;
-			value.sidebar_width = defaults.sidebar_width;
-			value.show_members = defaults.show_members;
-			value.show_members_dms = defaults.show_members_dms;
+			value = original;
 			self.reading_save_requested = true;
 		}
 		self.reading_save_notice(ui, demo);
@@ -121,10 +135,23 @@ impl MessagingUi {
 	/// Media, link and scrolling behaviour shown on the Chat page.
 	pub fn chat_reading_settings(&mut self, ui: &mut egui::Ui, demo: bool) {
 		let mut value = self.reading_preferences;
+		let defaults = ReadingPreferences::default();
+		let original = ReadingPreferences {
+			animate_gifs: defaults.animate_gifs,
+			hide_media_links: defaults.hide_media_links,
+			compact_messages: defaults.compact_messages,
+			double_click_reaction_enabled: defaults.double_click_reaction_enabled,
+			double_click_reaction: defaults.double_click_reaction,
+			confirm_external_links: defaults.confirm_external_links,
+			smooth_scrolling: defaults.smooth_scrolling,
+			scroll_speed_percent: defaults.scroll_speed_percent,
+			..value
+		};
 		let reset = Self::header_with_reset(
 			ui,
 			"reading-chat-reading-settings-messages-and-media",
 			"reading-chat-reading-settings-reset-chat",
+			original != value,
 		);
 		design::card(ui, |ui| {
 			design::switch(
@@ -216,15 +243,7 @@ impl MessagingUi {
 			},
 		);
 		if reset {
-			let defaults = ReadingPreferences::default();
-			value.animate_gifs = defaults.animate_gifs;
-			value.hide_media_links = defaults.hide_media_links;
-			value.compact_messages = defaults.compact_messages;
-			value.double_click_reaction_enabled = defaults.double_click_reaction_enabled;
-			value.double_click_reaction = defaults.double_click_reaction;
-			value.confirm_external_links = defaults.confirm_external_links;
-			value.smooth_scrolling = defaults.smooth_scrolling;
-			value.scroll_speed_percent = defaults.scroll_speed_percent;
+			value = original;
 			self.reading_save_requested = true;
 		}
 		self.reading_save_notice(ui, demo);
@@ -418,7 +437,7 @@ mod tests {
 			);
 		}
 		assert!(!view.reading_preferences.smooth_scrolling);
-		for _ in 0..2 {
+		{
 			for label in ["Reset layout", "Reset chat"] {
 				let found = frame(&mut view, vec![]);
 				let reset = found
@@ -445,11 +464,16 @@ mod tests {
 			assert_eq!(view.reading_preferences, ReadingPreferences::default());
 			assert!(
 				std::mem::take(&mut view.reading_save_requested),
-				"Even an already-default reset overrides a pending startup load"
+				"a reset is saved"
 			);
 			for _ in 0..2 {
 				frame(&mut view, vec![]);
 			}
+			let found = frame(&mut view, vec![]);
+			assert!(
+				!found.iter().any(|(text, _)| text.starts_with("Reset")),
+				"nothing left to reset"
+			);
 		}
 		assert!(
 			view.notifications_enabled,

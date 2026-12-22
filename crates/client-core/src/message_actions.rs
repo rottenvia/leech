@@ -240,6 +240,8 @@ impl State {
 				self.fail(failure);
 			} else {
 				self.status = "Pin action failed; the previous state was restored";
+				// Shown over the window: the pin only flips back otherwise.
+				self.user_actions.status = Some(self.status);
 			}
 		} else {
 			if !pinned
