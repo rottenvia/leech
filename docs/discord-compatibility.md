@@ -664,23 +664,36 @@ retiring a finished audio worker no longer stops video. Viewer stream snapshots 
 SSRC/RTX mappings without resetting unchanged pictures, and failed video authentication
 requests a fresh keyframe. No encryption fallback or additional codec is introduced.
 
-Sender rate control (revised October 29, 2026) starts at 2.5 Mbps, or the preset if lower,
+Sender rate control (revised December 22, 2026) starts at 2.5 Mbps, or the preset if lower,
 and is reconsidered every 250 ms between 250 kbps and the preset. Loss is the larger of
 the RTCP fraction lost, first-time NACKed packets over packets sent, and datagrams the
 local socket refused. At 10% loss, or with 80 ms of uplink queueing, the target is cut by
 15% or half the loss rate, whichever is more (at most half), and the next cut waits 500
-ms for the queue to drain. At 2% loss or 30 ms of queueing it holds. Otherwise fresh
-feedback grows it 8% a second, or 2% near the rate of the last cut. Queueing is the voice
-server's UDP pong round trip above its ten-to-twenty-second minimum: while sharing,
-pings go out every 250 ms instead of every five seconds. Discord's SFU sent a constant
-4.2 Mbps REMB in every owner log, so REMB stays only a ceiling (less 20% wire overhead,
-expiring after five seconds). On a simulated 2 Mbps uplink with a 500 ms router buffer
-the previous once-a-second loss controller averaged 355 ms of queued video (500 ms
-worst); this one averages 21 ms (115 ms worst) at the same throughput. Live pong
-behavior is unverified; without pongs the loss signals still apply. Missing feedback
-does not increase the rate. Native encoder rates
-update in place where supported; software encoders and older Linux plugins restart with
-an IDR. Linux restarts retain the approved portal session and application audio.
+ms for the queue to drain. At 2% loss or 30 ms of queueing it holds, and takes back 7% if
+that began within five seconds of its own growth. Otherwise fresh feedback grows it an
+eighth a second. A cut remembers the rate at which the link gave out: growth then stops 3%
+below it and tries past it 2% a second after 10 seconds, or 20, 40 and 80 when it keeps
+failing there. On a link that lost nothing before, 0.4% loss already ends such a try.
+Queueing is the voice server's UDP pong round trip above its ten-to-twenty-second minimum:
+while sharing, pings go out every 250 ms instead of every five seconds. Missing feedback
+does not increase the rate.
+
+Discord's SFU sent a constant 4.2 Mbps REMB in every owner log, which used to pin 1080p60
+at 3.4 Mbps without loss or queueing. A REMB that has not moved for four seconds is
+therefore no longer a ceiling; one that does move is (less 20% wire overhead, expiring
+after five seconds). Whether the media server forwards more than 4.2 Mbps is unverified
+live; if it drops the rest, the loss signals settle the target just below.
+
+In simulation a clean link reaches the 12 Mbps preset after 16 seconds and stays. A server
+that silently drops everything above 6 Mbps gets 5.9 with 0.03% lost, and a 2 Mbps uplink
+with a 500 ms router buffer 1.76 with at most 49 ms queued (before: 115 ms). Live pong
+behavior is unverified; without pongs the loss signals still apply. Until the link shows a
+limit, a picture larger than its share of the target leaves within 25 ms, at 40 Mbps at
+most: 60 KB took 55 ms at 3.4 Mbps, and every picture behind it waited. Native encoder
+rates update in place where supported; software encoders and older Linux plugins restart
+with an IDR. Linux restarts retain the approved portal session and application audio.
+NVENC's quality-against-speed setting stays at its default for 60 fps and below: 70 and 100
+gave no better picture at 4 and 8 Mbps (0.1 to 1.7 dB less on one synthetic scene).
 
 Matching authenticated NACKs use RFC 4588 RTX (PT 102) on the server-assigned RTX SSRC,
 retaining the original DAVE ciphertext with a fresh transport nonce. History is bounded

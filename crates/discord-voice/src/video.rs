@@ -24,6 +24,11 @@ const PACING_FACTOR: f64 = 2.5;
 const MAX_CATCH_UP: Duration = Duration::from_millis(100);
 /// Budget a fresh access unit may send before the first pacing sleep.
 const INITIAL_BURST: f64 = (4 * MTU) as f64;
+/// A scene change is many times an average picture and took up to 300 ms at the target's pace,
+/// while the pictures after it were skipped. On a link that never showed a limit it leaves
+/// within `RUSH`, at `RUSH_BITRATE` at most.
+const RUSH: Duration = Duration::from_millis(25);
+const RUSH_BITRATE: f64 = 40_000_000.0;
 
 /// One bounded access unit, paced by elapsed time against the encoder target.
 pub(crate) struct Pacer {
@@ -32,6 +37,8 @@ pub(crate) struct Pacer {
 	repair_credit: f64,
 	updated: Instant,
 	progress: Instant,
+	/// The least this access unit is paced at, in bytes per second.
+	rush: f64,
 	pub deadline: Instant,
 }
 impl Pacer {
@@ -42,6 +49,7 @@ impl Pacer {
 			repair_credit: 0.0,
 			updated: Instant::now(),
 			progress: Instant::now(),
+			rush: 0.0,
 			deadline: Instant::now(),
 		}
 	}
@@ -54,13 +62,24 @@ impl Pacer {
 	pub fn stale(&self, now: Instant) -> bool {
 		!self.is_empty() && now.duration_since(self.progress) >= Duration::from_millis(500)
 	}
-	pub fn queue(&mut self, packets: Vec<Packet>, now: Instant) {
+	/// `rush` lets a picture larger than the target's pace allows leave faster.
+	pub fn queue(&mut self, packets: Vec<Packet>, now: Instant, rush: bool) {
+		let bytes: usize = packets.iter().map(wire_bytes).sum();
+		self.rush = if rush {
+			(bytes as f64 / RUSH.as_secs_f64()).min(RUSH_BITRATE / 8.0)
+		} else {
+			0.0
+		};
 		// Idle time is not banked into a burst; only the small initial allowance carries over.
 		self.credit = self.credit.min(INITIAL_BURST);
 		self.updated = now;
 		self.packets = packets.into_iter();
 		self.deadline = now;
 		self.progress = now;
+	}
+	/// Bytes per second the media leaves at.
+	fn pace(&self, bitrate: u32) -> f64 {
+		(f64::from(bitrate.max(1)) / 8.0 * PACING_FACTOR).max(self.rush)
 	}
 	fn refill(&mut self, now: Instant, bitrate: u32) {
 		let elapsed = now
@@ -69,11 +88,10 @@ impl Pacer {
 			.as_secs_f64();
 		self.updated = now;
 		let target = f64::from(bitrate) / 8.0;
-		let added = elapsed * target * PACING_FACTOR;
+		let pace = self.pace(bitrate);
+		let added = elapsed * pace;
 		// Keep a 5 ms bucket on precise timers; a longer wake may spend what it accrued.
-		let limit = (target * PACING_FACTOR * 0.005)
-			.max(INITIAL_BURST)
-			.max(added);
+		let limit = (pace * 0.005).max(INITIAL_BURST).max(added);
 		self.credit = (self.credit + added).min(limit);
 		self.repair_credit = (self.repair_credit + elapsed * target * 0.20).min((2 * MTU) as f64);
 	}
@@ -91,7 +109,7 @@ impl Pacer {
 		let mut count = 0;
 		let mut shortfall = 0.0;
 		for packet in self.packets.as_slice() {
-			let bytes = (RTP_HEADER + packet.payload.len() + TRANSPORT_OVERHEAD) as f64;
+			let bytes = wire_bytes(packet) as f64;
 			if bytes > self.credit {
 				shortfall = bytes - self.credit;
 				break;
@@ -100,12 +118,12 @@ impl Pacer {
 			count += 1;
 		}
 		// Sleep until the next media packet, or else a pending repair, is affordable.
-		let target = f64::from(bitrate.max(1)) / 8.0;
+		let (target, pace) = (f64::from(bitrate.max(1)) / 8.0, self.pace(bitrate));
 		let wait = if count < self.packets.len() {
-			shortfall / (target * PACING_FACTOR)
+			shortfall / pace
 		} else {
 			((MTU as f64 - self.repair_credit) / (target * 0.20))
-				.max((MTU as f64 - self.credit) / (target * PACING_FACTOR))
+				.max((MTU as f64 - self.credit) / pace)
 				.max(0.0)
 		};
 		self.deadline = now + Duration::from_secs_f64(wait.min(0.1)).max(Duration::from_millis(1));
@@ -116,6 +134,10 @@ impl Pacer {
 		}
 		self.packets.by_ref().take(count)
 	}
+}
+
+fn wire_bytes(packet: &Packet) -> usize {
+	RTP_HEADER + packet.payload.len() + TRANSPORT_OVERHEAD
 }
 
 /// First target before any feedback: sharp enough to read text, low enough that a weak
@@ -131,26 +153,59 @@ const SETTLE: Duration = Duration::from_millis(500);
 const QUEUE_HOLD: Duration = Duration::from_millis(30);
 const QUEUE_CUT: Duration = Duration::from_millis(80);
 
+/// Loss that stops growth, and that takes the last growth back when it followed on it.
+const LOSS_HOLD: f64 = 0.02;
+const LOSS_CUT: f64 = 0.10;
+/// Loss that ends growth near a known limit on a link that lost nothing before: one step of a
+/// receiver report.
+const LOSS_TRY: f64 = 1.0 / 256.0;
+/// A REMB unchanged for this long is a constant of the server, not an estimate of anything:
+/// Discord's says 4.2 Mbps for whole shares without loss or a queue.
+const REMB_STILL: Duration = Duration::from_secs(4);
+/// Trouble this soon after the target grew came from that growth.
+const AFTER_GROWTH: Duration = Duration::from_secs(5);
+/// The wait before a found limit is tried again, doubled each time it still holds.
+const RETRY: Duration = Duration::from_secs(10);
+
+/// The rate at which the link last ran out.
+#[derive(Clone, Copy)]
+struct Knee {
+	rate: u32,
+	/// How often in a row it was found there.
+	hits: u32,
+}
+
 /// Sender rate control. Loss that viewers report, imply through NACKs or that the local
 /// socket refuses cuts the target within a quarter second, and a round trip growing
 /// through the uplink queue cuts it before any loss shows, since a weak uplink buffers
-/// seconds of video first. REMB caps it, and clean feedback grows it 8% a second, or 2%
-/// near the rate of the last cut, where the uplink ran out before. A still picture that
-/// leaves the target unused never grows it, so motion afterwards cannot burst past the
-/// uplink.
+/// seconds of video first. A REMB that moves caps it; one that never does is no estimate.
+/// Clean feedback grows it 12% a second until the link shows a limit. From then on it stays
+/// just under that limit and tries it again after 10 seconds, then 20, 40 and 80, 2% a second.
+/// Light loss or a short queue right after growing takes the growth back; light loss from
+/// anywhere else, such as a weak Wi-Fi, only stops it. A still picture that leaves the target
+/// unused never grows it, so motion afterwards cannot burst past the uplink.
 pub(crate) struct Rate {
 	pub target: u32,
 	maximum: u32,
-	knee: Option<u32>,
+	knee: Option<Knee>,
 	at: Instant,
 	grown: Instant,
+	/// The last growth trouble can still be blamed on, and how often that took some back.
+	raised: Option<Instant>,
+	taken: u32,
+	/// The target grew towards a known limit while nothing was lost.
+	trying: bool,
 	cut: Option<Instant>,
 	heard: Option<Instant>,
 	loss: Option<u8>,
 	sent: u32,
 	lost: u32,
+	/// Loss counted here, smoothed over about two decisions: one lost pair is not a rate.
+	light: f64,
 	limit: Option<(u32, Instant)>,
 	estimate: Option<u32>,
+	/// The last REMB and since when it says the same.
+	remb: Option<(u32, Instant)>,
 	trip: RoundTrip,
 }
 impl Rate {
@@ -161,13 +216,18 @@ impl Rate {
 			knee: None,
 			at: now,
 			grown: now,
+			raised: None,
+			taken: 0,
+			trying: false,
 			cut: None,
 			heard: None,
 			loss: None,
 			sent: 0,
 			lost: 0,
+			light: 0.0,
 			limit: None,
 			estimate: None,
+			remb: None,
 			trip: RoundTrip::default(),
 		}
 	}
@@ -178,10 +238,21 @@ impl Rate {
 			self.heard = Some(now);
 		}
 		if let Some(estimate) = estimate {
-			// REMB describes the wire rate; leave room for RTP/AEAD and bounded repairs.
-			let estimate = (u64::from(estimate) * 4 / 5) as u32;
-			self.estimate = Some(self.estimate.map_or(estimate, |old| old.min(estimate)));
 			self.heard = Some(now);
+			let before = self.remb;
+			let still = before.filter(|(held, _)| held.abs_diff(estimate) <= held / 50);
+			self.remb = still.or(Some((estimate, now)));
+			if still.is_some_and(|(_, since)| now.duration_since(since) >= REMB_STILL) {
+				(self.estimate, self.limit) = (None, None);
+				return;
+			}
+			// REMB describes the wire rate; leave room for RTP/AEAD and bounded repairs.
+			let mut limit = (u64::from(estimate) * 4 / 5) as u32;
+			// An estimate on its way up stops growth; it is no reason to send less.
+			if before.is_some_and(|(held, _)| estimate >= held) {
+				limit = limit.max(self.target);
+			}
+			self.estimate = Some(self.estimate.map_or(limit, |old| old.min(limit)));
 		}
 	}
 	/// Media packets handed to the socket, and how many it refused.
@@ -201,6 +272,24 @@ impl Rate {
 	pub fn delay(&self, now: Instant) -> Option<(Duration, Duration)> {
 		Some((self.trip.latest(now)?, self.trip.queued(now)?))
 	}
+	/// The link never ran out so far: a large picture may leave at once.
+	pub fn unlimited(&self) -> bool {
+		self.knee.is_none()
+	}
+	/// Notes that the link ran out at `rate` and sends `keep` of it from here.
+	fn back_off(&mut self, rate: u32, keep: f64, now: Instant) -> u32 {
+		let again = self
+			.knee
+			.filter(|knee| knee.rate.abs_diff(rate) <= knee.rate / 10);
+		self.knee = Some(Knee {
+			rate,
+			hits: again.map_or(1, |knee| (knee.hits + 1).min(4)),
+		});
+		self.cut = Some(now);
+		self.grown = now;
+		self.trying = false;
+		(f64::from(rate) * keep) as u32
+	}
 	pub fn tick(&mut self, now: Instant) -> Option<u32> {
 		let window = now.duration_since(self.at);
 		if window < DECIDE {
@@ -210,11 +299,15 @@ impl Rate {
 		// Packets leave nearly full; half the target is enough to learn from.
 		let used = f64::from(self.sent) * (MTU * 8) as f64
 			>= f64::from(self.target) * window.as_secs_f64() / 2.0;
-		let mut loss = f64::from(self.loss.take().unwrap_or(0)) / 256.0;
+		let reported = f64::from(self.loss.take().unwrap_or(0)) / 256.0;
 		// A handful of packets says nothing about a loss rate.
-		if self.sent >= 20 {
-			loss = loss.max(f64::from(self.lost) / f64::from(self.sent));
-		}
+		let counted = if self.sent >= 20 {
+			f64::from(self.lost) / f64::from(self.sent)
+		} else {
+			0.0
+		};
+		self.light += (counted - self.light) * 0.5;
+		let loss = reported.max(counted);
 		(self.sent, self.lost) = (0, 0);
 		if let Some(estimate) = self.estimate.take() {
 			self.limit = Some((estimate, now));
@@ -226,18 +319,28 @@ impl Rate {
 			.map_or(self.maximum, |(limit, _)| limit.min(self.maximum))
 			.max(floor);
 		let queued = self.trip.queued(now).unwrap_or_default();
+		let hold = if self.trying { LOSS_TRY } else { LOSS_HOLD };
 		let mut target = self.target.min(ceiling);
 		let since_cut = self.cut.map_or(Duration::MAX, |at| now.duration_since(at));
-		if (loss >= 0.10 || queued >= QUEUE_CUT) && since_cut >= SETTLE {
+		if (loss >= LOSS_CUT || queued >= QUEUE_CUT) && since_cut >= SETTLE {
 			// Heavy loss cuts in proportion; a growing queue cuts below the rate that
 			// filled it, so it drains instead of holding its delay.
-			let keep = (1.0 - loss / 2.0).clamp(0.5, 0.85);
-			self.knee = Some(target);
-			target = (f64::from(target) * keep) as u32;
-			self.cut = Some(now);
+			target = self.back_off(target, (1.0 - loss / 2.0).clamp(0.5, 0.85), now);
+			// What is still lost once that settled is ours too.
+			(self.raised, self.taken) = (Some(now), 0);
+		} else if loss >= hold || queued >= QUEUE_HOLD {
 			self.grown = now;
-		} else if loss >= 0.02 || queued >= QUEUE_HOLD {
-			self.grown = now;
+			let ours = self
+				.raised
+				.is_some_and(|at| now.duration_since(at) < AFTER_GROWTH);
+			if ours
+				&& self.taken < 3
+				&& since_cut >= SETTLE
+				&& (reported >= hold || self.light >= hold || queued >= QUEUE_HOLD)
+			{
+				self.taken += 1;
+				target = self.back_off(target, 0.93, now);
+			}
 		} else if used
 			&& self
 				.heard
@@ -245,16 +348,25 @@ impl Rate {
 			&& now.duration_since(self.grown) >= Duration::from_secs(1)
 			&& since_cut >= Duration::from_millis(1500)
 		{
-			let near = self.knee.is_some_and(|knee| {
-				u64::from(target) * 10 >= u64::from(knee) * 9
-					&& u64::from(target) * 10 <= u64::from(knee) * 11
-			});
-			target = target.saturating_add(if near {
-				(target / 50).max(10_000)
-			} else {
-				(target / 12).max(50_000)
-			});
-			self.grown = now;
+			// Just under a known limit; past that only to try it again.
+			let under = self.knee.map(|knee| (knee.rate / 100 * 97, knee.hits));
+			let grown = match under {
+				None => target.saturating_add((target / 8).max(50_000)),
+				Some((under, _)) if target < under => {
+					target.saturating_add((target / 12).max(50_000)).min(under)
+				}
+				Some((_, hits)) if since_cut < RETRY * (1 << (hits - 1)) => target,
+				Some(_) => target.saturating_add((target / 50).max(10_000)),
+			};
+			if grown > target {
+				self.trying =
+					self.knee.is_some() && (self.trying || loss.max(self.light) < LOSS_TRY);
+				(target, self.grown) = (grown, now);
+				(self.raised, self.taken) = (Some(now), 0);
+				if self.knee.is_some_and(|knee| target / 11 > knee.rate / 10) {
+					self.knee = None;
+				}
+			}
 		}
 		target = target.clamp(floor, ceiling);
 		if target == self.target {
@@ -650,80 +762,240 @@ mod tests {
 			original
 		);
 	}
-	/// A sender behind an uplink of `capacity` bit/s with a drop-tail buffer of `buffer`,
-	/// a 40 ms path and Discord's fixed 4.2 Mbps REMB. `pongs` answers the UDP pings.
-	/// Returns the queue delay (ms) and target after each of `seconds` seconds.
-	fn uplink(capacity: f64, buffer: Duration, pongs: bool, seconds: u32) -> Vec<(f64, u32)> {
+	/// A sender behind an uplink of `capacity` bit/s with a drop-tail buffer of `buffer` and
+	/// a 40 ms path.
+	#[derive(Clone, Copy)]
+	struct Link {
+		capacity: f64,
+		buffer: Duration,
+		/// The UDP pings are answered.
+		pongs: bool,
+		/// Viewers ask for lost packets again; without that only receiver reports tell.
+		nacks: bool,
+		/// Lost along the way whatever the rate.
+		noise: f64,
+		/// The REMB after so many seconds. Discord's is always 4.2 Mbps.
+		remb: fn(u32) -> u32,
+	}
+	const LINK: Link = Link {
+		capacity: 50_000_000.0,
+		buffer: Duration::from_millis(500),
+		pongs: true,
+		nacks: true,
+		noise: 0.0,
+		remb: |_| 4_200_000,
+	};
+	/// One second of a share: queue delay (ms) and target at its end, and the part lost.
+	#[derive(Clone, Copy, Debug)]
+	struct Second {
+		queue: f64,
+		target: u32,
+		loss: f64,
+	}
+	fn uplink(link: Link, seconds: u32) -> Vec<Second> {
 		let start = Instant::now();
 		let mut rate = Rate::new(12_000_000, start);
 		let step = Duration::from_millis(10);
 		let (mut queue, mut sent, mut lost) = (0.0_f64, 0.0, 0.0);
+		let mut whole = [0.0_f64; 2];
 		let mut trace = Vec::new();
 		for index in 1..=seconds * 100 {
 			let now = start + step * index;
-			queue += f64::from(rate.target) * step.as_secs_f64();
-			queue = (queue - capacity * step.as_secs_f64()).max(0.0);
-			let packets = f64::from(rate.target) * step.as_secs_f64() / 9600.0;
-			let overflow = (queue - capacity * buffer.as_secs_f64()).max(0.0);
+			let bits = f64::from(rate.target) * step.as_secs_f64();
+			queue = (queue + bits - link.capacity * step.as_secs_f64()).max(0.0);
+			let overflow = (queue - link.capacity * link.buffer.as_secs_f64()).max(0.0);
 			queue -= overflow;
-			rate.sent(packets.round() as u32, 0);
-			rate.nacked((overflow / 9600.0).round() as u32);
+			let (packets, missing) = (bits / 9600.0, (overflow + bits * link.noise) / 9600.0);
 			sent += packets;
-			lost += overflow / 9600.0;
-			if pongs && index % 25 == 0 {
-				rate.round_trip(Duration::from_secs_f64(0.04 + queue / capacity), now);
+			lost += missing;
+			// Whole packets, carrying the rest over.
+			whole[0] += packets;
+			whole[1] += missing;
+			rate.sent(whole[0] as u32, 0);
+			if link.nacks {
+				rate.nacked(whole[1] as u32);
+			}
+			whole = whole.map(f64::fract);
+			if link.pongs && index % 25 == 0 {
+				rate.round_trip(Duration::from_secs_f64(0.04 + queue / link.capacity), now);
 			}
 			if index % 100 == 0 {
-				let fraction = (lost / sent.max(1.0) * 256.0).min(255.0) as u8;
-				rate.observe(Some(fraction), Some(4_200_000), now);
+				let loss: f64 = lost / sent.max(1.0);
+				let fraction = (loss * 256.0).min(255.0) as u8;
+				rate.observe(Some(fraction), Some((link.remb)(index / 100)), now);
 				(sent, lost) = (0.0, 0.0);
-				trace.push((queue / capacity * 1000.0, rate.target));
+				trace.push(Second {
+					queue: queue / link.capacity * 1000.0,
+					target: rate.target,
+					loss,
+				});
 			}
 			rate.tick(now);
 		}
 		trace
 	}
+	/// Mean target in Mbps, its lowest and highest, mean loss in percent and worst queue in ms.
+	fn summary(name: &str, trace: &[Second]) -> [f64; 5] {
+		let targets = || trace.iter().map(|second| f64::from(second.target) / 1e6);
+		let count = trace.len() as f64;
+		let all = [
+			targets().sum::<f64>() / count,
+			targets().fold(f64::MAX, f64::min),
+			targets().fold(0.0, f64::max),
+			trace.iter().map(|second| second.loss).sum::<f64>() / count * 100.0,
+			trace.iter().map(|second| second.queue).fold(0.0, f64::max),
+		];
+		eprintln!(
+			"{name}: {:.2} Mbps ({:.2} to {:.2}), loss {:.2}%, queue {:.0} ms worst",
+			all[0], all[1], all[2], all[3], all[4]
+		);
+		all
+	}
 
 	#[test]
 	fn a_weak_uplink_settles_below_its_capacity_without_a_queue() {
-		let trace = uplink(2_000_000.0, Duration::from_millis(500), true, 60);
-		let settled = &trace[5..];
-		let worst = settled.iter().map(|(queue, _)| *queue).fold(0.0, f64::max);
-		let mean = settled
-			.iter()
-			.map(|(_, target)| f64::from(*target))
-			.sum::<f64>()
-			/ settled.len() as f64;
-		let average = settled.iter().map(|(queue, _)| *queue).sum::<f64>() / settled.len() as f64;
-		eprintln!(
-			"2 Mbps uplink: queue {average:.0} ms average, {worst:.0} ms worst, target {mean:.0}"
-		);
+		let weak = Link {
+			capacity: 2_000_000.0,
+			..LINK
+		};
+		let trace = uplink(weak, 60);
+		let [mean, low, _, _, worst] = summary("2 Mbps uplink", &trace[5..]);
 		assert!(worst < 120.0, "queue reached {worst:.0} ms: {trace:?}");
-		assert!(
-			(1_200_000.0..2_000_000.0).contains(&mean),
-			"mean target {mean:.0}: {trace:?}"
-		);
+		assert!((1.7..2.0).contains(&mean), "{trace:?}");
+		assert!(low > 1.4, "{trace:?}");
 	}
 
 	#[test]
 	fn loss_alone_still_finds_a_weak_uplink() {
 		// Without pongs only overflow loss signals, so the queue fills before each cut,
 		// but the target still settles under the capacity instead of holding the REMB.
-		let trace = uplink(2_000_000.0, Duration::from_millis(100), false, 60);
-		let settled = &trace[10..];
-		let mean = settled
-			.iter()
-			.map(|(_, target)| f64::from(*target))
-			.sum::<f64>()
-			/ settled.len() as f64;
-		assert!(mean < 2_200_000.0, "mean target {mean:.0}: {trace:?}");
+		let weak = Link {
+			capacity: 2_000_000.0,
+			buffer: Duration::from_millis(100),
+			pongs: false,
+			..LINK
+		};
+		let trace = uplink(weak, 60);
+		let [mean, _, _, loss, _] = summary("2 Mbps without pongs", &trace[10..]);
+		assert!(mean < 2.0 && loss < 1.0, "{trace:?}");
 	}
 
 	#[test]
-	fn clean_feedback_grows_to_the_remb_ceiling_and_stops() {
-		let trace = uplink(50_000_000.0, Duration::from_millis(500), true, 20);
-		assert!(trace.iter().all(|(_, target)| *target <= 3_360_000));
-		assert_eq!(trace.last().unwrap().1, 3_360_000, "{trace:?}");
+	fn a_clean_link_climbs_past_a_constant_remb_to_the_maximum_and_stays() {
+		let trace = uplink(LINK, 40);
+		let reached = trace
+			.iter()
+			.position(|second| second.target == 12_000_000)
+			.expect("the maximum");
+		eprintln!("12 Mbps after {} s", reached + 1);
+		assert!(reached < 20, "{trace:?}");
+		assert!(
+			trace[reached..]
+				.iter()
+				.all(|second| second.target == 12_000_000)
+		);
+		assert!(trace[..3].iter().all(|second| second.target <= 3_360_000));
+	}
+
+	#[test]
+	fn a_remb_that_moves_still_caps() {
+		// It rises and falls like an estimate: the target stays under it.
+		let moving = Link {
+			remb: |second| 5_000_000 + second % 7 * 300_000,
+			..LINK
+		};
+		let trace = uplink(moving, 60);
+		summary("REMB of 5 to 6.8 Mbps", &trace[10..]);
+		assert!(
+			trace.iter().all(|second| second.target <= 5_440_000),
+			"{trace:?}"
+		);
+		// A sudden drop after a long still time takes the target along at once.
+		let drops = Link {
+			remb: |second| if second < 40 { 4_200_000 } else { 1_500_000 },
+			..LINK
+		};
+		let trace = uplink(drops, 43);
+		assert_eq!(trace[38].target, 12_000_000);
+		assert!(trace[41].target <= 1_200_000, "{trace:?}");
+	}
+
+	#[test]
+	fn a_server_that_drops_above_a_limit_is_found_and_left_alone() {
+		for (nacks, limit) in [(true, 6.0), (false, 6.0), (true, 8.5), (false, 3.8)] {
+			let policed = Link {
+				capacity: limit * 1e6,
+				buffer: Duration::ZERO,
+				nacks,
+				..LINK
+			};
+			let trace = uplink(policed, 180);
+			let settled = &trace[30..];
+			let name = format!("dropping above {limit} Mbps, nacks {nacks}");
+			let [mean, low, high, loss, _] = summary(&name, settled);
+			assert!(mean > limit * 0.9 && mean < limit, "{trace:?}");
+			assert!(low > limit * 0.85 && high < limit * 1.06, "{trace:?}");
+			assert!(loss < 0.3, "{trace:?}");
+			// It holds still: retries come tens of seconds apart.
+			let moves = settled
+				.windows(2)
+				.filter(|pair| pair[0].target != pair[1].target)
+				.count();
+			assert!(moves < 45, "{moves} moves: {trace:?}");
+		}
+	}
+
+	#[test]
+	fn loss_that_is_not_ours_does_not_starve_the_picture() {
+		// A weak Wi-Fi loses 1% whatever the rate, or 4% from the start.
+		let one = uplink(
+			Link {
+				noise: 0.01,
+				..LINK
+			},
+			60,
+		);
+		let [mean, ..] = summary("1% noise", &one[30..]);
+		assert!(mean > 11.0, "{one:?}");
+		let four = uplink(
+			Link {
+				noise: 0.04,
+				..LINK
+			},
+			60,
+		);
+		let [_, low, ..] = summary("4% noise", &four);
+		assert!(low >= 2.4, "{four:?}");
+	}
+
+	#[test]
+	fn a_large_picture_leaves_quickly_on_a_clean_link() {
+		// A 60 KB scene change at Discord's 3.4 Mbps, on 1 ms timer wakes.
+		let drain = |rush: bool| {
+			let packets = (0..51)
+				.map(|_| Packet {
+					header: [0; RTP_HEADER],
+					payload: vec![0; MAX_PAYLOAD],
+				})
+				.collect();
+			let start = Instant::now();
+			let mut pacer = Pacer::new();
+			pacer.queue(packets, start, rush);
+			let mut now = start;
+			let mut most = 0;
+			while !pacer.is_empty() {
+				most = most.max(pacer.next_batch(now, 3_360_000).count());
+				now = pacer.deadline.max(now + Duration::from_millis(1));
+			}
+			(now.duration_since(start).as_millis(), most)
+		};
+		let (fast, slow) = (drain(true), drain(false));
+		eprintln!(
+			"60 KB at 3.36 Mbps: {} ms, paced by the target {} ms",
+			fast.0, slow.0
+		);
+		assert!(fast.0 <= 27 && slow.0 >= 50, "{fast:?} {slow:?}");
+		assert!(fast.1 <= 12, "still no burst at line rate: {fast:?}");
 	}
 
 	#[test]
