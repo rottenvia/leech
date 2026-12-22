@@ -227,14 +227,9 @@ mod tests {
 				speaker.pcm.fill(0.8);
 				speaker.offset = 0;
 			}
-			assert!(
-				mixer
-					.pop_with_volumes(&[(1, 200)])
-					.0
-					.unwrap()
-					.iter()
-					.all(|s| *s == 1.0)
-			);
+			// Over full scale, for the limiter to bring down whole.
+			let loud = mixer.pop_with_volumes(&[(1, 200)]).0.unwrap();
+			assert!(loud.iter().all(|sample| (sample - 2.4).abs() < 0.0001));
 		}
 	}
 	#[test]
