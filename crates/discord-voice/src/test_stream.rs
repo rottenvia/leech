@@ -47,6 +47,12 @@ async fn connect(
 	let mut probe = [0; 74];
 	let (length, client) = udp.recv_from(&mut probe).await.unwrap();
 	assert_eq!(length, 74);
+	if user == 1 {
+		// The sharer's first probe is lost: the same one comes again on the same socket.
+		let first = probe;
+		assert_eq!(udp.recv_from(&mut probe).await.unwrap(), (74, client));
+		assert_eq!(probe, first);
+	}
 	probe[..4].copy_from_slice(&[0, 2, 0, 70]);
 	probe[8..17].copy_from_slice(b"127.0.0.1");
 	probe[72..].copy_from_slice(&client.port().to_be_bytes());
