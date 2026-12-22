@@ -70,7 +70,6 @@ pub const OPENING: &str = crate::remote::OPENING_TITLE;
 pub const REQUEST: &str = crate::remote::REQUEST_TITLE;
 /// Overlays only this PC's own screen shows: they tell a streamer about the stream and must not
 /// end up in it.
-pub const PRIVATE: [&str; 2] = [
-	crate::stream_viewers::FACES_TITLE,
-	crate::stream_viewers::NEWS_TITLE,
-];
+pub const PRIVATE: [&str; 2] = [FACES, crate::stream_viewers::NEWS_TITLE];
+/// The one of them whose faces take clicks.
+pub const FACES: &str = crate::stream_viewers::FACES_TITLE;

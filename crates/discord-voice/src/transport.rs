@@ -458,6 +458,9 @@ async fn run_inner(
 	let mut capture_reset = true;
 	let mut local_activity = 0;
 	let mut last_speakers = [0; 64];
+	let mut teller = crate::attention::Teller::default();
+	let mut attention = crate::attention::Heard::default();
+	let mut watching = false;
 	let mut speakers_at = Instant::now();
 	loop {
 		tokio::select! {
@@ -546,20 +549,37 @@ async fn run_inner(
 				let active=enabled && !control.muted && !control.deafened && latest.is_some();
 				if active && !speaking {json_send(&mut ws,json!({"op":5,"d":{"speaking":1,"delay":0,"ssrc":ssrc}})).await?;speaking=true;}
 				if !active && speaking && silence==0 {silence=5;}
-				if enabled && (active || silence>0) {
+				if enabled && watching!=control.away.is_some() {
+					watching = !watching;
+					// Someone who never spoke is known by no SSRC to those who joined since.
+					if watching {
+						json_send(&mut ws,json!({"op":5,"d":{"speaking":u8::from(speaking),"delay":0,"ssrc":ssrc}})).await?;
+						if camera.is_some() {json_send(&mut ws,video.announcement(ssrc,video.announced)).await?;}
+					}
+				}
+				// Goes along in the next packet, or in a silent one of its own while nobody speaks.
+				let away=if enabled {teller.next(control.away,now)} else {None};
+				if enabled && (active || silence>0 || away.is_some()) {
 					let start = metrics.start();
 					let data=if active {
 						let frame=latest.unwrap();
 						for (sample,out) in frame.iter().zip(mono.iter_mut()) {*out=if sample.is_finite(){sample.clamp(-1.0,1.0)}else{0.0};}
 						let length=encoder.encode_float(&mono,&mut encoded).map_err(|_|"Opus encoding failed")?;
-						dave.session.encrypt_opus(&encoded[..length]).map_err(|_|"DAVE audio encryption failed")?.into_owned()
-					} else {silence-=1;davey::OPUS_SILENCE_PACKET.to_vec()};
+						let marked=away.map(|away|crate::attention::mark(&encoded[..length],away));
+						dave.session.encrypt_opus(marked.as_deref().unwrap_or(&encoded[..length])).map_err(|_|"DAVE audio encryption failed")?.into_owned()
+					} else {
+						silence=silence.saturating_sub(1);
+						match away {
+							Some(away)=>dave.session.encrypt_opus(&crate::attention::mark(&davey::OPUS_SILENCE_PACKET,away)).map_err(|_|"DAVE audio encryption failed")?.into_owned(),
+							None=>davey::OPUS_SILENCE_PACKET.to_vec(),
+						}
+					};
 					let mut header=[0;12];header[0]=0x80;header[1]=120;header[2..4].copy_from_slice(&sequence.to_be_bytes());header[4..8].copy_from_slice(&timestamp.to_be_bytes());header[8..12].copy_from_slice(&ssrc.to_be_bytes());
 					let wire=encryption.as_mut().ok_or("Missing voice transport key")?.seal(&header,&data)?;
 					metrics.finish(crate::diagnostics::Stage::Encode, start);
 					if let Some(socket)=&udp {udp_failures.send(socket,&wire,"Voice UDP send failed")?;}
 					sequence=sequence.wrapping_add(1);
-					if !active && silence==0 {json_send(&mut ws,json!({"op":5,"d":{"speaking":0,"delay":0,"ssrc":ssrc}})).await?;speaking=false;}
+					if !active && speaking && silence==0 {json_send(&mut ws,json!({"op":5,"d":{"speaking":0,"delay":0,"ssrc":ssrc}})).await?;speaking=false;}
 					if active {silence=0;}
 				}
 				timestamp=timestamp.wrapping_add(960);
@@ -589,6 +609,7 @@ async fn run_inner(
 						last_speakers=users;
 					}
 					speakers_at=now+Duration::from_millis(100);
+					if attention.forget(None,now) {emit(Status::Away(attention.away())).map_err(|_|"Call interface closed")?;}
 				}
 			},
 			result=async {match &udp {Some(socket)=>socket.recv(&mut packet).await,None=>std::future::pending().await}}=>{
@@ -624,8 +645,11 @@ async fn run_inner(
 				if rtp.payload_type!=120 {continue;}
 				let (source,seq,frame)=(rtp.ssrc,rtp.sequence,rtp.payload);
 				let Some(user)=mixer.user(source) else{continue;};
-				if !dave.ready || !dave.contains(user) || controls.borrow().deafened {continue;}
+				if !dave.ready || !dave.contains(user) {continue;}
 				let Ok(opus)=dave.session.decrypt(user,davey::MediaType::AUDIO,&frame) else{continue;};
+				let (opus,away)=crate::attention::read(opus);
+				if let Some(away)=away && attention.hear(user,away,Instant::now()) {emit(Status::Away(attention.away())).map_err(|_|"Call interface closed")?;}
+				if controls.borrow().deafened {continue;}
 				mixer.push(source,seq,opus);
 				metrics.finish(crate::diagnostics::Stage::Receive, start);
 			},
@@ -716,6 +740,7 @@ async fn run_inner(
 							},
 							13=>{
 								let user=id(data,"user_id")?;mixer.remove(user);receivers.remove(user);if let Some(decoder)=decoder.as_ref(){remove_decoder(decoder,user);}
+								if attention.forget(Some(user),Instant::now()) {emit(Status::Away(attention.away())).map_err(|_|"Call interface closed")?;}
 								let was_group_member=dave.is_group_member(user);
 								let was_ready=dave.ready;
 								if dave.disconnect(user)? {
@@ -2250,7 +2275,9 @@ mod tests {
 			let mut encoder = Encoder::new(48_000, Channels::Mono, Application::Voip).unwrap();
 			let mut encoded = [0; 1275];
 			let length = encoder.encode_float(&out, &mut encoded).unwrap();
-			let encrypted = bob.session.encrypt_opus(&encoded[..length]).unwrap();
+			// The peer only listens to the stream it watches, and its voice says so.
+			let marked = crate::attention::mark(&encoded[..length], true);
+			let encrypted = bob.session.encrypt_opus(&marked).unwrap();
 			let header = [0x80, 120, 0, 1, 0, 0, 0, 1, 0, 0, 0, 43];
 			let packet = transport.seal(&header, &encrypted).unwrap();
 			udp.send_to(&packet, client).await.unwrap();
@@ -2263,6 +2290,19 @@ mod tests {
 			}
 			// Resume only after the client has actually played the initial remote audio.
 			heard_rx.await.unwrap();
+			// Quiet by now, the client still tells that it sees the stream it watches.
+			loop {
+				let (length, _) = receive_media(&udp, &mut probe).await;
+				let payload = transport.open(&probe[..length]).unwrap().payload;
+				if let Ok(opus) = bob.session.decrypt(1, davey::MediaType::AUDIO, &payload)
+					&& let (opus, Some(away)) = crate::attention::read(opus)
+				{
+					assert!(!away);
+					if opus == davey::OPUS_SILENCE_PACKET {
+						break;
+					}
+				}
+			}
 			if guild {
 				ws.send(Message::Close(Some(
 					tokio_tungstenite::tungstenite::protocol::CloseFrame {
@@ -2364,6 +2404,7 @@ mod tests {
 			assert!(matches!(status_rx.recv().await.unwrap(), Status::Securing));
 			let mut ready = 0;
 			let mut heard = false;
+			let mut away = Vec::new();
 			let mut waiting = false;
 			let mut captured = false;
 			let mut resumed_pcm = None;
@@ -2385,6 +2426,7 @@ mod tests {
 								resumed_tx.take().unwrap().send(()).unwrap();
 							}
 						}
+						Status::Away(users) => away = users,
 						Status::RemoteAudio => {
 							heard = true;
 							if let Some(sender) = heard_tx.take() { sender.send(()).unwrap(); }
@@ -2400,6 +2442,7 @@ mod tests {
 					result = &mut captured_rx, if !captured => {
 						result.unwrap();
 						captured = true;
+						control_tx.send_modify(|controls| controls.away = Some(false));
 					},
 					_ = capture_tick.tick(), if ready > 0 => {
 						// Model a bounded continuous microphone, not one frame discarded by a stall.
@@ -2416,6 +2459,7 @@ mod tests {
 				}
 				if ready == 2 && heard && captured && let Some(pcm) = resumed_pcm.take() {
 					assert_eq!(waiting, guild);
+					assert_eq!(away, [2]);
 					break pcm;
 				}
 			}

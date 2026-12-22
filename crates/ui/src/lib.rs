@@ -428,6 +428,8 @@ pub struct MessagingUi {
 	pub remote: remote::Remote,
 	/// Who watches this device's share, over the desktop.
 	pub stream_viewers: stream_viewers::StreamViewers,
+	/// Where the main window showed the watched stream in its last frame, in points.
+	pub stream_shown: Option<egui::Rect>,
 	/// The monitors those windows of Leech's own go on; the desktop keeps them current.
 	pub monitors: overlay::Monitors,
 	/// The main window is minimized, hidden to the tray or closing: nothing in it shows.

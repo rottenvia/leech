@@ -161,12 +161,11 @@ impl MessagingUi {
 			self.voice_pip = None;
 			return;
 		};
-		let name = participant_user(state, channel, user)
-			.map_or_else(|| "Participant".to_owned(), |user| user.name.clone());
+		let title = pip_title(state, channel, user);
 		// Only creation reads position, size, taskbar and focus; later frames repeat the same
 		// values, so the user's moves and resizes stand.
 		let builder = egui::ViewportBuilder::default()
-			.with_title(format!("{name}'s screen"))
+			.with_title(title)
 			.with_position(placement.min)
 			.with_inner_size(placement.size())
 			.with_min_inner_size([240.0, 135.0])
@@ -435,6 +434,13 @@ impl MessagingUi {
 	/// The watched share plays in its own picture-in-picture window.
 	pub fn voice_pip_open(&self) -> bool {
 		self.voice_pip.is_some()
+	}
+
+	/// The picture-in-picture window's title while it is open.
+	pub fn voice_pip_title(&self, state: &State) -> Option<String> {
+		let (user, _) = self.voice_pip?;
+		let channel = state.voice.active.as_ref()?.channel;
+		Some(pip_title(state, channel, user))
 	}
 
 	/// Effective screen-share audio level, independent of participant voice levels.
@@ -1886,6 +1892,8 @@ impl MessagingUi {
 			Some(texture) => {
 				let texture = *texture;
 				let content = fit_rect(rect, texture.size);
+				let shown = content.intersect(ui.clip_rect());
+				self.stream_shown = shown.is_positive().then_some(shown);
 				let response = tile.cloned().unwrap_or_else(|| {
 					ui.interact(
 						content,
@@ -7609,6 +7617,11 @@ fn resolve_member<'a>(
 }
 
 /// Find a call participant's user from self, DM recipients or the roster.
+fn pip_title(state: &State, channel: Id, user: Id) -> String {
+	let name = participant_user(state, channel, user).map_or("Participant", |user| &user.name);
+	format!("{name}'s screen")
+}
+
 pub(super) fn participant_user(state: &State, channel: Id, user: Id) -> Option<&model::User> {
 	state
 		.user

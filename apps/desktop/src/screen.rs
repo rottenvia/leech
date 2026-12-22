@@ -135,9 +135,11 @@ impl Screen {
 		ui.screen.capture_status = None;
 		self.show_state(state, ui);
 		// `--demo-viewers`: everyone else in the call watches a share of this device's. The
-		// first one comes a little later and goes again.
+		// first one comes a little later and goes again. `--demo-viewers=one`, `=many`,
+		// `=away`, `=hold` and `=hidden` keep still for one state each instead.
 		#[cfg(feature = "demo")]
-		if std::env::args().any(|arg| arg == "--demo-viewers")
+		if let Some(which) =
+			std::env::args().find_map(|arg| arg.strip_prefix("--demo-viewers").map(str::to_owned))
 			&& let Some(channel) = state.voice.active.as_ref().map(|call| call.channel)
 		{
 			ui.screen.live = true;
@@ -150,8 +152,22 @@ impl Screen {
 				.map(|entry| entry.participant.user)
 				.filter(|user| Some(*user) != own)
 				.collect::<Vec<_>>();
-			if !(5.0..12.0).contains(&ui::remote::clock()) && !watching.is_empty() {
-				watching.remove(0);
+			let now = ui::remote::clock();
+			match which.as_str() {
+				"=one" => watching.truncate(1),
+				"=many" => watching.extend((9001..9010).map(model::Id)),
+				// The first looks away and back, the last stays away.
+				"=away" => {
+					ui.stream_viewers.away = watching.last().copied().into_iter().collect();
+					if now % 4.0 > 2.0 {
+						ui.stream_viewers.away.extend(watching.first());
+					}
+				}
+				"=hold" | "=hidden" => ui.stream_viewers.demo_hold = Some(which == "=hidden"),
+				_ if !(5.0..12.0).contains(&now) && !watching.is_empty() => {
+					watching.remove(0);
+				}
+				_ => {}
 			}
 			ui.stream_viewers.watching = watching;
 		}
@@ -361,7 +377,10 @@ impl Screen {
 						status_wake.request_repaint();
 						return Ok(());
 					}
-					Status::RemoteAudio | Status::Speaking(_) | Status::CameraAvailable(_) => {
+					Status::RemoteAudio
+					| Status::Speaking(_)
+					| Status::Away(_)
+					| Status::CameraAvailable(_) => {
 						return Ok(());
 					}
 				};

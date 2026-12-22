@@ -203,6 +203,7 @@ impl Watch {
 						Status::RemoteAudio
 						| Status::Speaking(_)
 						| Status::Viewers(_)
+						| Status::Away(_)
 						| Status::CameraAvailable(_) => {
 							return Ok(());
 						}

@@ -918,17 +918,47 @@ numbers leave out:
 While this device shares its screen, the avatars of the people watching stand in a column at the
 left edge of the primary display, over the game, for as long as they watch (up to eight, then a
 count). When someone comes or goes, "X joined your stream" or "X left your stream" drops in at
-the top centre for about three seconds. Both are click-through windows that never take focus
+the top centre for about three seconds. Both are windows that never take focus
 (`ui::stream_viewers`, `ui::overlay`, `platform::overlay_window`), and Windows leaves them out of
 every screen capture (`WDA_EXCLUDEFROMCAPTURE`), so viewers never see them. They also show while
-Leech is minimized. A game in exclusive fullscreen covers them, as it does every other window.
+Leech is minimized.
+
+**Over games.** A game that goes fullscreen later becomes topmost itself and used to land above
+them. `platform::overlay_keeper` looks four times a second, on its own thread, whether another
+program's window covers one of them and only then puts it back on top, without focus. That covers
+borderless and "fullscreen optimized" games. A game in real exclusive fullscreen shows nothing but
+itself, and drawing into it would need a hook that anti-cheat bans, so Leech never tries: where
+Windows reports it (`SHQueryUserNotificationState`), the journal says so once per share and the
+short share tick tells who came (rising) or went (falling), if notification sounds are on. Tested
+with an own topmost window made after the overlay; not with a real game yet.
+
+**Putting a face away.** Hold an avatar for 0.8 seconds while the ring round it fills; letting go
+early cancels. It slides into the edge and leaves a slim handle, and a click on that brings it
+back. It stays away until the share ends; **Show hidden viewers** in the share button's right-click
+menu brings back everyone. Only faces and handles take clicks: the same thread watches the pointer
+and lifts the window's click-through only while the pointer is on one of them, and never while a
+game hides the pointer.
+
+**Away.** A face turns grey with "away" on it while its owner only hears the stream: Leech is
+minimized or covered, or shows something else, with no picture-in-picture. The viewer's Leech
+looks every 60 ms (`apps/desktop/src/attention.rs`, `platform::visibility`): the picture counts as
+seen while at least 3 of 16 points of it belong to Leech's own window. It tells the call in eight
+bytes of Opus padding (`discord-voice/src/attention.rs`, RFC 6716 section 3.2.5), which every
+decoder skips: in the next microphone packet, or in an encrypted silent one that sets no speaking
+state. A change goes out three times 20 ms apart, and every two seconds again. The streamer's
+Leech reads and removes it after decryption; whoever is unheard for 6.5 seconds, or uses another
+client, shows in normal colour. Not verified live: whether Discord forwards such packets for
+someone who is muted by the server or has never spoken (Leech announces the audio source again when
+it starts watching), and that no other client shows a speaking ring for them.
+
 **Show who is watching** in the share dialog, or Show Who Watches My Stream in the call options,
 turns them off.
 
 Who watches comes from the stream's own voice connection: opcode 11 names who is connected and
 opcode 13 who left (unofficial, already used for DAVE). `--demo --demo-voice --demo-viewers`
-previews it; add `--demo-offscreen` to keep the preview out of sight. Not verified in a live
-stream yet.
+previews it, `--demo-viewers=one`, `=many`, `=hold`, `=hidden` and `=away` one state each, and
+`--demo-backdrop=dark` or `=bright` paints something behind it; add `--demo-offscreen` to keep the
+preview out of sight. Not verified in a live stream yet.
 
 ## Screen sharing
 

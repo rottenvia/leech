@@ -215,6 +215,8 @@ struct CallMedia {
 	// Terminal errors must survive a full progress queue; retain the first safe reason.
 	failure: Arc<OnceLock<&'static str>>,
 	speakers: watch::Receiver<[u64; 64]>,
+	/// Who watches a stream they do not see, as their Leech says.
+	away: watch::Receiver<Vec<Id>>,
 	task: JoinHandle<()>,
 	devices: Devices,
 	device_deadline: Option<Instant>,
@@ -237,6 +239,8 @@ pub struct Voice {
 	mic_preview: Option<MicPreview>,
 	screen: crate::screen::Screen,
 	watch: crate::watch::Watch,
+	/// Whether the watched stream is on this screen, for the streamer to see.
+	attention: Option<crate::attention::Attention>,
 	call: Option<CallMedia>,
 	/// Audio pipelines still closing. New calls never wait for them.
 	retiring: Vec<mpsc::Receiver<()>>,
@@ -270,6 +274,7 @@ impl Voice {
 		self.cues = CallCues::default();
 	}
 	fn stop_call(&mut self) {
+		self.attention = None;
 		if let Some(call) = self.call.take() {
 			call.audio.set_ready(false);
 			call.task.abort();
@@ -332,6 +337,25 @@ impl Voice {
 			ui.voice_camera_available = state.voice.camera_negotiated();
 			self.screen.poll_simulated(state, ui);
 			self.watch.poll_simulated(state, ui);
+			// `--demo-attention`: prints when the watched stream goes out of sight and back.
+			#[cfg(feature = "demo")]
+			if self.attention.is_none()
+				&& state.voice.watch_live()
+				&& std::env::args().any(|arg| arg == "--demo-attention")
+			{
+				let (controls, mut heard) = watch::channel(Controls::default());
+				self.attention = crate::attention::Attention::start(controls);
+				runtime.spawn(async move {
+					while heard.changed().await.is_ok() {
+						let away = heard.borrow_and_update().away;
+						let now = std::time::UNIX_EPOCH
+							.elapsed()
+							.unwrap_or_default()
+							.as_millis();
+						eprintln!("[Leech attention] {now} away={away:?}");
+					}
+				});
+			}
 			return;
 		}
 		let plan = state.voice.media_plan();
@@ -341,6 +365,7 @@ impl Voice {
 			ui.voice_remote_video.clear();
 			self.remote_textures.clear();
 			ui.voice_privacy_code = None;
+			ui.stream_viewers.away.clear();
 			self.stop_call();
 			if let Some(plan) = plan
 				&& let Err(error) = self.start_media(runtime, state, plan.id, ui, ctx)
@@ -365,6 +390,20 @@ impl Voice {
 		self.screen.poll(runtime, state, ui, ctx, identity.clone());
 		self.watch
 			.poll(runtime, state, ui, ctx, identity, stream_audio);
+		if !state.voice.watch_live() {
+			self.attention = None;
+		} else if self.attention.is_none()
+			&& let Some(call) = &self.call
+		{
+			self.attention = crate::attention::Attention::start(call.controls.clone());
+		}
+	}
+
+	/// Where this frame put the watched stream, for the one who streams.
+	pub fn stream_place(&self, place: impl FnOnce() -> crate::attention::Place) {
+		if let Some(attention) = &self.attention {
+			attention.place(place());
+		}
 	}
 
 	fn poll_audio_devices(&mut self, demo: bool, ui: &mut ui::MessagingUi, ctx: &egui::Context) {
@@ -613,6 +652,9 @@ impl Voice {
 					.filter(|user| *user != 0 && !(controls.muted && own == Some(*user)))
 					.map(Id),
 			);
+		}
+		if media.away.has_changed().unwrap_or(false) {
+			ui.stream_viewers.away = media.away.borrow_and_update().clone();
 		}
 		self.poll_remote_video(state, ui, ctx);
 		for report in reports {
@@ -1033,6 +1075,7 @@ impl Voice {
 		let failure = Arc::new(OnceLock::new());
 		let audio_failure = failure.clone();
 		let (speaking, speakers) = watch::channel([0; 64]);
+		let (away_send, away) = watch::channel(Vec::new());
 		let audio_send = send.clone();
 		let wake = ctx.clone();
 		let devices = Devices {
@@ -1066,6 +1109,7 @@ impl Voice {
 			deafened: false,
 			user_volumes: ui.voice_user_volumes(),
 			stream_volume: ui.voice_stream_volume(),
+			away: None,
 		});
 		let remote_video: Arc<std::sync::Mutex<RemotePictures>> =
 			Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1128,6 +1172,11 @@ impl Voice {
 							status_wake.request_repaint();
 							return Ok(());
 						}
+						Status::Away(users) => {
+							away_send.send_replace(users.into_iter().map(Id).collect());
+							status_wake.request_repaint();
+							return Ok(());
+						}
 						// Only a share of this device's own says who watches.
 						Status::Viewers(_) => return Ok(()),
 					};
@@ -1159,6 +1208,7 @@ impl Voice {
 			events,
 			failure,
 			speakers,
+			away,
 			task,
 			devices,
 			device_deadline: None,

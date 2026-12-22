@@ -13,6 +13,7 @@ pub mod memory;
 pub mod mouse_dpi;
 pub mod notifications;
 pub mod now_playing;
+pub mod overlay_keeper;
 pub mod overlay_window;
 pub mod peer_cursor;
 pub mod pointer;
@@ -26,6 +27,7 @@ pub mod startup;
 pub mod system_theme;
 pub mod tray;
 pub mod video;
+pub mod visibility;
 #[cfg(target_os = "macos")]
 pub mod window;
 pub mod window_effects;
