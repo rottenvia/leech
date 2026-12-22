@@ -517,9 +517,10 @@ impl DiscordApi {
 			.get("retry-after")
 			.and_then(|v| v.to_str().ok())
 			.and_then(|s| s.parse::<f64>().ok());
-		if exhausted || status == StatusCode::TOO_MANY_REQUESTS {
+		// What a 429 asks for depends on its body, read below.
+		if exhausted && status != StatusCode::TOO_MANY_REQUESTS {
 			let mut next = self.cooldown.lock().await;
-			*next = (*next).max(Instant::now() + safe_delay(reset.or(retry_header))?);
+			*next = (*next).max(Instant::now() + safe_delay(reset)?);
 		}
 		if status == StatusCode::UNAUTHORIZED {
 			// One route can refuse a valid token (a revoked Spotify link, a stream that ended).
@@ -621,9 +622,16 @@ impl DiscordApi {
 				return Err(Failure::Challenged);
 			}
 			if status == StatusCode::TOO_MANY_REQUESTS {
+				// Slowmode (20016) concerns one channel, for up to six hours: it must not hold
+				// back every other request like a real limit does.
+				if error.code == Some(20016) {
+					return Err(Failure::ProtocolAt(
+						"Slowmode is on in this channel; wait before sending again",
+					));
+				}
+				let delay = safe_delay(error.retry_after.or(retry_header).or(reset))?;
 				let mut next = self.cooldown.lock().await;
-				*next =
-					(*next).max(Instant::now() + safe_delay(error.retry_after.or(retry_header))?);
+				*next = (*next).max(Instant::now() + delay);
 				return Err(Failure::RateLimited);
 			}
 			// A missing private note is empty, not a missing user profile. No other 404 is converted.
@@ -640,9 +648,26 @@ impl DiscordApi {
 		}
 		Ok(std::mem::take(&mut *bytes))
 	}
+	/// Whether a request refused with a 429 is worth asking again: Discord did not process it,
+	/// and the next request waits out the shared cooldown first. A long wait fails instead, so
+	/// nothing hangs without a word.
+	async fn resend_soon(&self) -> bool {
+		let next = *self.cooldown.lock().await;
+		next.saturating_duration_since(Instant::now()) <= MAX_RESEND_WAIT
+	}
+	/// A read that signing in depends on: a rate limit delays it instead of ending the sign-in.
+	async fn sign_in_read(&self, path: &str) -> Result<Vec<u8>, Failure> {
+		for _ in 0..MAX_RESENDS {
+			match self.request(Method::GET, path, None).await {
+				Err(Failure::RateLimited) if self.resend_soon().await => {}
+				result => return result,
+			}
+		}
+		self.request(Method::GET, path, None).await
+	}
 	pub async fn gateway_url(&self) -> Result<String, Failure> {
 		let bytes = self
-			.request(Method::GET, "/gateway", None)
+			.sign_in_read("/gateway")
 			.await
 			.map_err(|f| f.protocol_at("Gateway discovery: HTTP response rejected"))?;
 		decode::<GatewayLocation>(&bytes)
@@ -651,7 +676,7 @@ impl DiscordApi {
 	}
 	pub async fn current_user(&self) -> Result<User, Failure> {
 		let bytes = self
-			.request(Method::GET, "/users/@me", None)
+			.sign_in_read("/users/@me")
 			.await
 			.map_err(|f| f.protocol_at("Account verification: HTTP response rejected"))?;
 		let user = decode::<UserDto>(&bytes).map_err(|_| {
@@ -1499,8 +1524,25 @@ impl DiscordApi {
 				nonce,
 				reply,
 			} => {
-				self.send_text(channel, &content, nonce, reply, sticker, None)
-					.await
+				// A message refused with a 429 was not processed: it stays pending and goes out
+				// again with the same nonce, like in Discord's own client.
+				let mut resends = 0;
+				loop {
+					let event = self
+						.send_text(channel, &content, nonce.clone(), reply, sticker, None)
+						.await;
+					let limited = matches!(
+						event,
+						Event::SendResult {
+							result: Err(Failure::RateLimited),
+							..
+						}
+					);
+					if !limited || resends == MAX_RESENDS || !self.resend_soon().await {
+						return event;
+					}
+					resends += 1;
+				}
 			}
 			Command::VerifiedSend {
 				sticker,
@@ -2001,6 +2043,9 @@ fn reaction_users_path(
 	}
 	Some(path)
 }
+/// Tries again after a rate limit, each after the wait Discord asked for.
+const MAX_RESENDS: usize = 5;
+const MAX_RESEND_WAIT: Duration = Duration::from_secs(60);
 fn safe_delay(seconds: Option<f64>) -> Result<Duration, Failure> {
 	let seconds = seconds.unwrap_or(1.0);
 	if !seconds.is_finite() || !(0.0..=86400.0).contains(&seconds) {
@@ -3211,7 +3256,7 @@ mod tests {
 			("401 Unauthorized", "{}", Failure::Expired),
 			(
 				"429 Too Many Requests",
-				"{\"retry_after\":0.1,\"global\":true}",
+				"{\"retry_after\":3600,\"global\":true}",
 				Failure::RateLimited,
 			),
 			(
@@ -3247,6 +3292,164 @@ mod tests {
 		}
 		assert!(safe_delay(Some(f64::NAN)).is_err());
 		assert!(safe_delay(Some(-1.0)).is_err());
+	}
+	/// One answer per connection; returns each request it read.
+	async fn answers(
+		listener: TcpListener,
+		responses: Vec<(&'static str, &'static str)>,
+	) -> Vec<String> {
+		let mut requests = Vec::new();
+		for (status, body) in responses {
+			let (mut socket, _) = listener.accept().await.unwrap();
+			let mut request = Vec::new();
+			let mut buffer = [0; 4096];
+			// Headers, then as much body as they announce.
+			loop {
+				let n = socket.read(&mut buffer).await.unwrap();
+				assert!(n > 0);
+				request.extend_from_slice(&buffer[..n]);
+				let text = String::from_utf8_lossy(&request).to_lowercase();
+				let Some((head, rest)) = text.split_once("\r\n\r\n") else {
+					continue;
+				};
+				let length: usize = head
+					.lines()
+					.find_map(|line| line.strip_prefix("content-length: "))
+					.map_or(0, |length| length.parse().unwrap());
+				if rest.len() >= length {
+					break;
+				}
+			}
+			requests.push(String::from_utf8(request).unwrap());
+			let response = format!(
+				"HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+				body.len()
+			);
+			socket.write_all(response.as_bytes()).await.unwrap();
+		}
+		requests
+	}
+	async fn answering(
+		responses: Vec<(&'static str, &'static str)>,
+	) -> (DiscordApi, tokio::task::JoinHandle<Vec<String>>) {
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let mut api = DiscordApi::new(Arc::new(
+			SessionSecret::from_owner_input("SYNTHETIC_SECRET_MARKER".into()).unwrap(),
+		))
+		.unwrap();
+		api.base = format!("http://{}", listener.local_addr().unwrap());
+		(api, tokio::spawn(answers(listener, responses)))
+	}
+	const LIMITED: (&str, &str) = (
+		"429 Too Many Requests",
+		r#"{"message":"You are being rate limited.","retry_after":0.05,"global":false}"#,
+	);
+	fn send() -> Command {
+		Command::Send {
+			sticker: None,
+			channel: model::Id(2),
+			content: "e".into(),
+			nonce: "again".into(),
+			reply: None,
+		}
+	}
+	#[tokio::test]
+	async fn a_rate_limited_message_goes_out_again_with_its_nonce() {
+		let (api, server) = answering(vec![
+			LIMITED,
+			LIMITED,
+			(
+				"200 OK",
+				r#"{"id":"6","channel_id":"2","author":{"id":"1","username":"Synthetic"},"content":"e","nonce":"again"}"#,
+			),
+		])
+		.await;
+		let event = api.execute(send()).await;
+		assert!(matches!(event, Event::SendResult { result: Ok(_), .. }));
+		for request in server.await.unwrap() {
+			assert!(request.starts_with("POST /channels/2/messages "));
+			assert!(request.contains(r#""nonce":"again""#));
+		}
+	}
+	#[tokio::test]
+	async fn slowmode_fails_one_message_and_holds_nothing_else_back() {
+		let (api, server) = answering(vec![
+			(
+				"429 Too Many Requests",
+				r#"{"message":"Slowmode","code":20016,"retry_after":3600}"#,
+			),
+			("200 OK", r#"{"url":"wss://gateway.discord.gg"}"#),
+		])
+		.await;
+		let Event::SendResult {
+			result: Err(failure),
+			..
+		} = api.execute(send()).await
+		else {
+			panic!("slowmode must fail the message");
+		};
+		assert!(failure.label().starts_with("Slowmode"), "{failure:?}");
+		tokio::time::timeout(Duration::from_secs(5), api.gateway_url())
+			.await
+			.expect("another request must not wait out the slowmode")
+			.unwrap();
+		server.await.unwrap();
+	}
+	#[tokio::test]
+	async fn linked_accounts_are_read_once_and_a_refused_token_is_not_asked_every_poll() {
+		const TOKEN: (&str, &str) = ("404 Not Found", "{}");
+		let (api, server) = answering(vec![
+			("200 OK", "[]"),
+			(
+				"200 OK",
+				r#"[{"id":"synthetic","type":"spotify","show_activity":true}]"#,
+			),
+			TOKEN,
+			("200 OK", "[]"),
+		])
+		.await;
+		let mut playback = crate::spotify::Playback::new().unwrap();
+		let user = model::Id(1);
+		// No account linked: later polls ask nobody until Discord says that changed.
+		for _ in 0..3 {
+			assert!(playback.poll(&api, user).await.unwrap().is_none());
+		}
+		assert!(!playback.linked());
+		playback.reread();
+		assert!(playback.poll(&api, user).await.is_err());
+		assert!(playback.linked());
+		// The refused token waits; the account it was for is read again, once.
+		for _ in 0..3 {
+			assert!(playback.poll(&api, user).await.unwrap().is_none());
+		}
+		assert!(!playback.linked());
+		let requests = server.await.unwrap();
+		let asked: Vec<_> = requests
+			.iter()
+			.map(|request| request.split(' ').nth(1).unwrap_or_default())
+			.collect();
+		assert_eq!(
+			asked,
+			[
+				"/users/@me/connections",
+				"/users/@me/connections",
+				"/users/@me/connections/spotify/synthetic/access-token",
+				"/users/@me/connections",
+			]
+		);
+	}
+	#[tokio::test]
+	async fn signing_in_waits_out_a_short_rate_limit() {
+		let (api, server) = answering(vec![
+			LIMITED,
+			("200 OK", r#"{"id":"1","username":"Synthetic"}"#),
+			LIMITED,
+			("200 OK", r#"{"url":"wss://gateway.discord.gg"}"#),
+		])
+		.await;
+		assert_eq!(api.current_user().await.unwrap().id, model::Id(1));
+		assert_eq!(api.gateway_url().await.unwrap(), "wss://gateway.discord.gg");
+		server.await.unwrap();
 	}
 	#[tokio::test]
 	async fn a_refused_route_signs_out_only_when_the_token_itself_is_refused() {

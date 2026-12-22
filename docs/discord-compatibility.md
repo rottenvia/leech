@@ -1,5 +1,22 @@
 # Discord compatibility — checked 2026-09-10
 
+## Messages Leech cannot read, and rate limits — December 22, 2026
+
+- **Gateway:** after READY one unreadable dispatch no longer ends the session. The journal gets
+  the event's name (one of Leech's own constants) and which parser refused it, and the event is
+  skipped. For the ones that carry server, channel, role, own member or relationship state,
+  Leech starts a fresh session instead, at most three times in 30 minutes, and skips them after
+  that. Unknown opcodes and binary frames are ignored. A refused login still ends the session.
+- **Large servers:** `GUILD_CREATE` may use the whole 64 MiB Gateway budget instead of the
+  4 MiB of one REST reply.
+- **Rate limits:** the wait after a 429 comes from the body's `retry_after`. A message that hit
+  one is sent again with the same nonce after that wait, at most five times and one minute.
+  Slowmode (code 20016) fails that message at once with its reason and no longer holds back
+  every other request. Reading the account and the Gateway address at sign-in waits out short
+  limits too.
+
+Checked against a local HTTP server and recorded-shape frames; live behavior is unverified.
+
 ## Call options and region — October 16, 2026
 
 The call bar's options menu follows Discord's: Grid View, Show My Own Camera and Show
@@ -730,6 +747,16 @@ already requests periodic PipeWire keepalive frames. Sender RTX repair, receiver
 requests and adaptive bitrate remain unsupported. The viewer accepts announced RTX
 packets and bounded packet reordering within the current picture; native/live video
 quality is not established by these changes.
+
+A connection that receives video now reports it back, which it never did: a receiver report
+once a second (RTCP 201: loss and jitter per source, timed by the sender's own reports) and
+transport-wide feedback ten times a second (RTCP 205, FMT 15: which packets came, and when).
+Discord's server estimates each viewer's line from these. The sequence comes from RTP
+extension 5, an unofficial mapping, and packets without it are not reported. Both travel in
+the authenticated transport and add no estimate of their own. Ported from Serein, whose
+owner saw active feedback and steady playback; whether watching through Leech gets a higher
+rate is unverified. Call and stream sockets also ask Windows for a 4 MB receive buffer, since
+the default 64 KB holds only a few milliseconds of a stream.
 
 Watched streams have a session-only 0–200% audio volume and mute control, independent
 of participant voice levels. Audio playout retains at most two queued 20 ms frames
@@ -2114,7 +2141,9 @@ Normal-account behavior and live artwork delivery remain unverified.
 
 Leech also polls the linked Spotify account at most every 15 seconds while visible (sooner
 at track end, with a one-second minimum interval), independently
-of local game detection. It reads the connection's `show_activity` preference, obtains a
+of local game detection. It reads which account is linked and its `show_activity` preference
+from Discord (once, then every 10 minutes, hourly while none is linked, and at once when the
+Gateway sends `USER_CONNECTIONS_UPDATE`), obtains a
 session-only bearer through Discord's unofficial connection access-token endpoint, and reads
 Spotify's [`GET /v1/me/player`](https://developer.spotify.com/documentation/web-api/reference/get-information-about-the-users-current-playback).
 The token route and outgoing activity fields follow
@@ -2124,7 +2153,9 @@ remain live-unverified. No local Spotify IPC, playback control or extra Spotify 
 Paused, private, local-file, ad, episode, unavailable or failed playback clears the activity;
 Invisible stops polling and clears publication. Spotify shares the existing rate-limited Gateway
 sender alongside games/custom status. The local profile previews Spotify when no game is active.
-Unlinking or disabling Spotify activity is detected on the next poll; service cooldowns apply.
+Unlinking or disabling Spotify activity is noticed with the Gateway event, or within 10 minutes
+without it; service cooldowns apply. That Discord sends the event for this preference is
+live-unverified. A refused token is asked for again after five minutes.
 Track-end polls retain the previous activity while awaiting the next response, with a
 10–30 second request timeout instead of cancelling immediately at the old track deadline.
 The offline debug command is `cargo run --locked -p leech --features demo -- --demo --demo-check-spotify`.

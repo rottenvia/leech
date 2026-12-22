@@ -95,11 +95,17 @@ impl Gateway {
 	}
 
 	async fn establish(&self) {
+		self.identified().await;
+	}
+
+	/// A fresh session at the original address, taken through READY.
+	async fn identified(&self) -> WebSocketStream<TcpStream> {
 		let mut socket = self.socket(false, Some(2)).await;
 		let mut ready = ready(41, "synthetic-recovery-session");
 		ready["d"]["resume_gateway_url"] = json!("wss://gateway-resume.discord.gg/");
 		send(&mut socket, ready).await;
 		acknowledge(&mut socket, 41).await;
+		socket
 	}
 
 	async fn stop(&self, mut socket: WebSocketStream<TcpStream>) {
@@ -199,6 +205,65 @@ async fn invalid_session_before_hello_identifies_at_original_gateway() {
 			let next = gateway.socket(false, Some(2)).await;
 			drop(socket);
 			gateway.stop(next).await;
+		})
+		.await;
+}
+
+/// A dispatch or opcode this client cannot read costs that one event, not the session.
+#[tokio::test]
+async fn unreadable_traffic_after_ready_is_skipped() {
+	let gateway = Gateway::new().await;
+	gateway
+		.run(async {
+			let mut socket = gateway.identified().await;
+			for (sequence, packet) in [
+				json!({"op":0,"t":"MESSAGE_CREATE","d":{"id":"1","content":["private words"]}}),
+				json!({"op":0,"t":"VOICE_STATE_UPDATE","d":{"user_id":false}}),
+				json!({"op":0,"t":"MESSAGE_DELETE_BULK","d":{"channel_id":"1","ids":vec!["1"; 101]}}),
+				json!({"op":0,"t":"GUILD_EMOJIS_UPDATE","d":{}}),
+				json!({"op":99,"d":{}}),
+			]
+			.into_iter()
+			.enumerate()
+			{
+				let mut packet = packet;
+				let sequence = 42 + sequence as u64;
+				packet["s"] = json!(sequence);
+				send(&mut socket, packet).await;
+				acknowledge(&mut socket, sequence).await;
+			}
+			gateway.stop(socket).await;
+		})
+		.await;
+	let journal: Vec<String> = client_core::journal::recent()
+		.into_iter()
+		.map(|entry| entry.2)
+		.collect();
+	assert!(
+		journal
+			.iter()
+			.any(|line| line.starts_with("MESSAGE_CREATE not accepted: MessageDto ")),
+		"{journal:?}"
+	);
+	assert!(!journal.iter().any(|line| line.contains("private")));
+}
+
+/// Servers, channels and permissions must not stay wrong: those start a fresh session, never a
+/// resume past the unread event. A parser that refuses every time is skipped in the end.
+#[tokio::test]
+async fn unreadable_server_state_is_read_again_within_a_budget() {
+	let gateway = Gateway::new().await;
+	gateway
+		.run(async {
+			let unreadable = || json!({"op":0,"t":"GUILD_ROLE_UPDATE","s":42,"d":{}});
+			let mut socket = gateway.identified().await;
+			for _ in 0..Resyncs::LIMIT {
+				send(&mut socket, unreadable()).await;
+				socket = gateway.identified().await;
+			}
+			send(&mut socket, unreadable()).await;
+			acknowledge(&mut socket, 42).await;
+			gateway.stop(socket).await;
 		})
 		.await;
 }

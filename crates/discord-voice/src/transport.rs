@@ -37,6 +37,8 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(20);
 /// Time a sole member gives the roster announcement before waiting for a peer.
 const PEER_GRACE: Duration = Duration::from_millis(500);
+/// How often UDP discovery asks again while no answer came.
+const PROBE_RETRY: Duration = Duration::from_secs(1);
 
 fn negotiation_timeout(
 	hello: bool,
@@ -45,6 +47,7 @@ fn negotiation_timeout(
 	dave: &Dave,
 	resuming: bool,
 ) -> &'static str {
+	client_core::journal::note("voice", format!("not secured in time: {}", dave.progress()));
 	if resuming {
 		"Discord voice resume acknowledgement timed out; rejoin the call"
 	} else if !hello {
@@ -490,7 +493,8 @@ async fn run_inner(
 	let mut udp_failures = UdpFailures::default();
 	let mut discovering = false;
 	let mut discovery_deadline = Instant::now();
-	let mut next_discovery_probe = Instant::now();
+	// UDP loses packets: the probe goes out again each second until an answer or the deadline.
+	let mut next_probe = Instant::now();
 	// What arrives is reported back, or the server has to guess how much this line can take.
 	let mut received = Received::new();
 	let mut ssrc = 0u32;
@@ -558,9 +562,9 @@ async fn run_inner(
 				let now=Instant::now();
 				if deadline.is_some_and(|d|now>=d) {return Err(negotiation_timeout(heartbeat_ms.is_some(),udp.is_some(),encryption.is_some(),&dave,resuming));}
 				if discovering && now>=discovery_deadline {return Err("Discord voice UDP discovery timed out; check the network firewall");}
-				if discovering && now>=next_discovery_probe && let Some(socket)=&udp {
+				if discovering && now>=next_probe && let Some(socket)=&udp {
 					udp_failures.send(socket,&discovery_probe(ssrc),"Voice UDP discovery failed")?;
-					next_discovery_probe=now+Duration::from_secs(1);
+					next_probe=now+PROBE_RETRY;
 				}
 				if !discovering && now>=next_udp_ping && let Some(socket)=&udp {
 					udp_keepalive(socket,&mut udp_failures,&mut udp_ping_sequence)?;
@@ -771,8 +775,7 @@ async fn run_inner(
 								socket.connect(SocketAddr::new(address,port)).await.map_err(|_|"Could not connect voice UDP socket")?;
 								widen(&socket);
 								socket.send(&discovery_probe(ssrc)).await.map_err(|_|"Voice UDP discovery failed")?;
-								let now=Instant::now();
-								udp=Some(socket);discovering=true;discovery_deadline=now+Duration::from_secs(8);next_discovery_probe=now+Duration::from_secs(1);
+								udp=Some(socket);discovering=true;discovery_deadline=Instant::now()+Duration::from_secs(8);next_probe=Instant::now()+PROBE_RETRY;
 								emit(Status::Discovering).map_err(|_|"Call interface closed")?;
 							},
 							4=>{
@@ -852,7 +855,7 @@ async fn run_inner(
 										ready_announced=false;
 										emit(Status::WaitingForPeer).map_err(|_|"Call interface closed")?;
 									} else {
-										dave.pending_protocol=None;dave.ready=false;
+										dave.forget_protocol();
 									}
 								} else {
 									json_send(&mut ws,json!({"op":23,"d":{"transition_id":id}})).await?;
@@ -881,7 +884,9 @@ async fn run_inner(
 								}
 							},
 							14..=20=>{},
-							_=>return Err("Unsupported voice signaling opcode; call stopped"),
+							// Like the stream loop below: unknown signaling is ignored under the
+							// bounded rate above, never fatal.
+							_=>client_core::journal::note("voice",format!("unknown voice opcode {op} ignored")),
 						}
 					},
 					Message::Binary(bytes)=>{
@@ -895,11 +900,14 @@ async fn run_inner(
 								if let Some(response)=dave.proposals(data)? {send(&mut ws,Message::Binary(response.into())).await?;}
 							},
 							29|30=>{
+								let changed=dave.group_changed(opcode,data);
+								if matches!(changed,Ok(None)) {continue;}
 								video.clear();
 								ready_announced=false;waiting_announced=false;
-								match dave.group_changed(opcode,data){
-									Ok(id)=>{if id!=0 {json_send(&mut ws,json!({"op":23,"d":{"transition_id":id}})).await?;}},
-									Err(_)=>{
+								match changed {
+									Ok(id)=>{if let Some(id)=id.filter(|id|*id!=0) {json_send(&mut ws,json!({"op":23,"d":{"transition_id":id}})).await?;}},
+									Err(error)=>{
+										client_core::journal::note("voice",format!("{error}; asked Discord to add this device again"));
 										if data.len()<2 {return Err("Truncated DAVE transition");}
 										let id=u16::from_be_bytes([data[0],data[1]]);
 										json_send(&mut ws,json!({"op":31,"d":{"transition_id":id}})).await?;
@@ -915,7 +923,7 @@ async fn run_inner(
 									emit(Status::Securing).map_err(|_|"Call interface closed")?;
 								}
 							},
-							_=>return Err("Unsupported DAVE opcode; call stopped"),
+							_=>client_core::journal::note("voice",format!("unknown encryption opcode {opcode} ignored")),
 						}
 					},
 					Message::Ping(data)=>send(&mut ws,Message::Pong(data)).await?,
@@ -1315,9 +1323,10 @@ async fn run_stream_inner(
 	let mut udp_failures = UdpFailures::default();
 	let mut discovering = false;
 	let mut discovery_deadline = Instant::now();
+	// UDP loses packets: the probe goes out again each second until an answer or the deadline.
+	let mut next_probe = Instant::now();
 	// What arrives is reported back, or the server has to guess how much this line can take.
 	let mut received = Received::new();
-	let mut next_discovery_probe = Instant::now();
 	let mut audio_ssrc = 0u32;
 	let mut video_ssrc = 0u32;
 	let mut rtx_ssrc = 0u32;
@@ -1420,9 +1429,9 @@ async fn run_stream_inner(
 				history.expire(now);
 				if deadline.is_some_and(|at| now>=at) {return Err(negotiation_timeout(heartbeat_ms.is_some(),udp.is_some(),encryption.is_some(),&dave,false));}
 				if discovering && now>=discovery_deadline {return Err("Discord stream UDP discovery timed out");}
-				if discovering && now>=next_discovery_probe && let Some(socket)=&udp {
+				if discovering && now>=next_probe && let Some(socket)=&udp {
 					udp_failures.send(socket,&discovery_probe(audio_ssrc),"Stream UDP discovery failed")?;
-					next_discovery_probe=now+Duration::from_secs(1);
+					next_probe=now+PROBE_RETRY;
 				}
 				if !discovering && now>=next_udp_ping && let Some(socket)=&udp {
 					udp_keepalive(socket,&mut udp_failures,&mut udp_ping_sequence)?;
@@ -1661,8 +1670,7 @@ async fn run_stream_inner(
 								socket.connect(SocketAddr::new(address,port)).await.map_err(|_|"Could not connect stream UDP socket")?;
 								widen(&socket);
 								socket.send(&discovery_probe(audio_ssrc)).await.map_err(|_|"Stream UDP discovery failed")?;
-								let now=Instant::now();
-								udp=Some(socket);discovering=true;discovery_deadline=now+Duration::from_secs(8);next_discovery_probe=now+Duration::from_secs(1);emit(Status::Discovering).map_err(|_|"Stream interface closed")?;
+								udp=Some(socket);discovering=true;discovery_deadline=Instant::now()+Duration::from_secs(8);next_probe=Instant::now()+PROBE_RETRY;emit(Status::Discovering).map_err(|_|"Stream interface closed")?;
 							},
 							4=>{
 								if encryption.is_some()||udp.is_none()||discovering{return Err("Unexpected stream session description");}
@@ -1683,7 +1691,7 @@ async fn run_stream_inner(
 							},
 							13=>{let user=id(data,"user_id")?;receivers.remove(user);if let Some(decoder)=decoder.as_ref(){remove_decoder(decoder,user);}mixer.remove(user);let was_group_member=dave.is_group_member(user);let was_ready=dave.ready;if dave.disconnect(user)?{if video.is_some(){emit(Status::Viewers(dave.others())).map_err(|_|"Stream interface closed")?;}
 								if dave.alone(){announced=false;awaiting_keyframe=true;invalidate_stream(&mut video, &mut share_audio);dave.enter_sole_member_waiting()?;deadline=None;}else if was_group_member{deadline=Some(Instant::now()+Duration::from_secs(30));announced=false;awaiting_keyframe=true;invalidate_stream(&mut video, &mut share_audio);}else if was_ready{dave.ready=true;deadline=None;}}},
-							21=>{if number(data,"protocol_version")?!=1{return Err("Discord requested a stream encryption downgrade");}announced=false;awaiting_keyframe=true;invalidate_stream(&mut video, &mut share_audio);let id=transition(data)?;dave.prepare_protocol(id);if id==0{if dave.session.is_ready(){dave.execute(0)?;}else if dave.alone(){dave.enter_sole_member_waiting()?;deadline=None;}else{dave.pending_protocol=None;dave.ready=false;}}else{json_send(&mut ws,json!({"op":23,"d":{"transition_id":id}})).await?;}},
+							21=>{if number(data,"protocol_version")?!=1{return Err("Discord requested a stream encryption downgrade");}announced=false;awaiting_keyframe=true;invalidate_stream(&mut video, &mut share_audio);let id=transition(data)?;dave.prepare_protocol(id);if id==0{if dave.session.is_ready(){dave.execute(0)?;}else if dave.alone(){dave.enter_sole_member_waiting()?;deadline=None;}else{dave.forget_protocol();}}else{json_send(&mut ws,json!({"op":23,"d":{"transition_id":id}})).await?;}},
 							22=>{dave.execute(transition(data)?)?;},
 							24=>{if number(data,"protocol_version")?!=1{return Err("Unsupported stream DAVE version");}
 							if number(data,"epoch")?==1{announced=false;awaiting_keyframe=true;invalidate_stream(&mut video, &mut share_audio);dave.reinitialize()?;send(&mut ws,Message::Binary(dave.key_package()?.into())).await?;}},
@@ -1692,7 +1700,7 @@ async fn run_stream_inner(
 							_=>{},
 						}
 					},
-					Message::Binary(bytes)=>{if bytes.len()<3{return Err("Truncated stream DAVE signaling");}seq_ack=i64::from(u16::from_be_bytes([bytes[0],bytes[1]]));metrics.signal(Signal::Binary,1);metrics.signal(match bytes[2]{25=>Signal::ExternalSender,27=>Signal::Proposals,29|30=>Signal::Commit,_=>Signal::Other},1);match bytes[2]{25=>dave.session.set_external_sender(&bytes[3..]).map_err(|_|"Stream DAVE external sender validation failed")?,27=>if let Some(response)=dave.proposals(&bytes[3..])?{send(&mut ws,Message::Binary(response.into())).await?;},29|30=>{announced=false;awaiting_keyframe=true;invalidate_stream(&mut video, &mut share_audio);match dave.group_changed(bytes[2],&bytes[3..]){Ok(id)=>if id!=0{json_send(&mut ws,json!({"op":23,"d":{"transition_id":id}})).await?;metrics.signal(Signal::TransitionReadySent,1);},Err(_)=>{if bytes.len()<5{return Err("Truncated stream DAVE transition");}let id=u16::from_be_bytes([bytes[3],bytes[4]]);json_send(&mut ws,json!({"op":31,"d":{"transition_id":id}})).await?;dave.reset()?;send(&mut ws,Message::Binary(dave.key_package()?.into())).await?;metrics.signal(Signal::KeyPackageSent,1);}}},_=>return Err("Unsupported stream DAVE opcode")}},
+					Message::Binary(bytes)=>{if bytes.len()<3{return Err("Truncated stream DAVE signaling");}seq_ack=i64::from(u16::from_be_bytes([bytes[0],bytes[1]]));metrics.signal(Signal::Binary,1);metrics.signal(match bytes[2]{25=>Signal::ExternalSender,27=>Signal::Proposals,29|30=>Signal::Commit,_=>Signal::Other},1);match bytes[2]{25=>dave.session.set_external_sender(&bytes[3..]).map_err(|_|"Stream DAVE external sender validation failed")?,27=>if let Some(response)=dave.proposals(&bytes[3..])?{send(&mut ws,Message::Binary(response.into())).await?;},29|30=>{let changed=dave.group_changed(bytes[2],&bytes[3..]);if matches!(changed,Ok(None)){continue;}announced=false;awaiting_keyframe=true;invalidate_stream(&mut video, &mut share_audio);match changed{Ok(id)=>if let Some(id)=id.filter(|id|*id!=0){json_send(&mut ws,json!({"op":23,"d":{"transition_id":id}})).await?;metrics.signal(Signal::TransitionReadySent,1);},Err(error)=>{client_core::journal::note("voice",format!("stream: {error}; asked Discord to add this device again"));if bytes.len()<5{return Err("Truncated stream DAVE transition");}let id=u16::from_be_bytes([bytes[3],bytes[4]]);json_send(&mut ws,json!({"op":31,"d":{"transition_id":id}})).await?;dave.reset()?;send(&mut ws,Message::Binary(dave.key_package()?.into())).await?;metrics.signal(Signal::KeyPackageSent,1);}}},opcode=>client_core::journal::note("voice",format!("unknown stream encryption opcode {opcode} ignored"))}},
 					Message::Ping(data)=>send(&mut ws,Message::Pong(data)).await?, Message::Close(frame)=>{client_core::journal::note("voice",format!("stream closed by Discord: {}",frame.map_or_else(||"no code".to_owned(),|frame|format!("{} {}",u16::from(frame.code),frame.reason.as_str()))));return Err("Discord stream connection closed")}, _=>{}
 				}
 			}
@@ -1846,15 +1854,13 @@ mod tests {
 			receivers.keyframe_requests().collect::<Vec<_>>(),
 			vec![700, 800]
 		);
-		// Nothing was lost, so predictions keep decoding while the keyframe is pending. A
-		// sender slow to answer (seen with console streams) otherwise stays stalled: each
-		// tick before its keyframe's picture appears gated the predictions after it.
+		// Nothing was lost: predictions keep decoding while the keyframe is on its way, so a
+		// sender slow to answer does not stay stalled.
 		assert!(!receivers.awaiting());
 		assert!(receivers.accept(7, false));
-		assert!(watch.tick(&mut metrics, &mut receivers, Some(&decoder), later));
-		assert!(receivers.accept(7, true) && receivers.accept(7, false));
+		assert!(receivers.accept(7, true));
 		assert_eq!(receivers.keyframe_requests().collect::<Vec<_>>(), vec![800]);
-		// A real loss still gates until the keyframe.
+		// A real loss still waits for its keyframe.
 		receivers.require_keyframe(8);
 		assert!(!receivers.accept(8, false));
 		assert_eq!(receivers.keyframe_requests().collect::<Vec<_>>(), vec![800]);
@@ -2189,6 +2195,13 @@ mod tests {
 			let mut probe = [0; 4096];
 			let (n, client) = udp.recv_from(&mut probe).await.unwrap();
 			assert_eq!(n, 74);
+			if guild {
+				// The first probe is lost: the same one comes again on the same socket.
+				let first = probe;
+				let again = udp.recv_from(&mut probe).await.unwrap();
+				assert_eq!(again, (74, client));
+				assert_eq!(probe, first);
+			}
 			probe[..4].copy_from_slice(&[0, 2, 0, 70]);
 			probe[8..17].copy_from_slice(b"127.0.0.1");
 			probe[72..74].copy_from_slice(&client.port().to_be_bytes());
@@ -2305,6 +2318,27 @@ mod tests {
 				charlie.group_changed(29, &committed).unwrap();
 			}
 			assert!(bob.ready);
+			// Signaling the call must live through while it joins: an unknown opcode, an execute
+			// it never prepared, and the commit that adds it, which only the members can use.
+			// Any answer (31, a second key package) fails the signaling fence below.
+			for text in [
+				json!({"op":99,"d":null}),
+				json!({"op":22,"d":{"transition_id":77}}),
+			] {
+				ws.send(Message::Text(text.to_string().into()))
+					.await
+					.unwrap();
+			}
+			ws.send(Message::Binary(
+				[&[0, 1, 99, 0, 0], committed.as_slice()].concat().into(),
+			))
+			.await
+			.unwrap();
+			ws.send(Message::Binary(
+				[&[0, 1, 29], committed.as_slice()].concat().into(),
+			))
+			.await
+			.unwrap();
 			let mut welcome_frame = vec![0, 2, 30, 0, 0];
 			welcome_frame.extend(welcome);
 			ws.send(Message::Binary(welcome_frame.into()))

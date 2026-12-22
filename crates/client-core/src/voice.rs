@@ -117,7 +117,12 @@ pub struct RosterEntry {
 }
 impl RosterEntry {
 	pub fn bytes(&self) -> usize {
-		size_of::<Self>() + self.member.as_ref().map_or(0, Member::bytes)
+		// The member is stored inline, so only its heap counts beyond `Self`.
+		size_of::<Self>()
+			+ self
+				.member
+				.as_ref()
+				.map_or(0, |member| member.bytes() - size_of::<Member>())
 	}
 }
 
@@ -977,9 +982,7 @@ impl ClientState {
 					if guild.is_some_and(|guild| entry.guild != guild) {
 						continue;
 					}
-					if !self.update_roster(entry) {
-						break;
-					}
+					self.update_roster(entry);
 				}
 				self.drop_stale_preview();
 				self.refresh_voice_participants();
@@ -1236,34 +1239,33 @@ impl ClientState {
 		self.pump(now);
 	}
 
-	fn update_roster(&mut self, entry: RosterEntry) -> bool {
+	/// Past its bounds the roster drops rows, never the call: it only shows who is where.
+	fn update_roster(&mut self, entry: RosterEntry) {
 		if !self.can_view(entry.channel)
 			|| !self
 				.channels
 				.iter()
 				.any(|c| c.id == entry.channel && c.guild == Some(entry.guild) && c.kind == 2)
 		{
-			return true;
+			return;
 		}
 		self.voice
 			.roster
 			.retain(|r| r.guild != entry.guild || r.participant.user != entry.participant.user);
-		if self.voice.roster.len() >= MAX_ROSTER
-			|| self
-				.voice
-				.roster
-				.iter()
-				.map(RosterEntry::bytes)
-				.sum::<usize>()
-				+ entry.bytes()
-				> MAX_ROSTER_BYTES
-		{
-			self.disconnect_voice("Voice roster exceeds safe capacity; reconnect to refresh");
-			self.status = "Voice roster exceeds safe capacity; reconnect to refresh";
-			return false;
+		let roster = &mut self.voice.roster;
+		let mut bytes = roster.iter().map(RosterEntry::bytes).sum::<usize>() + entry.bytes();
+		let own = self.voice.active.as_ref().map(|call| call.channel);
+		while roster.len() >= MAX_ROSTER || bytes > MAX_ROSTER_BYTES {
+			// People in the own call make room by dropping someone in another channel.
+			let other = (Some(entry.channel) == own)
+				.then(|| roster.iter().position(|r| Some(r.channel) != own))
+				.flatten();
+			let Some(other) = other else {
+				return;
+			};
+			bytes -= roster.remove(other).bytes();
 		}
-		self.voice.roster.push(entry);
-		true
+		roster.push(entry);
 	}
 	pub(crate) fn refresh_voice_participants(&mut self) {
 		let owner = self.owner();

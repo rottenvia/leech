@@ -525,9 +525,9 @@ pub(crate) struct Receivers {
 	rtx: Vec<(u32, u32)>,
 	/// Users whose decoder lost a reference picture; only a keyframe restarts their video.
 	awaiting_keyframe: Vec<u64>,
-	/// Users asked for a keyframe only because their video stalled. Nothing was lost, so
-	/// their predictions keep decoding: gating them would discard every picture after the
-	/// keyframe that should end the stall, and keep the stall alive.
+	/// Users asked for a keyframe only because their video stalled. Nothing was lost, so their
+	/// predictions keep decoding: dropping them would throw away every picture after the
+	/// keyframe that should end the stall, and so keep it going.
 	refresh: Vec<u64>,
 	/// Depacketizer outcomes since the last `take_stats`, for diagnostics.
 	stats: ReceiveStats,
@@ -652,9 +652,9 @@ impl Receivers {
 	pub fn has_sources(&self) -> bool {
 		!self.sources.is_empty()
 	}
-	/// Ask every announced sender for a keyframe without gating predictions. For a stall
-	/// that no loss explains: the reference chain is intact, so pictures may resume either
-	/// way, and a slow keyframe answer must not discard the predictions that follow it.
+	/// Ask every announced sender for a keyframe. Used when video stops without the
+	/// depacketizer seeing loss, which no per-picture signal would ever reveal. Pictures that
+	/// come without one still decode: no reference was lost.
 	pub fn request_all_keyframes(&mut self) {
 		for (_, user, _) in &self.sources {
 			if !self.refresh.contains(user) {

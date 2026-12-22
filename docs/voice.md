@@ -209,7 +209,7 @@ Until actual two-way official-client audio and the relevant encryption/teardown 
 
 Select an existing server voice channel to inspect its roster, then explicitly Join. Browsing alone never opens media devices. Participant rows show names/avatars and separate mute/deafen states; the connected channel shows elapsed local connection time. Mute/deafen, audio settings and Leave remain available while reading other channels. Server-enforced mute/deafen cannot be overridden locally. To switch rooms, select the next room and Join, then confirm **Switch call**. The current call closes immediately and the new one joins right after it, without waiting for Discord's departure acknowledgment. Cancelling keeps the current call. A pending choice is dropped on disconnect, account change or lost target access. A rejected/full/inaccessible room fails visibly after the bounded allocation deadline.
 
-An authenticated empty room displays “Connected · waiting for others”; audio devices open for local microphone detection, respecting mute, deafen, push-to-talk and SPEAK permission. Captured audio is consumed locally while alone; transmission waits until another participant joins and DAVE is secured. The client does not transmit unencrypted microphone audio to make an empty room appear connected. A voice server move, a changed session or a fresh main Gateway session reconnects the call; see Call lifecycle. The roster is session-only, bounded to 4,096 entries and 1 MiB, and is cleared on fresh login/resync and relevant access invalidation; during a resumable disconnect it is labeled last-known until missed events replay. Missing user details use a fallback identity rather than fetching a whole guild directory.
+An authenticated empty room displays “Connected · waiting for others”; audio devices open for local microphone detection, respecting mute, deafen, push-to-talk and SPEAK permission. Captured audio is consumed locally while alone; transmission waits until another participant joins and DAVE is secured. The client does not transmit unencrypted microphone audio to make an empty room appear connected. A voice server move, a changed session or a fresh main Gateway session reconnects the call; see Call lifecycle. The roster is session-only, bounded to 4,096 entries and 1 MiB (rows past that are left out, the current call's channel last; the session and the call go on), and is cleared on fresh login/resync and relevant access invalidation; during a resumable disconnect it is labeled last-known until missed events replay. Missing user details use a fallback identity rather than fetching a whole guild directory.
 
 Hovering a participant marked LIVE opens a compact still preview when Discord supplies one.
 **Watch Stream** joins that voice channel when no call is active, then starts the existing
@@ -503,6 +503,20 @@ not established; these changes cover the states that previously recovered only o
   30 s deadline is armed if none is. A transition that never completes then ends the voice
   connection, and the call controller reconnects with fresh credentials (backing off 1, 2
   and 4 s), instead of staying silent until a manual rejoin.
+- **Encryption messages that do not fit:** Discord can execute a transition this device did
+  not prepare (its own "invalid commit" answer already dropped it), prepare a second one
+  before the first executes, or repeat an id. Up to eight prepared ids are kept; an unknown or
+  already executed one is noted in the journal and ignored, and executing the newest drops the
+  older ones. A group change announced to the members before this device has been let in is
+  ignored too: answering it threw away the key package its own welcome was made for. Three
+  encryption restarts are allowed per minute, not per call. Nothing is sent or played outside
+  the encryption the group agreed on, and a downgrade to version 0 stays refused. An unknown
+  voice opcode is noted and ignored. Checked with a real MLS group and the loopback voice
+  server; which of these sequences ended the reported calls is inferred, not seen live.
+- **UDP discovery:** the probe is repeated every second until the answer, within the same
+  eight-second deadline, for calls and streams.
+- **Pictures after a stall:** a stream or camera picture that already decodes is no longer
+  held back when the receive loop falls behind; only a keyframe is asked for.
 - Each microphone reopen writes one fixed journal line (`reopening the microphone:
   stall | device changed | device error | digital silence`), at most once a minute per
   reason, with no device names or audio.
