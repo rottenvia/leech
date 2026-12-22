@@ -59,6 +59,7 @@ mod splash;
 mod spotify;
 mod startup;
 mod sticker_upload;
+mod stream_ask;
 mod toggle_setting;
 mod tray_window;
 mod updater;
@@ -1063,6 +1064,7 @@ struct Desktop {
 	/// Stream to yourself: captures and decoders behind the windows only this device shows.
 	self_views: self_view::SelfViews,
 	remote: remote::Remote,
+	stream_ask: stream_ask::StreamAsk,
 	/// Keeps the overlays over the desktop above games, while there are any.
 	overlay_keeper: Option<platform::overlay_keeper::Keeper>,
 	/// The journal already says that this share's game may hide them.
@@ -2508,6 +2510,7 @@ impl Desktop {
 			video: video::Video::default(),
 			self_views: self_view::SelfViews::default(),
 			remote: remote::Remote::default(),
+			stream_ask: stream_ask::StreamAsk::default(),
 			overlay_keeper: None,
 			exclusive_noted: false,
 			_demo_textures: demo_textures,
@@ -6799,11 +6802,14 @@ impl Desktop {
 	}
 	/// Keeps what is up over the desktop above everything, games that went fullscreen since
 	/// included, and tells a streamer by sound who comes and goes where nothing can show it.
-	fn keep_overlays(&mut self, viewers: bool) {
+	fn keep_overlays(&mut self, viewers: bool, ask: bool) {
 		let sharing = self.messaging.screen.live && self.messaging.screen.show_viewers;
 		let mut above = Vec::new();
 		if viewers || sharing {
 			above.extend(ui::overlay::PRIVATE);
+		}
+		if ask {
+			above.push(ui::overlay::STREAM_REQUEST);
 		}
 		if self.messaging.remote.shows_windows() {
 			above.push(ui::overlay::REQUEST);
@@ -6870,14 +6876,15 @@ impl Desktop {
 			_ => None,
 		}
 	}
-	/// Windows of Leech's own over the desktop: the remote control request, the other screen
-	/// growing to fullscreen and who watches the stream.
+	/// Windows of Leech's own over the desktop: the remote control request, the one to share
+	/// this screen, the other screen growing to fullscreen and who watches the stream.
 	fn place_overlays(&mut self, ctx: &egui::Context) {
 		let remote = self.messaging.remote.active() || self.messaging.remote.shows_windows();
 		let viewers =
 			self.messaging.screen.show_viewers && self.messaging.stream_viewers.shows_windows();
-		self.keep_overlays(viewers);
-		if !remote && !viewers {
+		let ask = self.messaging.stream_ask.shows_windows();
+		self.keep_overlays(viewers, ask);
+		if !remote && !viewers && !ask {
 			return;
 		}
 		let current = self.window.current_monitor();
@@ -6910,6 +6917,9 @@ impl Desktop {
 			platform::overlay_window::prepare(ui::overlay::OPENING, place, false, false);
 			platform::overlay_window::prepare(ui::overlay::REQUEST, None, false, false);
 		}
+		if ask {
+			platform::overlay_window::prepare(ui::overlay::STREAM_REQUEST, None, false, false);
+		}
 		if viewers {
 			for title in ui::overlay::PRIVATE {
 				// The offline preview's show up in its screenshots.
@@ -6918,7 +6928,7 @@ impl Desktop {
 		}
 		// They show while Leech is minimized or in the tray, where nothing is drawn otherwise.
 		if (self.tray_window.hidden || self.window.is_minimized() == Some(true))
-			&& (viewers || self.messaging.remote.shows_windows())
+			&& (viewers || ask || self.messaging.remote.shows_windows())
 		{
 			ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
 		}
@@ -7300,7 +7310,13 @@ impl eframe::App for Desktop {
 		for command in remote.commands {
 			self.command(command);
 		}
-		if remote.focus {
+		let ask = self
+			.stream_ask
+			.poll(&mut self.messaging, &mut self.state, ctx);
+		for command in ask.commands {
+			self.command(command);
+		}
+		if remote.focus || ask.focus {
 			self.tray_window.show(ctx);
 		}
 		self.place_overlays(ctx);
@@ -7391,6 +7407,7 @@ impl eframe::App for Desktop {
 			self.messaging.show_voice_pip(&ctx, &mut self.state);
 			self.messaging.self_views.show(&ctx);
 			self.messaging.show_remote(&ctx, &self.state);
+			self.messaging.show_stream_ask(&ctx, &self.state);
 			self.messaging.show_stream_viewers(&ctx, &self.state);
 			self.stream_place(&ctx);
 			return;
@@ -7785,6 +7802,7 @@ impl eframe::App for Desktop {
 			self.messaging.stream_shown = None;
 			let mut commands = self.messaging.show(ui, &mut self.state);
 			self.messaging.show_remote(&ctx, &self.state);
+			self.messaging.show_stream_ask(&ctx, &self.state);
 			self.messaging.show_stream_viewers(&ctx, &self.state);
 			self.stream_place(&ctx);
 			self.extensions.cancel_stale_message_events(&self.state);

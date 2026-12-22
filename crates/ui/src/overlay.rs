@@ -68,6 +68,8 @@ pub(crate) fn window<R>(
 pub const OPENING: &str = crate::remote::OPENING_TITLE;
 /// Someone asks for remote control. Unlike the others it takes clicks, but not the keyboard.
 pub const REQUEST: &str = crate::remote::REQUEST_TITLE;
+/// Someone asks this PC to share its screen, the same way.
+pub const STREAM_REQUEST: &str = crate::stream_ask::REQUEST_TITLE;
 /// Overlays only this PC's own screen shows: they tell a streamer about the stream and must not
 /// end up in it.
 pub const PRIVATE: [&str; 2] = [FACES, crate::stream_viewers::NEWS_TITLE];

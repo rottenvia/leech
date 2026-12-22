@@ -4392,9 +4392,9 @@ impl MessagingUi {
 			label,
 			if enabled {
 				self.screen.capture_status.unwrap_or(if self.screen.busy {
-					"Stop sharing · right-click to show something only you see"
+					"Stop sharing · right-click for more"
 				} else if self.screen.status.is_empty() {
-					label
+					"Share your screen · right-click to ask for theirs"
 				} else {
 					self.screen.status
 				})
@@ -4451,9 +4451,8 @@ impl MessagingUi {
 		}
 		if response.clicked() {
 			self.screen.launch(state);
-		} else if response.secondary_clicked() {
-			self.screen.launch_local(state);
 		}
+		self.share_menu(&response, state);
 	}
 
 	/// How much of the LIVE badge shows for `entry` (0 to 1). This device's own share shows it
@@ -5459,7 +5458,6 @@ impl MessagingUi {
 					&& state.can_stream(channel_id));
 				let mut camera_clicked = false;
 				let mut share_clicked = false;
-				let mut share_local = false;
 				ui.horizontal(|ui| {
 					ui.spacing_mut().item_spacing.x = 8.0;
 					// Two equal halves. Camera and its settings chevron form one split cell
@@ -5528,24 +5526,22 @@ impl MessagingUi {
 							if let Some(status) = self.screen.capture_status {
 								status
 							} else if self.screen.busy {
-								"Stop sharing · right-click to show something only you see"
+								"Stop sharing · right-click for more"
 							} else {
-								"Share a screen or window"
+								"Share a screen or window · right-click for more"
 							}
 						} else {
 							"Screen sharing requires a connected call and video permission on a supported desktop."
 						},
 					);
 					share_clicked = share.clicked();
-					share_local = share.secondary_clicked();
+					self.share_menu(&share, state);
 				});
 				if camera_clicked && state.set_call_camera(!camera) {
 					self.voice_camera_status = "";
 				}
 				if share_clicked {
 					self.screen.launch(state);
-				} else if share_local {
-					self.screen.launch_local(state);
 				}
 			});
 		if connected && ui.is_rect_visible(ui.max_rect()) {

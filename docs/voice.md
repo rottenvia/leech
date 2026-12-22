@@ -960,6 +960,21 @@ previews it, `--demo-viewers=one`, `=many`, `=hold`, `=hidden` and `=away` one s
 `--demo-backdrop=dark` or `=bright` paints something behind it; add `--demo-offscreen` to keep the
 preview out of sight. Not verified in a live stream yet.
 
+## Asking for a stream — December 22, 2026
+
+Right-click **Share your screen** in a call: **Ask to stream** asks the other person at once, or
+lists who could be asked when there are more; people who share already are left out. **Stream to
+yourself** is there too. The one asked gets the same notification as for remote control, for 15
+seconds, saying who asks; the × declines. A click brings Leech forward with the share picker open,
+and nothing is shared before they choose something there. Whoever asked sees that it waits, was
+declined, not answered or that they are choosing, and is taken to the stream when it starts.
+
+The requests are silent direct messages like remote control's (`client_core::remote`, words `show`,
+`showyes` and `showno`), taken only from people in the same call. Leech before this version hides
+them and does nothing, so the request ends as not answered. A person who declined is not asked
+again by the same sender for 30 seconds. `--demo --demo-voice --demo-ask=menu`, `=who`, `=waiting`,
+`=choosing` and `=incoming` preview it. Not verified between two live accounts yet.
+
 ## Screen sharing
 
 In a connected call, select **Share your screen**, choose a display/window, 480p, 720p or 1080p, 15/30/60 fps, cursor visibility and optional **Share system audio**, then select **Share screen**. The screen button changes to **Stop sharing** while starting/sharing; it also remains available in the compact call controls. Call microphone controls remain independent. All presets are selectable without Nitro, but Discord acceptance and sustained frame rate are not guaranteed.
