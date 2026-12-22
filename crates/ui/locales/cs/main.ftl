@@ -4200,8 +4200,6 @@ voice-microphone-preview-controls-hear-yourself-through-your-selected-speakers-u
 # Context: microphone_preview_controls
 voice-microphone-preview-controls-input-level = Vstupní úroveň
 # Context: microphone_preview_controls
-voice-microphone-preview-controls-leave-the-call-to-test-your-microphone-locally = Nechte hovor a otestujte svůj mikrofon lokálně.
-# Context: microphone_preview_controls
 voice-microphone-preview-controls-microphone-test = Test mikrofonu
 # Context: microphone_preview_controls
 voice-microphone-preview-controls-start-testing = Začněte testovat

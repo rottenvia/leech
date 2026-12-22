@@ -61,6 +61,21 @@ The component archives omit a root license file; their VCS metadata points to
 [the shared workspace](https://github.com/dignifiedquire/sonora/tree/a024d6ef8351add55be5e8b1d6cc35f555787660).
 SHA-256: `d130affc26760004865ad4fb009f8daf7f6d4b1b738f01fb7623e99c1a275a4a`.
 
+## DeepFilterNet3 noise suppression — December 22, 2026
+
+`assets/voice/deepfilternet3.f16` (4,268,768 bytes, SHA-256
+`ad76b5c57e01af5fd2794ff0c8ec8e61cd4e84186bd8b732f9b46d6862a8453f`) holds the 2,134,384 weights of
+upstream's `models/DeepFilterNet3_onnx.tar.gz` at commit
+[`d375b2d`](https://github.com/Rikorose/DeepFilterNet/tree/d375b2d8309e0935d165700c91da9de862a99c31),
+rounded to half precision by `tools/generate-denoiser.py`. The three ONNX files were taken from
+the unpacked copy in the `deep-filter-rt` 0.2.0 crate, whose NOTICE names the same commit.
+Upstream's README licenses all its code and model weights under MIT or Apache-2.0.
+
+| File | Exact source | SHA-256 |
+|---|---|---|
+| deepfilternet-LICENSE-MIT.txt | [source](https://raw.githubusercontent.com/Rikorose/DeepFilterNet/d375b2d8309e0935d165700c91da9de862a99c31/LICENSE-MIT) | `24e6bb09c928af8d8e56268082f87413247ce36b39dd5d33add2f9893968065e` |
+| deepfilternet-LICENSE-APACHE.txt | [source](https://raw.githubusercontent.com/Rikorose/DeepFilterNet/d375b2d8309e0935d165700c91da9de862a99c31/LICENSE-APACHE) | `1eaee808c5fb6b4e895ba30425285a5cdc5dd25bba2cd230f264c2200c331aec` |
+
 ## RNNoise noise suppression — September 11, 2026
 
 Unmodified license and notice files from the pinned registry packages. The anymap3 COPYING notice offers a choice of licenses. Realfft 3.5.0 declares MIT, but its registry archive and pinned upstream tree (`d0d4eee0525fd27c96c8a046d6d107acd5ed84a6`) omit the license text; its complete redistribution notice remains part of the existing per-artifact release review.

@@ -378,7 +378,7 @@ summary. Remove the environment variables to disable diagnostics on the next lau
 
 Each voice stage reports `[calls, total_us, max_us]` over `window_ms`:
 `echo_render` processes speaker reference; `echo_capture` includes the selected microphone
-processing; `noise` isolates RNNoise inference within `echo_capture`
+processing; `noise` isolates DeepFilterNet or RNNoise inference within `echo_capture`
 (WebRTC suppression remains inside the combined processor timing);
 `encode` includes Opus and outgoing encryption; `mix` includes remote Opus decoding; `receive` measures accepted packet decryption/queueing.
 `noise_frames` identifies capture frames processed with suppression enabled.
@@ -388,7 +388,7 @@ full capture/playback worker queues; `stalls` counts transport gaps of at least 
 Stage timings exclude device callbacks, socket waits, device opening and UI rendering.
 These are elapsed times, including scheduler preemption, **not process CPU percentages**.
 `debug=true` identifies a build with debug assertions. Development builds optimize the
-Sonora echo-processing crates, RNNoise (`nnnoiseless` and its FFT chain) and libopus
+Sonora echo-processing crates, DeepFilterNet, RNNoise (`nnnoiseless` and its FFT chain) and libopus
 while keeping application code unoptimized and debuggable; release builds remain the reference for overall performance. Rebuild and
 restart to apply this change. Compare speaking, muted and noise-suppression-on/off windows to narrow
 the cause; UI frame diagnostics help identify excessive rendering separately.
@@ -461,24 +461,61 @@ lifecycle gates hide ineligible activity, including while alone.
 
 Voice & Video settings offers three saved profiles:
 
-- **Voice Isolation:** RNNoise suppression, AEC3 echo cancellation, digital automatic gain
-  control (maximum 20 dB), and −55 dBFS input sensitivity.
+- **Voice Isolation:** DeepFilterNet suppression, AEC3 echo cancellation, digital automatic
+  gain control (maximum 20 dB), and automatic input sensitivity.
 - **Studio:** bypasses processing and sensitivity gating. Manual gain, mute, deafen,
   push-to-talk and permission/security gates still apply.
-- **Custom:** Off, RNNoise, or WebRTC (four suppression strengths);
-  independent echo cancellation and automatic gain controls; and optional manual
-  sensitivity from −80 to 0 dBFS. The gate uses 3 dB hysteresis, a 200 ms release
-  hold and a 5 ms ramp. This controls transmitted audio, not just the speaking glow.
+- **Custom:** Off, DeepFilterNet, RNNoise, or WebRTC (four suppression strengths);
+  independent echo cancellation and automatic gain controls; and an open microphone,
+  automatic sensitivity or a threshold from −80 to 0 dBFS. The gate uses 3 dB hysteresis,
+  a 300 ms release hold and a 5 ms ramp. This controls transmitted audio, not just the
+  speaking glow.
+
+**Noise reduction** (0 to 40 dB, default 24) is the most DeepFilterNet and RNNoise turn
+anything down: that share of the original stays in the output, aligned with it, so 0 dB only
+delays. Voice Isolation and Custom share the value.
+
+**Sensitivity** judges the microphone after echo cancellation but before noise suppression, so
+a word is no longer reduced first and then cut for being quiet. Automatic opens when the
+suppressor hears a voice (DeepFilterNet's speech-to-noise estimate above −10 dB, RNNoise's
+voice probability above 0.5) at any level; with WebRTC or no suppression it falls back to the
+−55 dBFS threshold. DeepFilterNet's output is 30 ms behind that decision, which opens the gate
+before the first sound of a word comes out. The level meter shows the same level the
+threshold is compared with, after the input volume.
 
 Switching profiles retains Custom settings; editing a preset starts from its visible
 values. Saved preferences without a profile migrate to Custom with their prior
-RNNoise/Off choice, echo cancellation enabled, and gain control/sensitivity gating off.
+on/off choice, echo cancellation enabled, and gain control/sensitivity gating off.
+Settings saved while RNNoise was the default (before December 22, 2026) name it `RnNoise` and
+load as DeepFilterNet, and their untouched −55 dBFS threshold as automatic; a chosen threshold
+stays. RNNoise picked since is saved as `RnNoiseChosen`.
 
-The worker processes AEC/WebRTC suppression, then optional RNNoise,
+The worker processes AEC/WebRTC suppression, then optional DeepFilterNet or RNNoise,
 then digital automatic gain, manual gain, the local meter, and sensitivity gating.
 Calls and microphone preview share this path; playback audio is not denoised.
 No DSP runs in rendering or native audio callbacks. Settings replace one fixed-size
 worker snapshot and do not add a queue. Native PCM queues remain eight frames each.
+
+DeepFilterNet3 runs in `audio/deepfilter.rs`, written for this app: the published network and
+libDF's signal path, without an inference runtime, and checked against ONNX Runtime (−68 dB
+difference or less). It runs every stage on every frame, where libDF skips stages by its noise
+estimate; that costs little and scored better. The network misses speech much below −40 dBFS
+and turns some loud voices down, so it is shown a copy brought to one loudness while its gains
+apply to the original. The weights add 4.3 MB to the executable and 8.5 MB of memory while a
+call or test runs. They unpack in about 3 ms on a thread of their own; RNNoise runs until they
+are ready or if that thread cannot start, and the journal notes which one runs.
+
+Measured offline on December 22, 2026 on a Ryzen 5 7500X3D, release build, with Windows
+text-to-speech and one recorded voice mixed with synthetic keys, fan and music and one
+recorded room at 20, 10 and 0 dB:
+
+| | DeepFilterNet3, 24 dB | RNNoise (before) |
+|---|---|---|
+| Time per 10 ms | 0.15 ms (0.21 without AVX2) | 0.04 ms |
+| Added delay | 30 ms | 10 ms |
+| SI-SDR at 10 dB (input 7.2) | 13.9 dB | 8.7 dB |
+| ESTOI at 0 dB (input 0.57) | 0.78 | 0.63 |
+| Keyboard noise in pauses | −23 dB | −6 dB |
 
 RNNoise uses bundled nnnoiseless 0.5.2. These processors keep bounded session state,
 with no audio recordings or remote processing. Quality, CPU cost, physical latency and
@@ -1473,10 +1510,16 @@ Voice & Video settings has an explicit Start testing / Stop testing control, a l
 input meter and local playback through the selected speaker. Use headphones to avoid feedback.
 The preview shares native device selection, microphone gain, speaker volume and the
 selected processing profile with calls. It opens no Discord transport and records nothing. Opening settings
-alone never opens streams. Leaving the voice settings page, joining a call, logout and exit
-stop the preview. Testing is disabled during calls and in offline demo mode.
+alone never opens streams. In a call the test borrows the call's own microphone: its frames go
+to the speakers instead of the transport, which stays muted, and everyone else's audio waits.
+The call's mute and deafen state is not touched, so both are as before when the test ends, and
+what was recorded for the test is dropped before the first frame for the call. Leaving the voice
+settings page, hiding the window, joining or leaving a call, logout and exit stop the test. The
+button always answers: where the test cannot run, as in the offline demo, it says why.
+The test inside a call is not checked live yet.
 The existing eight-frame rings bound loopback PCM; meter state is one atomic value and is not
-persisted. The meter is measured before the sensitivity gate; playback follows the gate.
+persisted. The meter is measured before noise suppression, which is what the sensitivity gate
+judges; playback follows the gate.
 `cargo run --locked -p leech --features demo -- --demo --demo-check-mic-preview`
 checks settings rendering and capture guards without opening devices. Physical loopback and
 microphone permission prompts remain owner-verified behavior.

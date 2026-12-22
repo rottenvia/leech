@@ -4219,8 +4219,6 @@ voice-microphone-preview-controls-hear-yourself-through-your-selected-speakers-u
 # Context: microphone_preview_controls
 voice-microphone-preview-controls-input-level = 输入音量
 # Context: microphone_preview_controls
-voice-microphone-preview-controls-leave-the-call-to-test-your-microphone-locally = 请先离开通话，才能在本地测试麦克风。
-# Context: microphone_preview_controls
 voice-microphone-preview-controls-microphone-test = 麦克风测试
 # Context: microphone_preview_controls
 voice-microphone-preview-controls-start-testing = 开始测试

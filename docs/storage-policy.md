@@ -32,7 +32,8 @@ From 0.1.17 the same file and sends also carry the connection journal (`client_c
 on the owner's request, to trace sign-outs): every Discord REST request as method, route with
 every ID and query removed, status, time and Discord's error code; gateway connects, HELLO,
 identify or resume, READY, RESUMED, op 7 and op 9, close codes and reasons, socket errors and
-heartbeat timeouts; voice and stream socket losses and close codes; and why a session ended,
+heartbeat timeouts; voice and stream socket losses and close codes; which noise
+suppressor the microphone runs; and why a session ended,
 with the `connection.rs` line that ended it. Entries are fixed labels and numbers, never a
 token, message, name or ID, and at most 300 bytes each. At most 4,000 wait in memory and they
 go into `{"at", "version", "log"}` lines of at most 200 entries with the next write. A session
@@ -707,9 +708,10 @@ SQLite singleton (16 KiB maximum), using the existing background worker. The Lin
 hide-window-decorations boolean is stored in this same record and defaults to false. These survive
 restart/logout; demo controls never read or write them. Save failures remain visible.
 The optional voice profile preserves older records: an absent profile migrates the legacy
-suppression boolean to Custom with RNNoise/Off, AEC on, and no AGC/sensitivity gate.
+suppression boolean to Custom with DeepFilterNet/Off, AEC on, and no AGC/sensitivity gate.
 The selected profile and retained Custom settings are saved together; suppression strength
-is bounded to 0–3 and sensitivity to −80..=0 dBFS or disabled. Active processing settings
+is bounded to 0–3, noise reduction to 0–40 dB and sensitivity to automatic, −80..=0 dBFS or
+disabled. Active processing settings
 replace one fixed-size watch snapshot. Existing eight-frame PCM queue limits are unchanged;
 processing has no downloaded model, recording, or persistent audio data.
 

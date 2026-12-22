@@ -169,6 +169,14 @@ The objc2 upstream licensing notice already retained under
 `assets/licenses/notifications` covers these generated framework bindings.
 AVFoundation is supplied by macOS and is not redistributed.
 
+Microphone noise suppression runs **DeepFilterNet3** by Hendrik Schröter and the
+DeepFilterNet authors (MIT OR Apache-2.0, code and model weights alike). The weights are
+`assets/voice/deepfilternet3.f16`, packed from upstream's unchanged ONNX files by
+`tools/generate-denoiser.py`; the signal path in `crates/discord-voice/src/audio/deepfilter.rs`
+follows upstream's libDF. No DeepFilterNet code or inference runtime is linked. Its license
+texts are `assets/licenses/voice/deepfilternet-LICENSE-MIT.txt` and
+`deepfilternet-LICENSE-APACHE.txt`; provenance is in `assets/licenses/voice/PROVENANCE.md`.
+
 Optional microphone noise suppression uses **nnnoiseless 0.5.2**, a Rust port of
 Xiph RNNoise, with the built-in model (BSD-3-Clause). Its original COPYING is
 `assets/licenses/voice/nnnoiseless-COPYING.txt`. Default crate features are disabled.
