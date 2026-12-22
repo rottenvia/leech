@@ -2012,6 +2012,69 @@ fn safe_delay(seconds: Option<f64>) -> Result<Duration, Failure> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	/// A normal-user session reads the starter through history, never the single-message
+	/// route, and a neighboring message must not stand in for a missing starter.
+	#[tokio::test]
+	async fn a_thread_starter_comes_from_history_and_is_never_a_neighbour() {
+		use tokio::{
+			io::{AsyncReadExt, AsyncWriteExt},
+			net::TcpListener,
+		};
+		for (message_id, accepted) in [("70", true), ("71", false)] {
+			let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let mut api = DiscordApi::new(Arc::new(
+				SessionSecret::from_owner_input("SYNTHETIC_THREAD_STARTER_TOKEN".into()).unwrap(),
+			))
+			.unwrap();
+			api.base = format!("http://{}", listener.local_addr().unwrap());
+			let body = format!(
+				r#"[{{"id":"{message_id}","channel_id":"20","author":{{"id":"9","username":"Synthetic"}},"content":"Starter text"}}]"#
+			);
+			let server = tokio::spawn(async move {
+				let (mut socket, _) = listener.accept().await.unwrap();
+				let mut request = Vec::new();
+				while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+					let mut bytes = [0; 1024];
+					let n = socket.read(&mut bytes).await.unwrap();
+					assert!(n > 0);
+					request.extend_from_slice(&bytes[..n]);
+				}
+				let request = String::from_utf8(request).unwrap();
+				let path = "GET /channels/20/messages?limit=1&around=70 HTTP/1.1\r\n";
+				assert!(request.starts_with(path), "{request}");
+				let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close";
+				let answer = format!("{head}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+				socket.write_all(answer.as_bytes()).await.unwrap();
+			});
+			let event = tokio::time::timeout(
+				Duration::from_secs(10),
+				api.execute(Command::ThreadStarter {
+					thread: Id(70),
+					parent: Id(20),
+					request: 7,
+				}),
+			)
+			.await
+			.unwrap();
+			server.await.unwrap();
+			let Event::ThreadStarter {
+				thread,
+				request,
+				result,
+			} = event
+			else {
+				panic!("ThreadStarter")
+			};
+			assert_eq!((thread, request), (Id(70), 7));
+			if accepted {
+				let starter = result.expect("the exact starter answers");
+				assert_eq!((starter.id, starter.channel), (Id(70), Id(20)));
+			} else {
+				assert_eq!(result.err(), Some(Failure::Protocol));
+			}
+		}
+	}
+
 	#[test]
 	fn stream_preview_accepts_only_the_requested_discord_cdn_path() {
 		let key = "guild:1:2:3";
@@ -3253,68 +3316,5 @@ mod mention_tests {
 			super::allowed_mentions("@here", None),
 			serde_json::json!({"parse":["everyone"],"users":[],"roles":[],"replied_user":false})
 		);
-	}
-
-	/// A normal-user session reads the starter through history, never the single-message
-	/// route, and a neighboring message must not stand in for a missing starter.
-	#[tokio::test]
-	async fn a_thread_starter_comes_from_history_and_is_never_a_neighbour() {
-		use tokio::{
-			io::{AsyncReadExt, AsyncWriteExt},
-			net::TcpListener,
-		};
-		for (message_id, accepted) in [("70", true), ("71", false)] {
-			let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-			let mut api = DiscordApi::new(Arc::new(
-				SessionSecret::from_owner_input("SYNTHETIC_THREAD_STARTER_TOKEN".into()).unwrap(),
-			))
-			.unwrap();
-			api.base = format!("http://{}", listener.local_addr().unwrap());
-			let body = format!(
-				r#"[{{"id":"{message_id}","channel_id":"20","author":{{"id":"9","username":"Synthetic"}},"content":"Starter text"}}]"#
-			);
-			let server = tokio::spawn(async move {
-				let (mut socket, _) = listener.accept().await.unwrap();
-				let mut request = Vec::new();
-				while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-					let mut bytes = [0; 1024];
-					let n = socket.read(&mut bytes).await.unwrap();
-					assert!(n > 0);
-					request.extend_from_slice(&bytes[..n]);
-				}
-				let request = String::from_utf8(request).unwrap();
-				let path = "GET /channels/20/messages?limit=1&around=70 HTTP/1.1\r\n";
-				assert!(request.starts_with(path), "{request}");
-				let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close";
-				let answer = format!("{head}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
-				socket.write_all(answer.as_bytes()).await.unwrap();
-			});
-			let event = tokio::time::timeout(
-				Duration::from_secs(10),
-				api.execute(Command::ThreadStarter {
-					thread: Id(70),
-					parent: Id(20),
-					request: 7,
-				}),
-			)
-			.await
-			.unwrap();
-			server.await.unwrap();
-			let Event::ThreadStarter {
-				thread,
-				request,
-				result,
-			} = event
-			else {
-				panic!("ThreadStarter")
-			};
-			assert_eq!((thread, request), (Id(70), 7));
-			if accepted {
-				let starter = result.expect("the exact starter answers");
-				assert_eq!((starter.id, starter.channel), (Id(70), Id(20)));
-			} else {
-				assert_eq!(result.err(), Some(Failure::Protocol));
-			}
-		}
 	}
 }
