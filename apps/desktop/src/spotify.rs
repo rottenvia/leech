@@ -23,8 +23,12 @@ const DRIFT_MS: u64 = 1500;
 pub async fn run(
 	api: Arc<discord_api::DiscordApi>,
 	user: model::Id,
-	mut presence: watch::Receiver<model::OwnPresence>,
-	mut share: watch::Receiver<bool>,
+	// The third says the linked accounts changed.
+	(mut presence, mut share, accounts): (
+		watch::Receiver<model::OwnPresence>,
+		watch::Receiver<bool>,
+		Arc<tokio::sync::Notify>,
+	),
 	activity: watch::Sender<Option<Activity>>,
 	ctx: eframe::egui::Context,
 ) {
@@ -113,6 +117,10 @@ pub async fn run(
 				if changed.is_err() { publish(&activity, None, &ctx); return; }
 			}
 			changed = share.changed() => if changed.is_err() { return },
+			_ = accounts.notified() => {
+				playback.reread();
+				next_poll = Instant::now();
+			}
 			_ = tokio::time::sleep(TICK) => {}
 		}
 	}

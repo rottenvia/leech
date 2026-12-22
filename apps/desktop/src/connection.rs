@@ -116,9 +116,12 @@ impl Connection {
 		let gateway_reconnect = reconnect.clone();
 		let status_changed = Arc::new(tokio::sync::Notify::new());
 		let status_refresh = status_changed.clone();
+		let accounts_changed = Arc::new(tokio::sync::Notify::new());
+		let accounts_refresh = accounts_changed.clone();
 		let task=runtime.spawn(async move {
             let emit=move |event:Event| -> Result<(),Failure> {
                 if let Event::AccountSettings { status: true, .. } = &event { status_changed.notify_one(); }
+                if matches!(event, Event::LinkedAccounts) { accounts_changed.notify_one(); return Ok(()); }
                 if let Event::Typing(signal) = &event {
                     let active = active_typing.load(Ordering::Relaxed);
                     if !typing_gate.lock().is_ok_and(|mut gate| gate.accept(*signal, active, Instant::now())) { return Ok(()); }
@@ -157,7 +160,7 @@ impl Connection {
 				let _sharing_task=AbortTask(tokio::spawn(run_activity_sharing(api.clone(),share_receive.clone(),sharing_requests,sharing_report,finished.clone(),wake.clone())));
 				let spotify_share=share_receive.clone();
 				let _activity_task=AbortTask(tokio::spawn(crate::game_activity::run((share_receive,custom_receive,crate::game_activity::Registered{games:registered_receive,current:running_send}),activity_send,game_report,invite_send,wake.clone(),user.clone(),api.clone())));
-				let _spotify_task=AbortTask(tokio::spawn(crate::spotify::run(api.clone(),user.id,presence_receive.clone(),spotify_share,spotify_send,wake.clone())));
+				let _spotify_task=AbortTask(tokio::spawn(crate::spotify::run(api.clone(),user.id,(presence_receive.clone(),spotify_share,accounts_refresh),spotify_send,wake.clone())));
                 let (voice_online,mut voice_availability)=watch::channel(false);
                 let gateway_api=api.clone();let gateway_emit=emit.clone();let terminal_send=finished.clone();
                 let gateway_wake=wake.clone();

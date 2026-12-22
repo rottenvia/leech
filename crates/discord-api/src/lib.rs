@@ -3335,6 +3335,49 @@ mod tests {
 		server.await.unwrap();
 	}
 	#[tokio::test]
+	async fn linked_accounts_are_read_once_and_a_refused_token_is_not_asked_every_poll() {
+		const TOKEN: (&str, &str) = ("404 Not Found", "{}");
+		let (api, server) = answering(vec![
+			("200 OK", "[]"),
+			(
+				"200 OK",
+				r#"[{"id":"synthetic","type":"spotify","show_activity":true}]"#,
+			),
+			TOKEN,
+			("200 OK", "[]"),
+		])
+		.await;
+		let mut playback = crate::spotify::Playback::new().unwrap();
+		let user = model::Id(1);
+		// No account linked: later polls ask nobody until Discord says that changed.
+		for _ in 0..3 {
+			assert!(playback.poll(&api, user).await.unwrap().is_none());
+		}
+		assert!(!playback.linked());
+		playback.reread();
+		assert!(playback.poll(&api, user).await.is_err());
+		assert!(playback.linked());
+		// The refused token waits; the account it was for is read again, once.
+		for _ in 0..3 {
+			assert!(playback.poll(&api, user).await.unwrap().is_none());
+		}
+		assert!(!playback.linked());
+		let requests = server.await.unwrap();
+		let asked: Vec<_> = requests
+			.iter()
+			.map(|request| request.split(' ').nth(1).unwrap_or_default())
+			.collect();
+		assert_eq!(
+			asked,
+			[
+				"/users/@me/connections",
+				"/users/@me/connections",
+				"/users/@me/connections/spotify/synthetic/access-token",
+				"/users/@me/connections",
+			]
+		);
+	}
+	#[tokio::test]
 	async fn signing_in_waits_out_a_short_rate_limit() {
 		let (api, server) = answering(vec![
 			LIMITED,

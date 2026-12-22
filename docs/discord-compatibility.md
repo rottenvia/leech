@@ -2131,7 +2131,9 @@ Normal-account behavior and live artwork delivery remain unverified.
 
 Leech also polls the linked Spotify account at most every 15 seconds while visible (sooner
 at track end, with a one-second minimum interval), independently
-of local game detection. It reads the connection's `show_activity` preference, obtains a
+of local game detection. It reads which account is linked and its `show_activity` preference
+from Discord (once, then every 10 minutes, hourly while none is linked, and at once when the
+Gateway sends `USER_CONNECTIONS_UPDATE`), obtains a
 session-only bearer through Discord's unofficial connection access-token endpoint, and reads
 Spotify's [`GET /v1/me/player`](https://developer.spotify.com/documentation/web-api/reference/get-information-about-the-users-current-playback).
 The token route and outgoing activity fields follow
@@ -2141,7 +2143,9 @@ remain live-unverified. No local Spotify IPC, playback control or extra Spotify 
 Paused, private, local-file, ad, episode, unavailable or failed playback clears the activity;
 Invisible stops polling and clears publication. Spotify shares the existing rate-limited Gateway
 sender alongside games/custom status. The local profile previews Spotify when no game is active.
-Unlinking or disabling Spotify activity is detected on the next poll; service cooldowns apply.
+Unlinking or disabling Spotify activity is noticed with the Gateway event, or within 10 minutes
+without it; service cooldowns apply. That Discord sends the event for this preference is
+live-unverified. A refused token is asked for again after five minutes.
 Track-end polls retain the previous activity while awaiting the next response, with a
 10–30 second request timeout instead of cancelling immediately at the old track deadline.
 The offline debug command is `cargo run --locked -p leech --features demo -- --demo --demo-check-spotify`.

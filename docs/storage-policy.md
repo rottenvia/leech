@@ -1174,7 +1174,8 @@ cache or recording is added. Feedback holds at most 128 NACK numbers per authent
 ### Own game activity (September 11, 2026)
 
 Linked Spotify playback is independent of this local game toggle. One cancellable worker
-reads the linked connection preference and playback on a 15-second interval while visible.
+reads playback on a 15-second interval while visible and an account is linked. Which account
+that is stays in session RAM and is read again every 10 minutes, or hourly while none is linked.
 Connection and playback responses are capped at 64 KiB, token responses at 16 KiB;
 at most 64 connections, 64 artists and eight album images are accepted. Only five artists
 contribute to the bounded display string. One track is retained in replaceable watch/Gateway
@@ -1183,7 +1184,7 @@ slots, with title/artist/album text capped at 128 characters each, a 22-characte
 The Spotify bearer is private, zeroizing session RAM (8 KiB maximum), never serialized to disk
 or diagnostics, and sent only to fixed `https://api.spotify.com/v1/me/player` with a sensitive
 header. Redirects, proxies and automatic HTTP retries are disabled. Invisible/session teardown
-drops the bearer; unlinking clears it on the next poll. The existing album-image cache applies.
+drops the bearer; unlinking clears it with the next read of the linked accounts. The existing album-image cache applies.
 
 Sharing is off by default. The application-wide `game_activity` SQLite singleton stores
 one constrained boolean; disabling deletes the override. The independent additive table

@@ -376,6 +376,7 @@ const DISPATCHES: &[&str] = &[
 	"CHANNEL_RECIPIENT_ADD",
 	"CHANNEL_RECIPIENT_REMOVE",
 	"USER_NOTE_UPDATE",
+	"USER_CONNECTIONS_UPDATE",
 	"USER_UPDATE",
 	"USER_GUILD_SETTINGS_UPDATE",
 	"SESSIONS_REPLACE",
@@ -1916,6 +1917,7 @@ async fn run_recoverable(
 									}
 									"CHANNEL_RECIPIENT_ADD" => {let d:RecipientAdded=decode(packet.d.get().as_bytes()).map_err(|_|Failure::Protocol)?;emit(Event::RecipientAdded {channel:d.channel_id,user:d.user.into_model()})?;}
 									"CHANNEL_RECIPIENT_REMOVE" => {let d:RecipientRemoved=decode(packet.d.get().as_bytes()).map_err(|_|Failure::Protocol)?;if owner_id==Some(d.user.id) {calls.allowed.remove(&d.channel_id);}emit(Event::RecipientRemoved {channel:d.channel_id,user:d.user.id})?;}
+									"USER_CONNECTIONS_UPDATE" => emit(Event::LinkedAccounts)?,
 									"USER_NOTE_UPDATE" => {
 										#[derive(serde::Deserialize)]
 										struct NoteUpdate { id: Id, note: Option<String> }
