@@ -99,7 +99,11 @@ impl Calls {
 	}
 	/// Who is in voice in one server. Rows past a bound are dropped, never the session: the
 	/// roster only shows who is where and is read again on reconnect.
+	///
+	/// A guild payload after sign-in may leave its voice states out (unofficial). That says
+	/// nothing about who is in voice, so it must not clear the people already listed.
 	pub(super) fn snapshot(&self, guild: &mut GuildDto, partial: bool) -> Event {
+		let partial = partial || guild.voice_states.is_empty();
 		let members = self.members(std::mem::take(&mut guild.members));
 		let mut participants = Vec::new();
 		let mut bytes = 0;
@@ -808,6 +812,12 @@ mod tests {
 			};
 			assert_eq!(participants.len(), 1);
 			assert!(participants[0].member.is_none());
+			// A later guild payload without voice states keeps the people already listed.
+			let mut refresh: GuildDto = decode(br#"{"id":"10"}"#).unwrap();
+			assert!(matches!(
+				calls.snapshot(&mut refresh, false),
+				Event::Voice(voice::Event::Snapshot { partial: true, .. })
+			));
 			let long = "\u{754c}".repeat(128);
 			let retained = calls.members((1..=3000u64).map(|id| member(id, &long)).collect());
 			assert!(!retained.is_empty());
