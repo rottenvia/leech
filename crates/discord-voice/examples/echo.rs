@@ -60,12 +60,13 @@ fn main() {
 		assert!(pacer.next(&receive, true, false).is_none());
 		assert!(pacer.next(&receive, true, false).is_none());
 	}
-	// Exercise the real AEC -> RNNoise chain with synthetic hiss and short click bursts.
+	// Exercise the real AEC -> DeepFilterNet chain with synthetic hiss and short click bursts.
 	let mut filtered = echo::Echo::new();
 	let mut unfiltered = echo::Echo::new();
 	filtered
 		.configure(model::voice_settings::VoiceProcessing::from_legacy(true).effective())
 		.unwrap();
+	filtered.finish_loading();
 	let mut seed = 17_u32;
 	let mut before = 0.0;
 	let mut after = 0.0;

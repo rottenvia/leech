@@ -1276,7 +1276,7 @@ pub fn debug_mic_preview_check() {
 	preferences.apply(&mut view);
 	assert_eq!(
 		view.voice_processing.effective().suppression,
-		model::voice_settings::NoiseSuppression::RnNoise
+		model::voice_settings::NoiseSuppression::DeepFilter
 	);
 	view.voice_processing.custom.sensitivity_db = Some(-63);
 	preferences.observe(&view);

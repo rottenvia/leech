@@ -4368,6 +4368,22 @@ voice-mic-test-stopped = The microphone test stopped. Try again.
 voice-mic-test-did-not-open = Your audio devices did not open. Check the selected devices and the microphone permission.
 # Context: voice settings
 voice-mic-test-demo = The demo keeps your microphone closed.
+# Context: voice settings
+voice-profile-isolation-detail = Removes noise and echo and evens out your loudness. Best for talking.
+# Context: voice settings
+voice-noise-strength = Noise reduction
+# Context: voice settings
+voice-noise-strength-detail = The most that noise is turned down. Lower keeps more of your natural sound, 0 changes nothing.
+# Context: voice settings
+voice-noise-filter-deepfilter = Keeps your voice, even quiet words. Best for most rooms.
+# Context: voice settings
+voice-noise-filter-rnnoise = Older and lighter, but harsher on quiet speech.
+# Context: voice settings
+voice-noise-filter-webrtc = Simple filter for steady noise such as a fan.
+# Context: voice settings
+voice-sensitivity-automatic = Set automatically
+# Context: voice settings
+voice-sensitivity-automatic-detail = Opens when you speak, however quietly.
 # Context: mute_toggle
 voice-mute-toggle-applies-to-your-next-call = applies to your next call.
 # Context: mute_toggle

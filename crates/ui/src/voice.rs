@@ -10,7 +10,7 @@ use egui::RichText;
 use model::{
 	Id,
 	server_admin::VoiceChange,
-	voice_settings::{InputProfile, NoiseSuppression},
+	voice_settings::{DEFAULT_SENSITIVITY, InputProfile, MAX_NOISE_REDUCTION, NoiseSuppression},
 };
 
 /// Local mutes share the 64 per-user volume slots sent to the mixer.
@@ -3118,6 +3118,23 @@ impl MessagingUi {
 		level_meter(ui, self.voice_preview_level, height);
 	}
 
+	/// How far noise goes down, for the suppressors that leave a chosen part of the original.
+	fn noise_strength(&mut self, ui: &mut egui::Ui, detail: Option<&str>) {
+		if matches!(
+			self.voice_processing.effective().suppression,
+			NoiseSuppression::DeepFilter | NoiseSuppression::RnNoise
+		) {
+			design::slider_row(
+				ui,
+				"voice-noise-strength",
+				detail,
+				&mut self.voice_processing.custom.noise_reduction_db,
+				0..=MAX_NOISE_REDUCTION,
+				" dB",
+			);
+		}
+	}
+
 	/// The voice card's noise suppression popover: one switch, the filter and its strength,
 	/// and the live microphone level, with a way into the full voice settings.
 	fn noise_popup(&mut self, trigger: &egui::Response) {
@@ -3133,65 +3150,67 @@ impl MessagingUi {
 			.show(|ui| {
 				let colors = design::palette(ui);
 				ui.set_width(268.0);
-				ui.spacing_mut().item_spacing.y = 8.0;
-				let current = self.voice_processing.effective();
-				let mut on = current.suppression != NoiseSuppression::Off;
-				if design::switch(
-					ui,
-					"Noise suppression",
-					Some(
-						"Filters keyboard, fan and room noise out of your microphone, so people hear your voice.",
-					),
-					&mut on,
-				)
-				.changed()
-				{
-					self.voice_processing.edit().suppression = if on {
-						NoiseSuppression::default()
-					} else {
-						NoiseSuppression::Off
-					};
-				}
-				let current = self.voice_processing.effective();
-				if current.suppression != NoiseSuppression::Off {
-					design::card_divider(ui);
-					for (value, label, detail) in [
-						(
-							NoiseSuppression::RnNoise,
-							"RNNoise",
-							"Neural filter that keeps speech clear. Best for most rooms.",
-						),
-						(
-							NoiseSuppression::WebRtc,
-							"WebRTC",
-							"Lighter filter with a strength you choose.",
-						),
-					] {
-						if design::radio_row(ui, current.suppression == value, label, Some(detail))
+				// Taller than the smallest window, so it scrolls there.
+				egui::ScrollArea::vertical()
+					.max_height(ui.ctx().content_rect().height() - 48.0)
+					.show(ui, |ui| {
+						ui.spacing_mut().item_spacing.y = 8.0;
+						let current = self.voice_processing.effective();
+						let mut on = current.suppression != NoiseSuppression::Off;
+						if design::switch(
+							ui,
+							"Noise suppression",
+							Some(
+								"Filters keyboard, fan and room noise out of your microphone, so people hear your voice.",
+							),
+							&mut on,
+						)
+						.changed()
+						{
+							self.voice_processing.edit().suppression = if on {
+								NoiseSuppression::default()
+							} else {
+								NoiseSuppression::Off
+							};
+						}
+						let current = self.voice_processing.effective();
+						if current.suppression != NoiseSuppression::Off {
+							design::card_divider(ui);
+							for (value, label, detail) in NOISE_FILTERS {
+								if design::radio_row(
+									ui,
+									current.suppression == value,
+									label,
+									Some(detail),
+								)
+								.clicked()
+								{
+									self.voice_processing.edit().suppression = value;
+								}
+							}
+							if current.suppression == NoiseSuppression::WebRtc
+								&& let Some(level) = design::segmented(
+									ui,
+									&["Low", "Moderate", "High", "Very high"],
+									usize::from(current.suppression_level.min(3)),
+								) {
+								self.voice_processing.edit().suppression_level = level as u8;
+							}
+							self.noise_strength(ui, None);
+						}
+						design::card_divider(ui);
+						ui.label(
+							design::medium(ui, "Microphone level", 13.0).color(colors.text_strong),
+						);
+						self.level_meter(ui, 10.0);
+						design::card_divider(ui);
+						if design::text_action(ui, "voice-voice-settings-popup-all-voice-settings")
 							.clicked()
 						{
-							self.voice_processing.edit().suppression = value;
+							self.open_voice_settings();
+							ui.close();
 						}
-					}
-					if current.suppression == NoiseSuppression::WebRtc
-						&& let Some(level) = design::segmented(
-							ui,
-							&["Low", "Moderate", "High", "Very high"],
-							usize::from(current.suppression_level.min(3)),
-						) {
-						self.voice_processing.edit().suppression_level = level as u8;
-					}
-				}
-				design::card_divider(ui);
-				ui.label(design::medium(ui, "Microphone level", 13.0).color(colors.text_strong));
-				level_meter(ui, self.voice_preview_level, 10.0);
-				design::card_divider(ui);
-				if design::text_action(ui, "voice-voice-settings-popup-all-voice-settings")
-					.clicked()
-				{
-					self.open_voice_settings();
-					ui.close();
-				}
+					});
 			});
 	}
 
@@ -3551,7 +3570,7 @@ impl MessagingUi {
 			(
 				InputProfile::VoiceIsolation,
 				"Voice Isolation",
-				"RNNoise suppression, echo cancellation and automatic gain for speech.",
+				"voice-profile-isolation-detail",
 			),
 			(
 				InputProfile::Studio,
@@ -3575,6 +3594,10 @@ impl MessagingUi {
 				self.voice_processing.profile = profile;
 			}
 		}
+		if self.voice_processing.profile == InputProfile::VoiceIsolation {
+			design::card_divider(ui);
+			self.noise_strength(ui, Some("voice-noise-strength-detail"));
+		}
 		if self.voice_processing.profile == InputProfile::Custom {
 			design::card_divider(ui);
 			let processing = &mut self.voice_processing.custom;
@@ -3591,11 +3614,25 @@ impl MessagingUi {
 			)
 			.changed()
 			{
-				processing.sensitivity_db = sensitivity.then_some(-55);
+				processing.sensitivity_db = sensitivity.then_some(DEFAULT_SENSITIVITY);
+				processing.automatic_sensitivity = Some(true);
 			}
+			let mut automatic = processing.is_automatic();
 			if let Some(db) = &mut processing.sensitivity_db {
 				ui.add_space(4.0);
-				design::slider(ui, db, -80..=0, " dBFS");
+				if design::switch(
+					ui,
+					"voice-sensitivity-automatic",
+					Some("voice-sensitivity-automatic-detail"),
+					&mut automatic,
+				)
+				.changed()
+				{
+					processing.automatic_sensitivity = Some(automatic);
+				}
+				if !automatic {
+					design::slider(ui, db, -80..=0, " dBFS");
+				}
 			}
 			self.voice_level_wanted = true;
 			if let Some(level) = self.voice_preview_level {
@@ -3605,7 +3642,7 @@ impl MessagingUi {
 						.fill(
 							if processing
 								.sensitivity_db
-								.is_none_or(|threshold| level >= f32::from(threshold))
+								.is_none_or(|threshold| automatic || level >= f32::from(threshold))
 							{
 								colors.positive
 							} else {
@@ -3622,11 +3659,8 @@ impl MessagingUi {
 				);
 			}
 			design::card_divider(ui);
-			let choices = [
-				(NoiseSuppression::Off, "Off"),
-				(NoiseSuppression::RnNoise, "RNNoise"),
-				(NoiseSuppression::WebRtc, "WebRTC"),
-			];
+			let choices = std::iter::once((NoiseSuppression::Off, "Off"))
+				.chain(NOISE_FILTERS.map(|(value, label, _)| (value, label)));
 			design::row(
 				ui,
 				"voice-voice-processing-controls-noise-suppression",
@@ -3637,11 +3671,11 @@ impl MessagingUi {
 					crate::design::combo("voice-noise-suppression")
 						.selected_text(crate::i18n::translate_if_key(
 							choices
-								.iter()
+								.clone()
 								.find(|(value, _)| *value == processing.suppression)
-								.map_or("voice-voice-processing-controls-off", |(_, label)| *label),
+								.map_or("voice-voice-processing-controls-off", |(_, label)| label),
 						))
-						.width(ui.available_width().min(160.0))
+						.width(ui.available_width().min(180.0))
 						.show_ui(ui, |ui| {
 							for (value, label) in choices {
 								ui.selectable_value(
@@ -3678,6 +3712,9 @@ impl MessagingUi {
 					},
 				);
 			}
+			ui.add_space(6.0);
+			self.noise_strength(ui, Some("voice-noise-strength-detail"));
+			let processing = &mut self.voice_processing.custom;
 			design::card_divider(ui);
 			design::switch(
 				ui,
@@ -7701,6 +7738,25 @@ fn elapsed_label(call: &client_core::voice::Call) -> Option<String> {
 		seconds % 60
 	))
 }
+
+/// The noise filters on offer: name, and what it does.
+const NOISE_FILTERS: [(NoiseSuppression, &str, &str); 3] = [
+	(
+		NoiseSuppression::DeepFilter,
+		"DeepFilterNet",
+		"voice-noise-filter-deepfilter",
+	),
+	(
+		NoiseSuppression::RnNoise,
+		"RNNoise",
+		"voice-noise-filter-rnnoise",
+	),
+	(
+		NoiseSuppression::WebRtc,
+		"WebRTC",
+		"voice-noise-filter-webrtc",
+	),
+];
 
 /// Segmented input meter: green while speaking, amber when loud, red when clipping. `level`
 /// is in dBFS; None draws the empty track.

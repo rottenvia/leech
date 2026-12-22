@@ -18,14 +18,19 @@ pub(crate) fn level_db(frame: &[f32; 960]) -> f32 {
 	(10.0 * (energy / 960.0).max(1e-10).log10()).clamp(-100.0, 0.0)
 }
 
-/// Manual sensitivity with 3 dB hysteresis, 200 ms release and a 5 ms click-free ramp.
+/// Frames the gate stays open after the last loud one: 300 ms.
+const RELEASE: u8 = 15;
+
+/// Input sensitivity with 3 dB hysteresis, a 300 ms release and a 5 ms click-free ramp. The
+/// level is the microphone's before noise suppression: judging the cleaned signal cut quiet
+/// words twice.
 #[derive(Default)]
 pub(crate) struct InputGate {
 	remaining: u8,
 	gain: f32,
 }
 impl InputGate {
-	pub fn apply(&mut self, frame: &mut [f32; 960], threshold: Option<i16>) -> bool {
+	pub fn apply(&mut self, frame: &mut [f32; 960], level: f32, threshold: Option<i16>) -> bool {
 		let Some(threshold) = threshold else {
 			self.gain = 1.0;
 			self.remaining = 0;
@@ -33,8 +38,8 @@ impl InputGate {
 		};
 		let closing = self.remaining > 0;
 		let threshold = f32::from(threshold.clamp(-80, 0)) - if closing { 3.0 } else { 0.0 };
-		if level_db(frame) > threshold {
-			self.remaining = 10;
+		if level > threshold {
+			self.remaining = RELEASE;
 		} else {
 			self.remaining = self.remaining.saturating_sub(1);
 		}

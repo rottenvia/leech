@@ -4356,6 +4356,22 @@ voice-mic-test-stopped = Проверка микрофона остановил�
 voice-mic-test-did-not-open = Аудиоустройства не открылись. Проверьте выбранные устройства и доступ к микрофону.
 # Context: voice settings
 voice-mic-test-demo = В демо микрофон не включается.
+# Context: voice settings
+voice-profile-isolation-detail = Убирает шум и эхо и выравнивает громкость. Лучший выбор для разговора.
+# Context: voice settings
+voice-noise-strength = Снижение шума
+# Context: voice settings
+voice-noise-strength-detail = На сколько самое большее приглушается шум. Меньше — естественнее голос, 0 — звук не меняется.
+# Context: voice settings
+voice-noise-filter-deepfilter = Бережёт голос, даже тихие слова. Лучший выбор для большинства комнат.
+# Context: voice settings
+voice-noise-filter-rnnoise = Старее и легче, но грубее с тихой речью.
+# Context: voice settings
+voice-noise-filter-webrtc = Простой фильтр для ровного шума, например вентилятора.
+# Context: voice settings
+voice-sensitivity-automatic = Определять автоматически
+# Context: voice settings
+voice-sensitivity-automatic-detail = Включается, когда вы говорите, даже тихо.
 # Context: mute_toggle
 voice-mute-toggle-applies-to-your-next-call = относится к вашему следующему звонку.
 # Context: mute_toggle

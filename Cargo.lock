@@ -1574,6 +1574,7 @@ dependencies = [
  "openmls_rust_crypto",
  "opus2",
  "platform",
+ "realfft",
  "rtrb",
  "screencapturekit",
  "serde_json",
@@ -4042,6 +4043,7 @@ name = "model"
 version = "0.1.35"
 dependencies = [
  "serde",
+ "serde_json",
  "zeroize",
 ]
 
