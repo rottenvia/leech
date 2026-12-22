@@ -44,6 +44,8 @@ pub struct Rtp {
 	pub timestamp: u32,
 	pub marker: bool,
 	pub payload_type: u8,
+	/// Discord's unofficial extension 5, only after transport authentication.
+	pub transport_sequence: Option<u16>,
 	pub payload: Vec<u8>,
 }
 /// Feedback for our video SSRC, returned only after the whole compound packet validates.
@@ -121,8 +123,16 @@ impl Encryption {
 	/// Parse authenticated RFC 3550 reports, RFC 4585 PLI/NACK, and WebRTC REMB.
 	/// Invalid trailing packets discard all preceding feedback; NACKs are bounded to 128.
 	pub fn feedback(&self, packet: &[u8], video_ssrc: u32) -> Option<Feedback> {
-		if video_ssrc == 0
-			|| !(28..=MAX_PACKET).contains(&packet.len())
+		if video_ssrc == 0 {
+			return None;
+		}
+		Self::parse_feedback(&self.open_rtcp(packet)?, video_ssrc)
+	}
+
+	/// Authenticate a control datagram with the same protected header as `seal_rtcp`.
+	/// Callers still validate the complete compound RTCP framing before using its contents.
+	pub fn open_rtcp(&self, packet: &[u8]) -> Option<Vec<u8>> {
+		if !(28..=MAX_PACKET).contains(&packet.len())
 			|| packet[0] >> 6 != 2
 			|| !(192..=223).contains(&packet[1])
 		{
@@ -142,7 +152,10 @@ impl Encryption {
 		let mut compound = Vec::with_capacity(8 + body.len());
 		compound.extend_from_slice(&packet[..8]);
 		compound.extend_from_slice(&body);
-		let mut remaining = compound.as_slice();
+		Some(compound)
+	}
+
+	fn parse_feedback(mut remaining: &[u8], video_ssrc: u32) -> Option<Feedback> {
 		let mut feedback = Feedback::default();
 		while !remaining.is_empty() {
 			if remaining.len() < 4 || remaining[0] >> 6 != 2 || !(192..=223).contains(&remaining[1])
@@ -273,12 +286,16 @@ impl Encryption {
 				},
 			)
 			.ok()?;
+		let mut transport_sequence = None;
 		if extended {
 			let extension_len = usize::from(u16::from_be_bytes(
 				packet[csrc_end + 2..csrc_end + 4].try_into().ok()?,
 			)) * 4;
 			if extension_len > frame.len() {
 				return None;
+			}
+			if packet[csrc_end..csrc_end + 2] == [0xbe, 0xde] {
+				transport_sequence = Self::transport_sequence(&frame[..extension_len]);
 			}
 			frame.drain(..extension_len);
 		}
@@ -295,8 +312,29 @@ impl Encryption {
 			timestamp: u32::from_be_bytes(packet[4..8].try_into().ok()?),
 			marker: packet[1] & 0x80 != 0,
 			payload_type: packet[1] & 0x7f,
+			transport_sequence,
 			payload: frame,
 		})
+	}
+	/// Extension 5 of an RFC 8285 one-byte block. None from a block that overruns, repeats it
+	/// or gives it another size.
+	fn transport_sequence(mut bytes: &[u8]) -> Option<u16> {
+		let mut found = None;
+		while let Some((&header, rest)) = bytes.split_first() {
+			bytes = rest;
+			// A zero byte is padding; ID 0 with a length, or ID 15, ends the block.
+			match header >> 4 {
+				0 if header == 0 => continue,
+				0 | 15 => break,
+				_ => {}
+			}
+			let (value, rest) = bytes.split_at_checked(usize::from(header & 15) + 1)?;
+			bytes = rest;
+			if header >> 4 == 5 && found.replace(value).is_some() {
+				return None;
+			}
+		}
+		Some(u16::from_be_bytes(found?.try_into().ok()?))
 	}
 }
 
@@ -677,6 +715,20 @@ impl Drop for Dave {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	#[test]
+	fn the_transport_sequence_comes_only_from_a_sound_extension_block() {
+		let read = Encryption::transport_sequence;
+		assert_eq!(read(&[0x51, 0x12, 0x34, 0]), Some(0x1234));
+		// Beside other elements and padding.
+		assert_eq!(read(&[0x90, 4, 0, 0, 0x51, 0, 7, 0]), Some(7));
+		assert_eq!(read(&[0x90, 4, 0, 0]), None);
+		// The wrong size, cut off, twice, or after the end.
+		assert_eq!(read(&[0x50, 1, 0, 0]), None);
+		assert_eq!(read(&[0x51, 1]), None);
+		assert_eq!(read(&[0x51, 0, 1, 0x51, 0, 2, 0, 0]), None);
+		assert_eq!(read(&[0xf0, 1, 0x51, 0, 1, 0]), None);
+		assert_eq!(read(&[]), None);
+	}
 	use openmls::prelude::{OpenMlsProvider, ProtocolVersion};
 	#[test]
 	fn proposals_before_local_group_are_ignored_without_weakening_later_validation() {

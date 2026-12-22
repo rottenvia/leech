@@ -279,6 +279,87 @@ pub(super) fn announce_video(
 	retain_sources(decoder, receivers);
 	Ok(())
 }
+fn discovery_probe(ssrc: u32) -> [u8; 74] {
+	let mut probe = [0; 74];
+	probe[..4].copy_from_slice(&[0, 1, 0, 70]);
+	probe[4..8].copy_from_slice(&ssrc.to_be_bytes());
+	probe
+}
+
+/// Room for the burst a whole picture arrives in. Windows gives a socket 64 KB, which a stream
+/// fills in a few milliseconds while the PC is busy; the rest would be lost.
+fn widen(socket: &UdpSocket) {
+	let _ = socket2::SockRef::from(socket).set_recv_buffer_size(4 * 1024 * 1024);
+}
+
+/// Reports on the video that arrived, for the server's congestion control: which packets came
+/// and when ten times a second, loss and jitter once a second.
+struct Received {
+	packets: crate::transport_feedback::TransportFeedback,
+	sources: crate::video_feedback::ReceiveReports,
+	next_packets: Instant,
+	next_sources: Instant,
+}
+
+impl Received {
+	fn new() -> Self {
+		let now = Instant::now();
+		Self {
+			packets: crate::transport_feedback::TransportFeedback::new(now.into_std()),
+			sources: crate::video_feedback::ReceiveReports::new(now.into_std()),
+			next_packets: now,
+			next_sources: now,
+		}
+	}
+
+	/// Whether this was a control packet; a sender's clock in one times the reports.
+	fn control(&mut self, crypto: &Encryption, packet: &[u8]) -> bool {
+		let Some(control) = crypto.open_rtcp(packet) else {
+			return false;
+		};
+		let now = Instant::now().into_std();
+		self.sources.sender_reports(&control, now);
+		true
+	}
+
+	/// Any packet of the call, as it came: a repeated one before it takes the lost one's place.
+	fn packet(&mut self, rtp: &crate::crypto::Rtp) {
+		if let Some(sequence) = rtp.transport_sequence {
+			self.packets.receive(sequence, Instant::now().into_std());
+		}
+	}
+
+	/// A picture's packet, a repeated one in the lost one's place.
+	fn video(&mut self, receivers: &Receivers, rtp: &crate::crypto::Rtp) {
+		if receivers.has_source(rtp.ssrc) {
+			let now = Instant::now().into_std();
+			self.sources
+				.receive(rtp.ssrc, rtp.sequence, rtp.timestamp, now);
+		}
+	}
+
+	/// The reports due now, for `Encryption::seal_rtcp`.
+	fn due(&mut self, ssrc: u32, receivers: &Receivers, now: Instant) -> Vec<([u8; 8], Vec<u8>)> {
+		let mut due = Vec::new();
+		if now >= self.next_sources {
+			self.next_sources = now + Duration::from_secs(1);
+			self.sources.retain(|source| receivers.has_source(source));
+			due.push(self.sources.report(ssrc, now.into_std()));
+		}
+		if now >= self.next_packets {
+			self.next_packets = now + Duration::from_millis(100);
+			// Two datagrams at most a turn; what is left goes with the next one.
+			for _ in 0..2 {
+				let Some(report) = self.packets.report(ssrc, now.into_std()) else {
+					break;
+				};
+				due.push((report.header, report.body));
+			}
+		}
+		due
+	}
+}
+
 fn discovery(packet: &[u8], ssrc: u32) -> Result<(IpAddr, u16), &'static str> {
 	if packet.len() != 74 || packet[..4] != [0, 2, 0, 70] || packet[4..8] != ssrc.to_be_bytes() {
 		return Err("Invalid voice UDP discovery reply");
@@ -409,11 +490,15 @@ async fn run_inner(
 	let mut udp_failures = UdpFailures::default();
 	let mut discovering = false;
 	let mut discovery_deadline = Instant::now();
+	let mut next_discovery_probe = Instant::now();
+	// What arrives is reported back, or the server has to guess how much this line can take.
+	let mut received = Received::new();
 	let mut ssrc = 0u32;
 	let mut video = crate::camera_video::Sender::default();
 	let mut video_tick = tokio::time::interval(Duration::from_millis(2));
 	video_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 	let mut mixer = crate::mixer::Mixer::default();
+	let mut limiter = crate::limiter::Limiter::default();
 	let mut stream_playout = crate::stream_playout::Playout::default();
 	let mut seq_ack: i64 = -1;
 	let mut heartbeat_ms: Option<u64> = None;
@@ -473,6 +558,10 @@ async fn run_inner(
 				let now=Instant::now();
 				if deadline.is_some_and(|d|now>=d) {return Err(negotiation_timeout(heartbeat_ms.is_some(),udp.is_some(),encryption.is_some(),&dave,resuming));}
 				if discovering && now>=discovery_deadline {return Err("Discord voice UDP discovery timed out; check the network firewall");}
+				if discovering && now>=next_discovery_probe && let Some(socket)=&udp {
+					udp_failures.send(socket,&discovery_probe(ssrc),"Voice UDP discovery failed")?;
+					next_discovery_probe=now+Duration::from_secs(1);
+				}
 				if !discovering && now>=next_udp_ping && let Some(socket)=&udp {
 					udp_keepalive(socket,&mut udp_failures,&mut udp_ping_sequence)?;
 					next_udp_ping=now+Duration::from_secs(5);
@@ -507,6 +596,7 @@ async fn run_inner(
 				// Retries of lost video packets come due between arrivals too.
 				if enabled && decoder.is_some() && let Some(crypto)=encryption.as_mut() && let Some(socket)=&udp {
 					send_nacks(&mut receivers,ssrc,crypto,socket,&mut udp_failures,false)?;
+					for (header,body) in received.due(ssrc,&receivers,now) {udp_failures.send(socket,&crypto.seal_rtcp(&header,&body)?,"Voice RTCP send failed")?;}
 				}
 				let control=*controls.borrow();
 				let camera_enabled=enabled && video.available() && control.camera!=0;
@@ -571,14 +661,15 @@ async fn run_inner(
 					// Keep the auxiliary stream close to live even if this clock misses a tick.
 					if let Some(aux)=&stream_audio && let Some(extra)=stream_playout.next(aux,control.stream_volume,true,stalled) {
 						match &mut frame {
-							Some(mixed)=>for (out,sample) in mixed.iter_mut().zip(extra.iter()) {*out=(*out+sample).clamp(-1.0,1.0);},
+							Some(mixed)=>for (out,sample) in mixed.iter_mut().zip(extra.iter()) {*out+=sample;},
 							None=>frame=Some(extra),
 						}
 					}
+					match &mut frame {Some(mixed)=>limiter.apply(mixed),None=>frame=limiter.finish()}
 					metrics.finish(crate::diagnostics::Stage::Mix, start);
 					if let Some(frame)=frame {drops = u64::from(playback.try_send(frame).is_err());}
 					if !heard && remote_audio {heard=true;emit(Status::RemoteAudio).map_err(|_|"Call interface closed")?;}
-				} else {mixer.clear();if let Some(aux)=&stream_audio {let _=stream_playout.next(aux,0,false,false);}}
+				} else {mixer.clear();limiter.reset();if let Some(aux)=&stream_audio {let _=stream_playout.next(aux,0,false,false);}}
 				metrics.poll(false, drops, stalled, 0);
 				if now >= speakers_at {
 					let mut users=[0;64];
@@ -600,13 +691,16 @@ async fn run_inner(
 					discovering=false;continue;
 				}
 				let Some(crypto)=&encryption else{continue;};
+				if received.control(crypto,&packet[..length]) {continue;}
 				let start = metrics.start();
 				let Some(mut rtp)=crypto.open(&packet[..length]) else{metrics.video(Video::OpenFailed,1);continue;};
+				if dave.ready && decoder.is_some() {received.packet(&rtp);}
 				if rtp.payload_type==102 {metrics.video(Video::Rtx,1);let Some((media,sequence))=receivers.restore_rtx(rtp.ssrc,&mut rtp.payload) else{continue;};rtp.ssrc=media;rtp.sequence=sequence;rtp.payload_type=101;}
 				if rtp.payload_type==101 {
 					metrics.video(Video::Packets,1);
 					let Some(decoder)=&decoder else{continue;};
 					if !dave.ready {metrics.video(Video::NotReady,1);continue;}
+					received.video(&receivers,&rtp);
 					for (user,frame) in receivers.push(rtp.ssrc,rtp.sequence,rtp.timestamp,rtp.marker,&rtp.payload,std::time::Instant::now()) {
 						if !dave.contains(user) {metrics.video(Video::NotReady,1);continue;}
 						let Ok(data)=dave.session.decrypt(user,davey::MediaType::VIDEO,&frame) else{receivers.require_keyframe(user);metrics.video(Video::DecryptFailed,1);continue;};
@@ -675,8 +769,10 @@ async fn run_inner(
 								if !data["modes"].as_array().is_some_and(|m|m.iter().any(|m|m.as_str()==Some(MODE))){return Err("Required voice transport encryption is unavailable");}
 								let socket=UdpSocket::bind(if address.is_ipv4(){"0.0.0.0:0"}else{"[::]:0"}).await.map_err(|_|"Could not bind voice UDP socket")?;
 								socket.connect(SocketAddr::new(address,port)).await.map_err(|_|"Could not connect voice UDP socket")?;
-								let mut probe=[0;74];probe[..4].copy_from_slice(&[0,1,0,70]);probe[4..8].copy_from_slice(&ssrc.to_be_bytes());socket.send(&probe).await.map_err(|_|"Voice UDP discovery failed")?;
-								udp=Some(socket);discovering=true;discovery_deadline=Instant::now()+Duration::from_secs(8);
+								widen(&socket);
+								socket.send(&discovery_probe(ssrc)).await.map_err(|_|"Voice UDP discovery failed")?;
+								let now=Instant::now();
+								udp=Some(socket);discovering=true;discovery_deadline=now+Duration::from_secs(8);next_discovery_probe=now+Duration::from_secs(1);
 								emit(Status::Discovering).map_err(|_|"Call interface closed")?;
 							},
 							4=>{
@@ -1039,7 +1135,7 @@ impl VideoWatch {
 		// A clean stop leaves nothing marked lost, so only elapsed time can reveal it.
 		let stalled = receivers.has_sources() && gap >= VIDEO_STALL;
 		if stalled {
-			receivers.require_all_keyframes();
+			receivers.request_all_keyframes();
 			metrics.video(Video::StallTicks, 1);
 		}
 		stalled
@@ -1219,6 +1315,9 @@ async fn run_stream_inner(
 	let mut udp_failures = UdpFailures::default();
 	let mut discovering = false;
 	let mut discovery_deadline = Instant::now();
+	// What arrives is reported back, or the server has to guess how much this line can take.
+	let mut received = Received::new();
+	let mut next_discovery_probe = Instant::now();
 	let mut audio_ssrc = 0u32;
 	let mut video_ssrc = 0u32;
 	let mut rtx_ssrc = 0u32;
@@ -1321,6 +1420,10 @@ async fn run_stream_inner(
 				history.expire(now);
 				if deadline.is_some_and(|at| now>=at) {return Err(negotiation_timeout(heartbeat_ms.is_some(),udp.is_some(),encryption.is_some(),&dave,false));}
 				if discovering && now>=discovery_deadline {return Err("Discord stream UDP discovery timed out");}
+				if discovering && now>=next_discovery_probe && let Some(socket)=&udp {
+					udp_failures.send(socket,&discovery_probe(audio_ssrc),"Stream UDP discovery failed")?;
+					next_discovery_probe=now+Duration::from_secs(1);
+				}
 				if !discovering && now>=next_udp_ping && let Some(socket)=&udp {
 					udp_keepalive(socket,&mut udp_failures,&mut udp_ping_sequence)?;
 					// While sharing, ping often enough to see the uplink queue grow.
@@ -1411,6 +1514,7 @@ async fn run_stream_inner(
 				// Retries of lost video packets come due between arrivals too.
 				if secure && decoder.is_some() && let Some(crypto)=encryption.as_mut() && let Some(socket)=&udp {
 					send_nacks(&mut receivers,audio_ssrc,crypto,socket,&mut udp_failures,true)?;
+					for (header,body) in received.due(audio_ssrc,&receivers,now) {udp_failures.send(socket,&crypto.seal_rtcp(&header,&body)?,"Stream RTCP send failed")?;}
 				}
 				if let Some(shared)=&mut share_audio
 					&& let Some(video)=video.as_mut()
@@ -1491,7 +1595,9 @@ async fn run_stream_inner(
 					}
 					continue;
 				}
+				if received.control(crypto,&packet[..length]) {continue;}
 				let Some(mut rtp)=crypto.open(&packet[..length]) else {metrics.video(Video::OpenFailed,1);continue;};
+				if dave.ready && decoder.is_some() {received.packet(&rtp);}
 				if rtp.payload_type==102 {metrics.video(Video::Rtx,1);let Some((media,sequence))=receivers.restore_rtx(rtp.ssrc,&mut rtp.payload) else{continue;};rtp.ssrc=media;rtp.sequence=sequence;rtp.payload_type=101;}
 				if rtp.payload_type==101 {metrics.video(Video::Packets,1);}
 				if !dave.ready {if rtp.payload_type==101 {metrics.video(Video::NotReady,1);}continue;}
@@ -1508,6 +1614,7 @@ async fn run_stream_inner(
 				let Some(decoder)=&decoder else {continue;};
 				if rtp.payload_type!=101 {continue;}
 				crate::stream_log::add(crate::stream_log::Count::Packets,1);
+				received.video(&receivers,&rtp);
 				for (user,frame) in receivers.push(rtp.ssrc,rtp.sequence,rtp.timestamp,rtp.marker,&rtp.payload,std::time::Instant::now()) {
 					if !dave.contains(user) {metrics.video(Video::NotReady,1);continue;}
 					let start=metrics.start();
@@ -1552,8 +1659,10 @@ async fn run_stream_inner(
 								if !data["modes"].as_array().is_some_and(|m|m.iter().any(|mode|mode.as_str()==Some(MODE))){return Err("Required stream transport encryption is unavailable");}
 								let socket=UdpSocket::bind(if address.is_ipv4(){"0.0.0.0:0"}else{"[::]:0"}).await.map_err(|_|"Could not bind stream UDP socket")?;
 								socket.connect(SocketAddr::new(address,port)).await.map_err(|_|"Could not connect stream UDP socket")?;
-								let mut probe=[0;74];probe[..4].copy_from_slice(&[0,1,0,70]);probe[4..8].copy_from_slice(&audio_ssrc.to_be_bytes());socket.send(&probe).await.map_err(|_|"Stream UDP discovery failed")?;
-								udp=Some(socket);discovering=true;discovery_deadline=Instant::now()+Duration::from_secs(8);emit(Status::Discovering).map_err(|_|"Stream interface closed")?;
+								widen(&socket);
+								socket.send(&discovery_probe(audio_ssrc)).await.map_err(|_|"Stream UDP discovery failed")?;
+								let now=Instant::now();
+								udp=Some(socket);discovering=true;discovery_deadline=now+Duration::from_secs(8);next_discovery_probe=now+Duration::from_secs(1);emit(Status::Discovering).map_err(|_|"Stream interface closed")?;
 							},
 							4=>{
 								if encryption.is_some()||udp.is_none()||discovering{return Err("Unexpected stream session description");}
@@ -1737,6 +1846,18 @@ mod tests {
 			receivers.keyframe_requests().collect::<Vec<_>>(),
 			vec![700, 800]
 		);
+		// Nothing was lost, so predictions keep decoding while the keyframe is pending. A
+		// sender slow to answer (seen with console streams) otherwise stays stalled: each
+		// tick before its keyframe's picture appears gated the predictions after it.
+		assert!(!receivers.awaiting());
+		assert!(receivers.accept(7, false));
+		assert!(watch.tick(&mut metrics, &mut receivers, Some(&decoder), later));
+		assert!(receivers.accept(7, true) && receivers.accept(7, false));
+		assert_eq!(receivers.keyframe_requests().collect::<Vec<_>>(), vec![800]);
+		// A real loss still gates until the keyframe.
+		receivers.require_keyframe(8);
+		assert!(!receivers.accept(8, false));
+		assert_eq!(receivers.keyframe_requests().collect::<Vec<_>>(), vec![800]);
 	}
 
 	async fn receive_media(socket: &UdpSocket, packet: &mut [u8]) -> (usize, SocketAddr) {
