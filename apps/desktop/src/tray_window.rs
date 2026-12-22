@@ -40,6 +40,11 @@ impl State {
 		if let Some(compositor) = &self.compositor {
 			compositor.show();
 		}
+		// Out of sight, the preview has no business with the keyboard.
+		#[cfg(feature = "demo")]
+		if crate::demo_offscreen() {
+			return;
+		}
 		ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
 		ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
 		ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
