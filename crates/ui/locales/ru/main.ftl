@@ -3539,7 +3539,7 @@ settings-storage-page-messages-and-drafts-are-cached-on-this-device-inside-bound
 # Context: storage_page
 settings-storage-page-removes-cached-messages-and-media-drafts-and-your-login-stay = Удаляет кэшированные сообщения и медиа. Черновики и ваш логин остаются.
 # Context: storage_page
-settings-storage-page-leech-does-not-collect-telemetry-or-upload-diagnostics-discord-retains = Leech не собирает телеметрию и не загружает диагностические данные. Discord сохраняет данные на стороне сервиса в соответствии со своей собственной политикой.
+settings-storage-page-statistics-and-discord-data = Leech отправляет разработчику статистику производительности и сведения о неполадках; отключить это можно в Настройки → Обновления. Сообщения, имена, серверы и каналы никогда не отправляются. Discord сохраняет данные на стороне сервиса в соответствии со своей собственной политикой.
 # Context: storage_page
 settings-storage-page-your-privacy = Ваша конфиденциальность
 # Context: cosmetic_settings
@@ -4109,7 +4109,7 @@ updates-update-settings-download-updates-in-the-background-restart-when-you-are-
 # Context: performance_statistics
 updates-performance-statistics = Статистика производительности
 # Context: performance_statistics
-updates-performance-statistics-description = Хранить время запуска, время кадров, расход памяти и качество трансляции и отправлять их разработчику Leech. Скопированная диагностика включает их. Также отправляются события подключения, чтобы найти причину выходов из аккаунта и обрывов звонков.
+updates-performance-statistics-description = Хранить время запуска, время кадров, расход памяти и качество трансляции и отправлять их разработчику Leech. Скопированная диагностика включает их. Также отправляются события подключения, сбои, зависания, проблемы со звуком и отклонённые нажатия, чтобы найти причину неполадок.
 # Context: performance_statistics
 updates-performance-notice-title = Статистика производительности
 # Context: performance_statistics

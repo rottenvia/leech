@@ -24,6 +24,11 @@ impl Status {
 		self
 	}
 
+	/// The step, without its texts, for the journal.
+	pub fn key(&self) -> &'static str {
+		self.key
+	}
+
 	pub fn text(&self) -> String {
 		let values: Vec<(&'static str, String)> = self
 			.args

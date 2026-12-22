@@ -3544,7 +3544,7 @@ settings-storage-page-messages-and-drafts-are-cached-on-this-device-inside-bound
 # Context: storage_page
 settings-storage-page-removes-cached-messages-and-media-drafts-and-your-login-stay = 會清除快取的訊息與媒體。草稿和你的登入會保留。
 # Context: storage_page
-settings-storage-page-leech-does-not-collect-telemetry-or-upload-diagnostics-discord-retains = Leech 不收集遙測資料，也不上傳診斷資訊。Discord 的服務端資料依它自己的政策保留。
+settings-storage-page-statistics-and-discord-data = Leech 會向開發者傳送效能統計和出錯記錄；可在「設定 → 更新」中關閉。絕不傳送訊息、名稱、伺服器或頻道。Discord 的服務端資料依它自己的政策保留。
 # Context: storage_page
 settings-storage-page-your-privacy = 你的隱私
 # Context: cosmetic_settings
@@ -3995,7 +3995,7 @@ updates-update-settings-download-updates-in-the-background-restart-when-you-are-
 # Context: performance_statistics
 updates-performance-statistics = 效能統計
 # Context: performance_statistics
-updates-performance-statistics-description = 保存啟動時間、影格時間、記憶體使用量和直播品質，並傳送給 Leech 的開發者。複製的診斷資訊會包含這些資料。也會傳送連線事件，用於追查登出和通話中斷。
+updates-performance-statistics-description = 保存啟動時間、影格時間、記憶體使用量和直播品質，並傳送給 Leech 的開發者。複製的診斷資訊會包含這些資料。也會傳送連線事件、當機、卡住、音訊故障和被拒絕的點擊，用於追查問題。
 # Context: performance_statistics
 updates-performance-notice-title = 效能統計
 # Context: performance_statistics

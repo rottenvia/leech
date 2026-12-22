@@ -38,7 +38,18 @@ token, message, name or ID, and at most 300 bytes each. At most 4,000 wait in me
 go into `{"at", "version", "log"}` lines of at most 200 entries with the next write. A session
 that ends is written and sent within seconds. The notice gained a line for it, and
 `logs/performance.notice` now holds `2`, so everyone who saw the shorter notice sees it once
-more before anything new is sent. Turning statistics off drops the journal too. Copied
+more before anything new is sent. Turning statistics off drops the journal too.
+
+The journal also notes what went wrong on the device, on the owner's request: the start (Leech
+version, OS build, graphics adapters, size, refresh rate and scale of each display), panics
+(source file and line, thread, and the message only when it is a fixed text or plain numbers;
+written at once), frames that froze the window for over 250 ms (how long, on which kind of
+screen, at most one line in 30 seconds), shares and watched streams starting and stopping with
+their settings, audio devices found, changed, lost and failed (counts, never a device's name),
+clicks that were refused (which kind of button and the app's own reason), update steps, and
+Leech's overlay windows opening. The same entry again in a row only counts up. The receiver
+accepts the shape unchanged. `logs/performance.notice` now holds `3`, so everyone sees the notice
+once more before any of this is sent. Copied
 sign-in failure details include the installation name and the latest 60 entries.
 
 ## Sign-in identity (November 5, 2026)

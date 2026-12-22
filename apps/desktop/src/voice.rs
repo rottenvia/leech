@@ -33,6 +33,15 @@ fn permission_mutes_microphone(
 
 const DEVICE_OPEN_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Which device, for the journal: never its name.
+fn device_kind<T>(chosen: Option<&T>) -> &'static str {
+	if chosen.is_some() {
+		"a chosen"
+	} else {
+		"the default"
+	}
+}
+
 fn device_wait(
 	deadline: &mut Option<Instant>,
 	pending: bool,
@@ -390,6 +399,14 @@ impl Voice {
 		if let Some(scan) = &self.device_scan {
 			match scan.try_recv() {
 				Ok(Ok(devices)) => {
+					client_core::journal::note(
+						"audio",
+						format!(
+							"{} inputs, {} outputs found",
+							devices.inputs.len(),
+							devices.outputs.len()
+						),
+					);
 					ui.voice_inputs = devices.inputs;
 					ui.voice_outputs = devices.outputs;
 					ui.voice_device_status =
@@ -397,6 +414,7 @@ impl Voice {
 					self.device_scan = None;
 				}
 				Ok(Err(error)) => {
+					client_core::journal::note("audio", format!("device search failed: {error}"));
 					ui.voice_device_status = error;
 					self.device_scan = None;
 				}
@@ -505,6 +523,14 @@ impl Voice {
 				input: ui.voice_input.clone(),
 				output: ui.voice_output.clone(),
 			};
+			client_core::journal::note(
+				"audio",
+				format!(
+					"device changed during the call: {} input, {} output",
+					device_kind(devices.input.as_ref()),
+					device_kind(devices.output.as_ref())
+				),
+			);
 			media.audio.set_devices(devices.clone());
 			media.devices = devices;
 			media.device_deadline = None;
@@ -539,7 +565,18 @@ impl Voice {
 			}
 		}
 		ui.voice_privacy_code = media.privacy_code.clone();
-		ui.voice_microphone_unavailable = media.audio.microphone_unavailable();
+		let microphone_lost = media.audio.microphone_unavailable();
+		if ui.voice_microphone_unavailable != microphone_lost {
+			client_core::journal::note(
+				"audio",
+				if microphone_lost {
+					"microphone unavailable in the call"
+				} else {
+					"microphone back"
+				},
+			);
+		}
+		ui.voice_microphone_unavailable = microphone_lost;
 		if ui.voice_settings_open() {
 			ui.voice_preview_level = Some(media.audio.preview_level_db());
 			ctx.request_repaint_after(Duration::from_millis(50));
@@ -593,6 +630,9 @@ impl Voice {
 		}
 		let report = failure.map_or(report, Report::Failed);
 		if media.reported != Some(report) {
+			if let Report::Failed(error) = report {
+				client_core::journal::note("voice", format!("call stopped: {error}"));
+			}
 			media.reported = Some(report);
 			reports.push(report);
 		}

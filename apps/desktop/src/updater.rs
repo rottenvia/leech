@@ -93,6 +93,8 @@ pub struct Updater {
 	demo_available: bool,
 	demo_ready: bool,
 	log: Option<Vec<ui::updates::LogEntry>>,
+	/// The last step noted in the journal.
+	noted: &'static str,
 }
 impl Updater {
 	pub fn new(demo: bool) -> Self {
@@ -115,6 +117,16 @@ impl Updater {
 			demo_available: false,
 			demo_ready: false,
 			log: None,
+			noted: "updates-status-not-checked",
+		}
+	}
+
+	/// Notes each step once, by its fixed name.
+	fn note_step(&mut self) {
+		let step = self.status.key();
+		if self.noted != step {
+			self.noted = step;
+			client_core::journal::note("update", step.trim_start_matches("updates-status-"));
 		}
 	}
 
@@ -236,6 +248,15 @@ impl Updater {
 								self.status = Status::new("updates-status-ready");
 							}
 							Err(error) => {
+								// One of them says where a backup is, under the person's name.
+								client_core::journal::note(
+									"update",
+									if error.contains(['/', '\\']) {
+										"an interrupted update needs recovery"
+									} else {
+										error.as_str()
+									},
+								);
 								self.auto_download = false;
 								self.installing = false;
 								self.status =
@@ -331,6 +352,7 @@ impl Updater {
 				}
 			}
 		}
+		self.note_step();
 		view.busy = self.job.is_some();
 		view.progress = self.job.as_ref().filter(|job| job.total > 0).map(|job| {
 			(job.progress.load(Ordering::Relaxed) as f64 / job.total as f64).min(1.0) as f32

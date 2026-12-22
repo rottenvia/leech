@@ -3511,7 +3511,7 @@ settings-storage-page-messages-and-drafts-are-cached-on-this-device-inside-bound
 # Context: storage_page
 settings-storage-page-removes-cached-messages-and-media-drafts-and-your-login-stay = キャッシュされたメッセージとメディアを削除します。下書きとログインはそのまま残ります。
 # Context: storage_page
-settings-storage-page-leech-does-not-collect-telemetry-or-upload-diagnostics-discord-retains = Leech はテレメトリを収集したり、診断をアップロードしたりしません。 Discord は、独自のポリシーに従ってサービス側のデータを保持します。
+settings-storage-page-statistics-and-discord-data = Leech はパフォーマンス統計と問題の記録を開発者に送信します。設定 → アップデートでオフにできます。メッセージ、名前、サーバー、チャンネルは送信しません。Discord は、独自のポリシーに従ってサービス側のデータを保持します。
 # Context: storage_page
 settings-storage-page-your-privacy = あなたのプライバシー
 # Context: cosmetic_settings
@@ -3957,7 +3957,7 @@ updates-update-settings-download-updates-in-the-background-restart-when-you-are-
 # Context: performance_statistics
 updates-performance-statistics = パフォーマンス統計
 # Context: performance_statistics
-updates-performance-statistics-description = 起動時間、フレーム時間、メモリ使用量、配信品質を保存し、Leech の開発者に送信します。コピーした診断情報に含まれます。サインアウトや通話の切断を調べるため、接続イベントも送信します。
+updates-performance-statistics-description = 起動時間、フレーム時間、メモリ使用量、配信品質を保存し、Leech の開発者に送信します。コピーした診断情報に含まれます。問題の原因を調べるため、接続イベント、クラッシュ、フリーズ、オーディオの不具合、受け付けなかったクリックも送信します。
 # Context: performance_statistics
 updates-performance-notice-title = パフォーマンス統計
 # Context: performance_statistics
