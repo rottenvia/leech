@@ -3777,6 +3777,7 @@ impl Desktop {
 					tokio::sync::watch::channel(discord_api::upload::Status::Preparing);
 				let (cancel, _) = tokio::sync::watch::channel(false);
 				if self.uploads.begin_upload(receive, cancel.clone()).is_ok() {
+					self.uploads.sends_message();
 					let request = uploads::UploadRequest {
 						command,
 						source,
@@ -7396,7 +7397,7 @@ impl eframe::App for Desktop {
 			self.clipboard = None;
 		}
 		if !can_attach {
-			self.uploads.cancel();
+			self.uploads.attach_denied();
 		}
 		self.uploads.poll(
 			self.state.generation,
@@ -7467,7 +7468,8 @@ impl eframe::App for Desktop {
 		if let Some(result) = self.uploads.take_public_result() {
 			self.messaging.external_upload.complete(result);
 		}
-		self.messaging.upload_busy = self.uploads.busy() || self.clipboard.is_some();
+		self.messaging.upload_busy = self.clipboard.is_some()
+			|| (self.uploads).holds(self.state.generation, self.state.selected);
 		self.messaging.attach_busy = !self.uploads.accepting();
 		self.messaging.attachment_loading = self.uploads.loading();
 		if let Some(notice) = self.uploads.take_notice() {
@@ -7808,7 +7810,7 @@ impl eframe::App for Desktop {
 			if !self.state.selected.is_some_and(|channel| {
 				self.state.can_attach(channel) || self.state.can_attach_post(channel)
 			}) {
-				self.uploads.cancel();
+				self.uploads.attach_denied();
 			}
 			if let Some(index) = self.messaging.host_attachment_requested.take()
 				&& let Some(channel) = self.state.selected
@@ -7870,7 +7872,7 @@ impl eframe::App for Desktop {
 				}
 			}
 			if std::mem::take(&mut self.messaging.remove_attachment_requested) {
-				self.uploads.remove();
+				self.uploads.drop_staged();
 				self.messaging.attachment = None;
 				self.messaging.attachment_files.clear();
 				self.messaging.attachment_previews.clear();
