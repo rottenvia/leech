@@ -23,7 +23,10 @@ use futures_util::{SinkExt, StreamExt};
 use model::{Freshness, Id, Member, MemberList};
 use std::{
 	collections::BTreeMap,
-	sync::Arc,
+	sync::{
+		Arc,
+		atomic::{AtomicBool, Ordering},
+	},
 	time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -334,6 +337,95 @@ pub struct MemberSubscription {
 	pub request: u64,
 	pub list_id: String,
 	pub ranges: Vec<[usize; 2]>,
+}
+
+/// Dispatches whose loss would leave servers, channels, permissions or relationships wrong until
+/// the next sign-in. One this client cannot read starts a fresh session instead of being skipped.
+const RESYNC: &[&str] = &[
+	"READY",
+	"GUILD_CREATE",
+	"GUILD_UPDATE",
+	"GUILD_DELETE",
+	"GUILD_MEMBER_UPDATE",
+	"GUILD_ROLE_CREATE",
+	"GUILD_ROLE_UPDATE",
+	"GUILD_ROLE_DELETE",
+	"CHANNEL_CREATE",
+	"CHANNEL_UPDATE",
+	"CHANNEL_DELETE",
+	"RELATIONSHIP_ADD",
+	"RELATIONSHIP_UPDATE",
+	"RELATIONSHIP_REMOVE",
+];
+/// The other dispatches this client reads, for the journal.
+const DISPATCHES: &[&str] = &[
+	// A fresh session would bring the same supplement again.
+	"READY_SUPPLEMENTAL",
+	"RESUMED",
+	"GUILD_MEMBERS_CHUNK",
+	"CALL_CREATE",
+	"CALL_UPDATE",
+	"CALL_DELETE",
+	"CHANNEL_INFO",
+	"VOICE_CHANNEL_START_TIME_UPDATE",
+	"VOICE_STATE_UPDATE",
+	"VOICE_SERVER_UPDATE",
+	"STREAM_CREATE",
+	"STREAM_SERVER_UPDATE",
+	"STREAM_DELETE",
+	"CHANNEL_RECIPIENT_ADD",
+	"CHANNEL_RECIPIENT_REMOVE",
+	"USER_NOTE_UPDATE",
+	"USER_UPDATE",
+	"USER_GUILD_SETTINGS_UPDATE",
+	"SESSIONS_REPLACE",
+	"USER_SETTINGS_PROTO_UPDATE",
+	"INTERACTION_SUCCESS",
+	"INTERACTION_FAILURE",
+	"INTERACTION_MODAL_CREATE",
+	"MESSAGE_CREATE",
+	"MESSAGE_ACK",
+	"PASSIVE_UPDATE_V2",
+	"MESSAGE_POLL_VOTE_ADD",
+	"MESSAGE_POLL_VOTE_REMOVE",
+	"MESSAGE_UPDATE",
+	"MESSAGE_REACTION_ADD",
+	"MESSAGE_REACTION_REMOVE",
+	"MESSAGE_REACTION_REMOVE_ALL",
+	"MESSAGE_REACTION_REMOVE_EMOJI",
+	"MESSAGE_DELETE",
+	"MESSAGE_DELETE_BULK",
+	"THREAD_CREATE",
+	"THREAD_UPDATE",
+	"THREAD_DELETE",
+	"THREAD_LIST_SYNC",
+	"THREAD_MEMBERS_UPDATE",
+	"GUILD_STICKERS_UPDATE",
+	"GUILD_EMOJIS_UPDATE",
+];
+/// The event name as one of this client's own constants, never received text.
+fn dispatch_label(name: &str) -> &'static str {
+	RESYNC
+		.iter()
+		.chain(DISPATCHES)
+		.find(|known| **known == name)
+		.unwrap_or(&"another dispatch")
+}
+/// Fresh sessions started over unreadable traffic. Past the limit such a dispatch is skipped, so
+/// a parser that always refuses cannot make the client identify in a loop.
+#[derive(Default)]
+struct Resyncs(Vec<Instant>);
+impl Resyncs {
+	const LIMIT: usize = 3;
+	const WINDOW: Duration = Duration::from_secs(30 * 60);
+	fn allow(&mut self, now: Instant) -> bool {
+		self.0.retain(|at| now.duration_since(*at) < Self::WINDOW);
+		if self.0.len() == Self::LIMIT {
+			return false;
+		}
+		self.0.push(now);
+		true
+	}
 }
 
 const MEMBER_LIST_BYTES: usize = 256 * 1024;
@@ -1145,6 +1237,10 @@ async fn run_recoverable(
 	#[cfg(test)] test_endpoints: Option<(&str, &str)>,
 ) -> Result<(), Failure> {
 	let initial_url = validated_url(&initial_url)?;
+	// An event the application refused ends the session; one this client cannot read does not.
+	let refused = AtomicBool::new(false);
+	let emit = |event| emit(event).inspect_err(|_| refused.store(true, Ordering::Relaxed));
+	let mut resyncs = Resyncs::default();
 	let activity_enabled = activity.is_some();
 	let mut activity_open = activity_enabled;
 	let mut presence_open = activity_enabled;
@@ -1583,9 +1679,16 @@ async fn run_recoverable(
 				}
 				frame = socket.next() => {
 					let frame = match frame {
-						Some(Ok(frame)) => match compression.frame(frame)? {
-							Some(frame) => Some(Ok(frame)),
-							None => continue,
+						Some(Ok(frame)) => match compression.frame(frame) {
+							Ok(Some(frame)) => Some(Ok(frame)),
+							Ok(None) => continue,
+							// The rest of the compressed stream depends on this frame.
+							Err(failure) => {
+								if !was_ready || !resyncs.allow(Instant::now()) { return Err(failure); }
+								note(format!("unreadable frame ({}); starting a fresh session", failure.label()));
+								state = ResumeState::default();
+								break;
+							}
 						},
 						Some(Err(error)) => {
 							note(format!("socket error: {error}"));
@@ -1597,7 +1700,14 @@ async fn run_recoverable(
 					};
 					match frame {
 						Some(Ok(Frame::Text(text))) => {
-							let packet: GatewayPacket = decode_gateway(text.as_bytes()).map_err(|_| diagnosed(&emit, Failure::Protocol, diagnose_packet(text.as_bytes())))?;
+							let packet: GatewayPacket = match decode_gateway(text.as_bytes()) {
+								Ok(packet) => packet,
+								Err(_) if was_ready => {
+									note(format!("unreadable packet skipped: {}", take_refusal().unwrap_or_default()));
+									continue;
+								}
+								Err(_) => return Err(diagnosed(emit, Failure::Protocol, diagnose_packet(text.as_bytes()))),
+							};
 							// Reaction and poll vote counts are additive: do not apply a repeated dispatch or
 							// move the resume cursor backwards when one is replayed.
 							if packet.op == 0
@@ -1614,22 +1724,27 @@ async fn run_recoverable(
 								}
 								7 => { note("Discord asked to reconnect (op 7)"); break },
 								9 => {
-									let resumable: bool = decode(packet.d.get().as_bytes()).map_err(|_| Failure::Protocol)?;
+									let resumable: bool = decode(packet.d.get().as_bytes()).unwrap_or(false);
 									note(format!("session invalidated (op 9), resumable: {resumable}"));
 									if !resumable { state = ResumeState::default(); }
 									emit(Event::Disconnected)?;
 									sleep(Duration::from_millis(1000 + jitter_ms(4000))).await;
 									break;
 								}
-								0 => match packet.t.as_deref().unwrap_or("") {
+								0 => {
+									let name = packet.t.as_deref().unwrap_or("");
+									let established = was_ready;
+									let _ = take_refusal();
+									// One closure, so that a dispatch this client cannot read ends here.
+									let handled = (|| -> Result<(), Failure> { match name {
 									"READY" => {
 										direct_presence=presence::Pending::default();
 										active_members=None;members_deadline=None;sent_members = !subscriptions_open;
-										let envelope = ready::decode(packet.d.get().as_bytes()).map_err(|_| diagnosed(&emit, Failure::ProtocolAt("Gateway login: invalid READY identity or relationships"), ready::diagnose(packet.d.get().as_bytes())))?;
+										let envelope = ready::decode(packet.d.get().as_bytes()).map_err(|_| diagnosed(emit, Failure::ProtocolAt("Gateway login: invalid READY identity or relationships"), ready::diagnose(packet.d.get().as_bytes())))?;
 										if envelope.user.bot { return Err(Failure::InvalidCredential); }
-										let permissions = envelope.permissions().map_err(|_| diagnosed(&emit, Failure::ProtocolAt("Gateway login: invalid permission metadata"), ready::diagnose(packet.d.get().as_bytes())))?;
+										let permissions = envelope.permissions().map_err(|_| diagnosed(emit, Failure::ProtocolAt("Gateway login: invalid permission metadata"), ready::diagnose(packet.d.get().as_bytes())))?;
 										let gates = envelope.onboarding();
-										let (mut ready, mut warnings) = envelope.navigation().map_err(|_| diagnosed(&emit, Failure::ProtocolAt("Gateway login: invalid READY guild or channel metadata"), ready::diagnose(packet.d.get().as_bytes())))?;
+										let (mut ready, mut warnings) = envelope.navigation().map_err(|_| diagnosed(emit, Failure::ProtocolAt("Gateway login: invalid READY guild or channel metadata"), ready::diagnose(packet.d.get().as_bytes())))?;
 										owner_id=Some(ready.user.id);
 										if ready.user.username.is_empty() || ready.user.username.len() > 128 || ready.user.username.chars().any(char::is_control) || ready.session_id.is_empty() || ready.session_id.chars().any(char::is_control) {
 											return Err(Failure::ProtocolAt("Gateway login: invalid account identity or session ID"));
@@ -1647,11 +1762,12 @@ async fn run_recoverable(
 										let mut roster_bytes = 0;
 										for guild in &mut ready.guilds {
 											if guild.voice_states.is_empty() { continue; }
-											if let Event::Voice(client_core::voice::Event::Snapshot { participants: mut rows, .. }) = calls.snapshot(guild, false)? {
-												roster_bytes += rows.iter().map(client_core::voice::RosterEntry::bytes).sum::<usize>();
-												if participants.len() + rows.len() > client_core::voice::MAX_ROSTER { return Err(Failure::CapacityAt("Voice roster participant limit exceeded")); }
-												if roster_bytes > client_core::voice::MAX_ROSTER_BYTES { return Err(Failure::CapacityAt("Voice roster byte limit exceeded")); }
-												participants.append(&mut rows);
+											if let Event::Voice(client_core::voice::Event::Snapshot { participants: rows, .. }) = calls.snapshot(guild, false) {
+												for row in rows {
+													if participants.len() == client_core::voice::MAX_ROSTER || roster_bytes + row.bytes() > client_core::voice::MAX_ROSTER_BYTES { break; }
+													roster_bytes += row.bytes();
+													participants.push(row);
+												}
 											}
 										}
 										let mut message_requests = Vec::new();
@@ -1715,7 +1831,7 @@ async fn run_recoverable(
 										if let Some(event) = queries.chunk(packet.d.get().as_bytes()) { emit(event)?; }
 									}
 									"READY_SUPPLEMENTAL" => {
-										let (mut extra, warnings) = ready::supplemental(packet.d.get().as_bytes()).map_err(|_| diagnosed(&emit, Failure::ProtocolAt("Gateway login: invalid supplemental guild or voice metadata"), ready::diagnose_supplemental(packet.d.get().as_bytes())))?;
+										let (mut extra, warnings) = ready::supplemental(packet.d.get().as_bytes()).map_err(|_| diagnosed(emit, Failure::ProtocolAt("Gateway login: invalid supplemental guild or voice metadata"), ready::diagnose_supplemental(packet.d.get().as_bytes())))?;
 										if warnings != model::account::Warnings::default() { emit(Event::StartupWarnings(warnings))?; }
 										if let Some(friends) = extra.merged_presences.as_ref().and_then(|m| m.friends.as_deref()).or(extra.presences.as_deref()) {
 											direct_presence.friends(friends, Instant::now(), &emit)?;
@@ -1731,11 +1847,12 @@ async fn run_recoverable(
 										let mut roster_bytes = 0;
 										for (index, guild) in extra.guilds.iter_mut().enumerate() {
 											if let Some(members) = extra.merged_members.get_mut(index) { guild.members.append(members); }
-											if let Event::Voice(client_core::voice::Event::Snapshot { participants: mut rows, .. }) = calls.snapshot(guild, true)? {
-												roster_bytes += rows.iter().map(client_core::voice::RosterEntry::bytes).sum::<usize>();
-												if participants.len() + rows.len() > client_core::voice::MAX_ROSTER { return Err(Failure::CapacityAt("Voice roster participant limit exceeded")); }
-												if roster_bytes > client_core::voice::MAX_ROSTER_BYTES { return Err(Failure::CapacityAt("Voice roster byte limit exceeded")); }
-												participants.append(&mut rows);
+											if let Event::Voice(client_core::voice::Event::Snapshot { participants: rows, .. }) = calls.snapshot(guild, true) {
+												for row in rows {
+													if participants.len() == client_core::voice::MAX_ROSTER || roster_bytes + row.bytes() > client_core::voice::MAX_ROSTER_BYTES { break; }
+													roster_bytes += row.bytes();
+													participants.push(row);
+												}
 											}
 										}
 										if !participants.is_empty() { emit(Event::Voice(client_core::voice::Event::Snapshot { partial: true, guild: None, participants }))?; }
@@ -1759,7 +1876,7 @@ async fn run_recoverable(
 												#[derive(serde::Deserialize)]
 												struct Scope { guild_id: Id, id: String }
 												if let Ok(scope) = decode::<Scope>(packet.d.get().as_bytes())
-													&& (scope.guild_id != active.subscription.guild || scope.id != active.list_id()) { continue; }
+													&& (scope.guild_id != active.subscription.guild || scope.id != active.list_id()) { return Ok(()); }
 											}
 											if let Ok(update) = &decoded && active.adopt_list(update, &retired_lists) {
 												member_diagnostics.record("reply list identity differs from the computed one; following the service");
@@ -1928,7 +2045,7 @@ async fn run_recoverable(
 									"GUILD_CREATE" => {
 										member_diagnostics.record("guild refresh received");
 										let permissions=owner_id.map(|owner|permissions::guild(packet.d.get().as_bytes(),owner)).transpose().map_err(|_|Failure::ProtocolAt("Gateway guild refresh: invalid permission metadata"))?;
-										let mut guild: GuildDto = decode(packet.d.get().as_bytes()).map_err(|_| Failure::ProtocolAt("Gateway guild refresh: unsupported guild payload"))?;
+										let mut guild: GuildDto = decode_gateway(packet.d.get().as_bytes()).map_err(|_| Failure::ProtocolAt("Gateway guild refresh: unsupported guild payload"))?;
 										if guild.channels.len() + calls.allowed.len() > MAX_NAV { return Err(Failure::Capacity); }
 										if !known_guilds.contains(&guild.id) {
 											if known_guilds.len() >= MAX_NAV { return Err(Failure::Capacity); }
@@ -1952,7 +2069,7 @@ async fn run_recoverable(
 											}
 											emit(event)?;
 										}
-										emit(calls.snapshot(&mut guild, false)?)?;
+										emit(calls.snapshot(&mut guild, false))?;
 										if let Some(stickers) = guild.stickers { emit(Event::GuildStickers { guild: guild.id, stickers: discord_protocol::stickers::guild_catalog(stickers.0, guild.id).map_err(|_| Failure::Protocol)? })?; }
 										if let Some(emojis) = guild.emojis { emit(Event::GuildEmojis { guild: guild.id, emojis: emojis.0 })?; }
 									}
@@ -1985,11 +2102,24 @@ async fn run_recoverable(
 										emit(Event::Permissions(client_core::permissions::Event::RoleRemoved {guild,id}))?;
 									}
 									_ => gateway_diagnostics.record(ignored_dispatch_label(packet.t.as_deref())),
-								},
+									} Ok(()) })();
+									if let Err(failure) = handled {
+										let cause = take_refusal().unwrap_or_else(|| failure.label().to_owned());
+										let label = dispatch_label(name);
+										note(format!("{label} not accepted: {cause}"));
+										if !established || refused.load(Ordering::Relaxed) || failure == Failure::InvalidCredential { return Err(failure); }
+										if RESYNC.contains(&name) && resyncs.allow(Instant::now()) {
+											note("starting a fresh session to read it again");
+											state = ResumeState::default();
+											break;
+										}
+										// Without a READY there is no session to carry on with.
+										if ready_at.is_none() { return Err(failure); }
+									}
+								}
 								_ => {
-									gateway_diagnostics.record("unsupported opcode; connection stopped");
-									note(format!("unsupported opcode {}; connection stopped", packet.op));
-									return Err(Failure::Protocol);
+									gateway_diagnostics.record("unsupported opcode ignored");
+									note(format!("unknown opcode {} ignored", packet.op));
 								},
 							}
 						}
@@ -2001,7 +2131,7 @@ async fn run_recoverable(
 						}
 						Some(Ok(Frame::Ping(data))) => { if !matches!(timeout(Duration::from_secs(5), socket.send(Frame::Pong(data))).await, Ok(Ok(()))) { break; } }
 						Some(Ok(Frame::Pong(_))) => {},
-						Some(Ok(Frame::Binary(_))) => { note("unexpected binary frame; connection stopped"); return Err(Failure::Protocol) },
+						Some(Ok(Frame::Binary(_))) => note("unexpected binary frame ignored"),
 						_ => { note("socket ended without a close frame"); break },
 					}
 				}

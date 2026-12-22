@@ -1,5 +1,17 @@
 # Discord compatibility — checked 2026-09-10
 
+## Messages Leech cannot read — December 22, 2026
+
+- **Gateway:** after READY one unreadable dispatch no longer ends the session. The journal gets
+  the event's name (one of Leech's own constants) and which parser refused it, and the event is
+  skipped. For the ones that carry server, channel, role, own member or relationship state,
+  Leech starts a fresh session instead, at most three times in 30 minutes, and skips them after
+  that. Unknown opcodes and binary frames are ignored. A refused login still ends the session.
+- **Large servers:** `GUILD_CREATE` may use the whole 64 MiB Gateway budget instead of the
+  4 MiB of one REST reply.
+
+Checked against a local HTTP server and recorded-shape frames; live behavior is unverified.
+
 ## Call options and region — October 16, 2026
 
 The call bar's options menu follows Discord's: Grid View, Show My Own Camera and Show
