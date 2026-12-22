@@ -640,6 +640,10 @@ impl Receivers {
 					.map(|(ssrc, _, _)| *ssrc)
 			})
 	}
+	/// Whether this video source was announced.
+	pub fn has_source(&self, ssrc: u32) -> bool {
+		self.sources.iter().any(|(known, _, _)| *known == ssrc)
+	}
 	/// Whether any sender still owes this receiver a keyframe.
 	pub fn awaiting(&self) -> bool {
 		!self.awaiting_keyframe.is_empty()
