@@ -219,9 +219,10 @@ pub(crate) fn hold(home: (i32, i32), press: bool) -> bool {
 /// The controller gives the cursor back: where this PC's own pointer went meanwhile.
 pub(crate) fn release() -> (i32, i32) {
 	let _cursor = cursor();
-	HOLD.store(FREE, Ordering::Release);
-	THERE.store(false, Ordering::Release);
-	wake_drawer();
+	if HOLD.swap(FREE, Ordering::AcqRel) != FREE {
+		THERE.store(false, Ordering::Release);
+		wake_drawer();
+	}
 	unpack(HOME.load(Ordering::Acquire))
 }
 
@@ -616,10 +617,11 @@ mod windows_cursor {
 			// Everything but the controller's input, which the injector marks, is this PC's own
 			// hand: also when mouse software replays it and Windows calls it injected.
 			if ![INJECTED_MARK, REPLAY_MARK].contains(&info.dwExtraInfo) {
+				// Also what is held back below: the hand that scrolls is not at rest.
+				TOUCHED.store(clock(), Ordering::Release);
 				if own(wparam.0 as u32, info) {
 					return LRESULT(1);
 				}
-				TOUCHED.store(clock(), Ordering::Release);
 			}
 		}
 		// SAFETY: forwards this call's own arguments down the hook chain.

@@ -733,8 +733,9 @@ Roblox was on the owner's PC). An elevated copy of Leech now replays the input f
 - **Lifetime.** The helper belongs to the session. Declining the setup,
   ending control, losing the connection, quitting Leech or Leech crashing closes the pipe and
   the helper exits; a helper nobody connects to within 10 s, or whose parent is gone first,
-  exits too. If a write fails, Leech drops the helper, goes back to its own `SendInput` and
-  tells the host; it does not ask again in that session.
+  exits too. Whatever the controller still held when the pipe closed goes up first: a Leech that
+  crashed or was ended cannot let go of it. If a write fails, Leech drops the helper, goes back to
+  its own `SendInput` and tells the host; it does not ask again in that session.
 
 What remains: while the helper runs, the controller can do anything an administrator at this PC
 can, and any program that can drive the non-elevated Leech (programs of the same user can)
@@ -785,8 +786,9 @@ app: the hand that moves has it, and the host's own hand always wins.
   held snapshots bring it again.
 - **A game hides the cursor** (for more than 250 ms, because typing hides it too). There is no
   pointer to keep apart: both hands reach the game, as two mice on one PC do, and nothing is held
-  back. Before 0.1.36 each hand blocked the other's mouse there, so the view stood still while the
-  other one held a button.
+  back. The same goes for a game that hides it only once the controller's button is down; the
+  host's cursor is home again after the button is up. Before 0.1.36 each hand blocked the other's
+  mouse there, so the view stood still while the other one held a button.
 
 The stand-in and the controller's pointer are click-through windows that no capture shows. The
 controller's is their own arrow, in their scheme and size (`POINTER`, its premultiplied pixels in
@@ -795,7 +797,8 @@ and fades 2.5 s after it rests. The cursor moves by `SetCursorPos`, which no hoo
 the hook reports without the injector's mark is the host's hand, also when mouse software replays
 it. Where Windows skips the hook (a program running as administrator under the pointer), a cursor
 that is not where the controller put it counts as the host's hand too. The session ends with a
-journal line of how often the host pressed and took the cursor back.
+journal line of how often the host pressed and took the cursor back. It has a connection of its
+own, so it goes on while the call reconnects.
 
 The picture no longer contains the host's cursor. Its place and the look of the cursor under the
 controller go out beside it (`PLACE`, 12 bytes, up to every 8 ms while something changes and every

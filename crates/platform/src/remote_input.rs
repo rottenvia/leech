@@ -364,10 +364,22 @@ impl Injector {
 		{
 			self.hover(out, at);
 		}
+		if !self.buttons.is_empty() {
+			// A game that hid the cursor on the press takes both hands from then on.
+			if self.lent.is_some()
+				&& self.in_game(out)
+				&& let Some(home) = out.release()
+				&& let Some(lent) = &mut self.lent
+			{
+				lent.home = home;
+				lent.put = None;
+			}
+			return;
+		}
 		let Some(lent) = self.lent else {
 			return;
 		};
-		if !self.buttons.is_empty() || (!now && lent.due.is_none_or(|due| Instant::now() < due)) {
+		if !now && lent.due.is_none_or(|due| Instant::now() < due) {
 			return;
 		}
 		self.lent = None;
@@ -595,10 +607,8 @@ impl Injector {
 				let moves = dx != 0 || dy != 0;
 				let game = self.in_game(out);
 				if game || self.pinned(out) {
-					if self.buttons.is_empty() {
-						// No pointer to keep apart: both hands turn the view.
-						self.settle_to(out, true);
-					}
+					// No pointer to keep apart: both hands turn the view.
+					self.settle_to(out, true);
 					self.at = None;
 					self.drag.trail.clear();
 					if moves {
@@ -1409,6 +1419,44 @@ mod tests {
 		};
 		injector.apply_to(&mut out, still, false, true);
 		assert!(out.take().is_empty());
+	}
+
+	#[test]
+	fn a_game_that_hides_the_cursor_on_the_press_takes_both_hands_too() {
+		let mut out = Recorder {
+			pointer: Some(HOME),
+			moving: true,
+			..Recorder::default()
+		};
+		let mut injector = Injector::new(SCREEN);
+		injector.apply_to(&mut out, to(0.5, 0.5), false, true);
+		injector.apply_to(&mut out, click(RIGHT, true), false, true);
+		assert_eq!(out.held, Some((HOME, true)));
+		// The game hides the cursor while the button is held. This PC's own hand has its mouse
+		// again as soon as that is no moment of typing, also when the controller holds still.
+		out.captured = true;
+		injector.settle_to(&mut out, false);
+		assert!(out.held.is_some());
+		std::thread::sleep(GAME_AFTER);
+		out.wandered = (7, -4);
+		injector.settle_to(&mut out, false);
+		assert!(out.held.is_none());
+		out.take();
+		injector.apply_to(&mut out, to(0.6, 0.5), false, true);
+		assert_eq!(out.take(), [MOTION]);
+		// The button goes up, the game shows the cursor where it was pressed: it still goes home.
+		out.captured = false;
+		injector.apply_to(&mut out, click(RIGHT, false), false, true);
+		out.take();
+		std::thread::sleep(RESTORE_AFTER);
+		injector.settle_to(&mut out, false);
+		assert_eq!(
+			out.take(),
+			[Out::Absolute {
+				x: HOME.0 + 7,
+				y: HOME.1 - 4
+			}]
+		);
 	}
 
 	#[test]
