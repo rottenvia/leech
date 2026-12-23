@@ -234,8 +234,6 @@ pub struct Viewing {
 	/// Where the pointer of the one there is, as fractions of the other screen, while it shows.
 	pub their_pointer: Option<(f32, f32)>,
 	pub their_shape: Option<Pointer>,
-	/// When it last moved, for the name beside it.
-	their_moved: (Option<(f32, f32)>, f64),
 	/// What the cursor there looks like under this one.
 	pub look: egui::CursorIcon,
 	/// `relative` for a while already: Windows also hides a pointer for a moment while typing.
@@ -301,7 +299,6 @@ impl Viewing {
 			pointer_shown: false,
 			their_pointer: None,
 			their_shape: None,
-			their_moved: (None, f64::NEG_INFINITY),
 			look: egui::CursorIcon::Default,
 			settled: false,
 			dragging: false,
@@ -2795,57 +2792,6 @@ fn paint_their_pointer(ui: &egui::Ui, viewing: &Viewing, content: egui::Rect) {
 	);
 }
 
-/// Whose pointer that is, beside it while it moves and for a moment after.
-fn paint_their_name(ui: &egui::Ui, viewing: &mut Viewing, content: egui::Rect, now: f64) {
-	if viewing.their_moved.0 != viewing.their_pointer {
-		// Where it first shows is no motion.
-		let moved = viewing.their_moved.0.is_some() && viewing.their_pointer.is_some();
-		let since = if moved { now } else { viewing.their_moved.1 };
-		viewing.their_moved = (viewing.their_pointer, since);
-	}
-	let rested = (now - viewing.their_moved.1) as f32;
-	let (Some((x, y)), true) = (viewing.their_pointer, rested < 1.8) else {
-		return;
-	};
-	let fade = 1.0 - ((rested - 1.4) / 0.4).clamp(0.0, 1.0);
-	let mut job = egui::text::LayoutJob::simple_singleline(
-		viewing.name.clone(),
-		egui::FontId::new(11.5, design::medium_family(ui.ctx())),
-		egui::Color32::WHITE.gamma_multiply(fade),
-	);
-	job.wrap.max_rows = 1;
-	job.wrap.max_width = 140.0;
-	let name = ui.painter().layout_job(job);
-	let tip = content.min + egui::vec2(x, y) * content.size();
-	let size = name.size() + egui::vec2(14.0, 6.0);
-	// Inside the screen, on the pointer's other side near its edges.
-	let beside = |at: f32, away: f32, length: f32, end: f32| {
-		if at + away + length <= end {
-			at + away
-		} else {
-			at - 6.0 - length
-		}
-	};
-	let pill = egui::Rect::from_min_size(
-		egui::pos2(
-			beside(tip.x, 13.0, size.x, content.right()),
-			beside(tip.y, 18.0, size.y, content.bottom()),
-		),
-		size,
-	);
-	ui.painter().rect_filled(
-		pill,
-		size.y * 0.5,
-		egui::Color32::from_black_alpha((190.0 * fade) as u8),
-	);
-	ui.painter().galley(
-		pill.center() - name.size() * 0.5,
-		name,
-		egui::Color32::WHITE,
-	);
-	ui.ctx().request_repaint();
-}
-
 /// Why the other screen cannot be steered yet, as a title and a detail, with a spinner while
 /// something is still on its way.
 pub(crate) fn screen_status(viewing: &Viewing) -> Option<(String, String, bool)> {
@@ -2967,13 +2913,21 @@ fn controlled_screen(
 			viewing.permission,
 			Some(Permission::Mouse | Permission::Full)
 		);
+	let dragging = viewing.dragging || !viewing.held.is_empty();
 	// A pointer hidden for a moment (Windows hides it while typing) does not lock this one,
-	// but one hidden or held in place by a drag turns the view in a game.
+	// but one hidden or held in place by a drag turns the view in a game. Such a drag's own
+	// pointer is free as soon as the button is up, before word of it comes from over there.
 	let since_id = egui::Id::unique("remote-relative-since");
 	let since = if viewing.relative {
-		ui.data_mut(|data| *data.get_temp_mut_or_insert_with(since_id, || now))
+		ui.data_mut(|data| {
+			let (since, by_drag) = data.get_temp_mut_or_insert_with(since_id, || (now, dragging));
+			if dragging && *by_drag {
+				*since = now;
+			}
+			*since
+		})
 	} else {
-		ui.data_mut(|data| data.remove::<f64>(since_id));
+		ui.data_mut(|data| data.remove::<(f64, bool)>(since_id));
 		now
 	};
 	viewing.settled = viewing.relative && now - since >= 0.25;
@@ -2981,13 +2935,11 @@ fn controlled_screen(
 		ui.ctx()
 			.request_repaint_after(std::time::Duration::from_millis(260));
 	}
-	let dragging = viewing.dragging || !viewing.held.is_empty();
 	let lock = mouse && (viewing.settled || viewing.relative && dragging);
 	let hide = lock && !viewing.pointer_shown;
 	if mouse && !lock {
 		ui.ctx().set_cursor_icon(viewing.look);
 	}
-	paint_their_name(ui, viewing, content, now);
 	if mouse && !viewing.direct {
 		collect_pointer(ui, viewing, content);
 	}

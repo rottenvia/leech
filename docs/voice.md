@@ -770,9 +770,11 @@ an earlier place although a later one had arrived, sends plain motion from then 
 controller (`pinned` in the state, at once instead of with the next 100 ms tick). The controller's
 pointer stays where the button went down, still visible, until the button is up.
 
-**Two pointers (0.1.36).** Windows has one cursor, and two hands use it here
+**Two pointers (0.1.36, in games since 0.1.37).** Windows has one cursor, and two hands use it here
 (`platform/src/peer_cursor.rs`, `remote_input.rs`). The rule is the same on every PC and in every
-app: the hand that moves has it, and the host's own hand always wins.
+app and game: whoever holds a button has the cursor, or the view, until they let go, and the other
+hand moves only its own pointer. While nobody holds one, the hand that moves has it, and the host's
+own hand wins.
 
 - **The host's hand rests** (350 ms without its mouse). The cursor follows the controller, so
   everything under their pointer answers as it does to a mouse: hover, menus, tooltips, the text
@@ -784,15 +786,33 @@ app: the hand that moves has it, and the host's own hand always wins.
   the cursor for a press, the wheel or a drag only, then gives it back 60 ms later. The host's
   motion moves the stand-in meanwhile. While the host drags, the controller's press waits; the
   held snapshots bring it again.
-- **A game hides the cursor** (for more than 250 ms, because typing hides it too). There is no
-  pointer to keep apart: both hands reach the game, as two mice on one PC do, and nothing is held
-  back. The same goes for a game that hides it only once the controller's button is down; the
-  host's cursor is home again after the button is up. Before 0.1.36 each hand blocked the other's
-  mouse there, so the view stood still while the other one held a button.
+- **The controller turns a view with a button.** The game hides the cursor or holds it in place and
+  gets the controller's motion. The host's motion moves the stand-in and nothing else. After the
+  button goes up the cursor goes home as soon as the game shows it again.
+- **The host turns a view with a button.** The controller's motion moves their drawn pointer and
+  never reaches the game, and their presses and wheel wait. Their own pointer is not locked: `State`
+  says `relative_mouse` only for the controller's own view.
+- **A game always hides the cursor**, as a shooter does (for more than 250 ms with no button down,
+  because typing hides it too). There is no pointer to draw. The host's hand turns the view while it
+  moves or holds a button, the controller's when it rests, and a button the controller holds keeps
+  the view theirs. The cursor is never moved there.
+
+A host's press always takes the cursor back, also from a drag. Fewer than 4 px in a row are a bumped
+desk and take nothing.
+
+**Games that read the mouse themselves (0.1.37).** A low-level hook keeps an event from the cursor
+and from windows, but raw input has it already: of 20 motions the hook held back, raw input saw all
+20. While the controller holds a button, Leech therefore reads the host's mouse as raw input too and
+sends the exact opposite counts after each motion and wheel step (`UNDO_MARK`). The hook holds
+those back as well, so the cursor stays, and in the game the two cancel out.
+
+In 0.1.36 both hands reached such a game at once, as two mice on one PC do. In practice that was a
+fight: each one's motion turned the other one's view, and holding the right button pulled the
+host's pointer along.
 
 The stand-in and the controller's pointer are click-through windows that no capture shows. The
 controller's is their own arrow, in their scheme and size (`POINTER`, its premultiplied pixels in
-pieces of 1152 bytes, again every two seconds; at most 128 px a side), with their name beside it,
+pieces of 1152 bytes, again every two seconds; at most 128 px a side), without a name since 0.1.37,
 and fades 2.5 s after it rests. The cursor moves by `SetCursorPos`, which no hook reports, so what
 the hook reports without the injector's mark is the host's hand, also when mouse software replays
 it. Where Windows skips the hook (a program running as administrator under the pointer), a cursor
@@ -802,10 +822,17 @@ own, so it goes on while the call reconnects.
 
 The picture no longer contains the host's cursor. Its place and the look of the cursor under the
 controller go out beside it (`PLACE`, 12 bytes, up to every 8 ms while something changes and every
-250 ms otherwise), and its picture as `POINTER` in the other direction. The viewer draws it, with
-the host's name while it moves, so it keeps up with the hand and costs no picture. The viewer's own
-pointer takes the shape the cursor has there. A viewer before 0.1.36 does not see the host's
-pointer.
+250 ms otherwise), and its picture as `POINTER` in the other direction. The viewer draws it, so it
+keeps up with the hand and costs no picture. The viewer's own pointer takes the shape the cursor has
+there. A viewer before 0.1.36 does not see the host's pointer.
+
+**Turning the PC off (0.1.37).** The controller cannot (`platform/src/power_guard.rs`). A press on
+the Start menu's power button is refused, by mouse and by Enter or Space; UI Automation finds it by
+its `PowerButton` id, which is the same in every language. So are the power and sleep keys. Every
+other way to shut down, restart or sign out ends in `WM_QUERYENDSESSION`, which Leech refuses with a
+reason when the controller pressed something within the last minute and the host did not press a
+mouse button since. Windows then asks the host, on a screen no remote input reaches. A forced
+shutdown (`shutdown /f`) cannot be refused, nor can sleep by another way than the button or the key.
 
 **Another window (0.1.29).** Alt+Tab and the Windows key switch windows on the controller's own
 PC, and control waits until they come back; before 0.1.29 the Windows key ended it. Before 0.1.30
@@ -916,15 +943,31 @@ Leech does not use.
   size (from 0.1.31; before, 1080p or 720p, so a 1440p screen arrived scaled down and blurred),
   up to 3440×1440 worth of pixels, larger displays scaled to fit; at 60 a second, or 120 as
   described under Latency; low-latency CBR without B-frames; no cursor is in the picture. Frames go in datagrams of at most 1200 bytes,
-  keyframes paced 32 fragments per millisecond. From 0.1.30 one repair (`REPAIR`, XOR) follows for
-  every eight fragments and makes up for any one of them. Neighbours belong to different repairs,
-  so a short run of losses is covered too. An incomplete frame is dropped after 150 ms
-  or when a newer one completes, then frames wait for a keyframe, asked at most every 300 ms.
-  Loss reports every 500 ms scale the bitrate ×0.75 above 3 % loss or 40 ms of queue, hold it
-  above 1 % or 15 ms, and ×1.1 otherwise, from 8 Mbps up to about 0.16 bits a pixel at 60 a
-  second (20 Mbps at 1080p, 35 at 1440p, at most 60). The queue is the smoothed round trip
-  (pings every 200 ms) above the lowest seen, so the rate settles before a router's buffer
-  turns into delay (0.1.31; before, only loss counted, capped at 12 Mbps).
+  spread over about 5 ms (8 to 32 a millisecond), because a whole frame at line speed overruns a
+  router or Wi-Fi well below the rate they carry. Pointers, states and sound go out in between.
+  - *Repairs.* From 0.1.30 one repair (`REPAIR`, XOR) follows for every eight fragments and makes
+    up for any one of them. Neighbours belong to different repairs, so a short run of losses is
+    covered too.
+  - *Resends (0.1.37).* What no repair covers is asked for by number (`RESEND`) 2 ms after
+    something later arrived, or after 10 ms of silence; frames after it wait and are decoded in
+    order. The host keeps its last 32 frames and sends the pieces again as ordinary `VIDEO`
+    under new counters, for at most a quarter of the bitrate, whatever is asked. After two asks
+    of 1.25 round trips and 8 ms each (56 ms at a 16 ms round trip, never over 150 ms) the frame
+    is given up and a keyframe asked for, at most every 300 ms. Before, any frame that a repair
+    could not complete cost a keyframe. Either side may be older: an older host ignores the
+    request, and after three frames in vain the viewer stops waiting for it.
+  - *Bitrate.* From 8 Mbps up to about 0.16 bits a pixel at 60 a second (20 Mbps at 1080p, 35 at
+    1440p, at most 60), decided with the viewer's loss reports every 500 ms by the rate control
+    of screen shares (`video::Rate`): it grows until loss or a queue shows a limit, stays just
+    under it and tries it again after 10, 20, 40 and 80 s in 2 % steps. The queue is what the
+    last two pings (every 200 ms) both took above the quietest one: 15 ms stops growth, 40 ms
+    cuts. Before 0.1.37 it grew by a tenth with every report until it lost 3 %, fell by a
+    quarter and climbed into the same limit again, every few seconds.
+  - The journal's line about a viewing session counts keyframes asked, fragments resent and
+    pictures given up.
+
+  `remote/sim.rs` plays the real host and viewer code over a simulated network; its `table` test
+  (on request) prints how each kind of network fares.
 - **Audio:** the PC's sound as 20 ms Opus frames, only while allowed; the controller plays it
   on the default output with a 60 ms prefill and drops above 200 ms.
 - **Input:** batched per frame and sent in the same frame (before 0.1.25 it waited for the

@@ -42,6 +42,7 @@ pub use windows_mouse::{RawMouse, in_front, place, pointer};
 #[cfg(target_os = "windows")]
 mod windows_mouse {
 	use super::{MouseButton, MouseEvent, push};
+	use crate::remote_input::{INJECTED_MARK, UNDO_MARK};
 	use std::sync::atomic::{AtomicIsize, Ordering};
 	use std::sync::mpsc;
 	use std::thread::JoinHandle;
@@ -143,10 +144,24 @@ mod windows_mouse {
 		pub fn start(
 			events: impl FnMut(&[MouseEvent]) + Send + 'static,
 		) -> Result<Self, &'static str> {
+			Self::start_every(GAP, events)
+		}
+
+		/// The same without waiting for more: each motion as it comes.
+		pub(crate) fn start_at_once(
+			events: impl FnMut(&[MouseEvent]) + Send + 'static,
+		) -> Result<Self, &'static str> {
+			Self::start_every(Duration::ZERO, events)
+		}
+
+		fn start_every(
+			gap: Duration,
+			events: impl FnMut(&[MouseEvent]) + Send + 'static,
+		) -> Result<Self, &'static str> {
 			let (ready, started) = mpsc::sync_channel(1);
 			let thread = std::thread::Builder::new()
 				.name("raw-mouse".to_owned())
-				.spawn(move || run(events, &ready))
+				.spawn(move || run(gap, events, &ready))
 				.map_err(|_| "Could not start the mouse thread")?;
 			match started.recv().unwrap_or(Err("The mouse thread stopped")) {
 				Ok(thread_id) => Ok(Self {
@@ -192,6 +207,7 @@ mod windows_mouse {
 	}
 
 	fn run(
+		gap: Duration,
 		mut events: impl FnMut(&[MouseEvent]),
 		ready: &mpsc::SyncSender<Result<u32, &'static str>>,
 	) {
@@ -229,7 +245,7 @@ mod windows_mouse {
 				timeBeginPeriod(1);
 				let _ = ready.send(Ok(GetCurrentThreadId()));
 			}
-			pump(&mut events);
+			pump(gap, &mut events);
 			// SAFETY: matches the call above.
 			unsafe { timeEndPeriod(1) };
 			register(before.unwrap_or(RAWINPUTDEVICE {
@@ -245,13 +261,13 @@ mod windows_mouse {
 		let _ = unsafe { DestroyWindow(window) };
 	}
 
-	fn pump(events: &mut impl FnMut(&[MouseEvent])) {
+	fn pump(gap: Duration, events: &mut impl FnMut(&[MouseEvent])) {
 		let mut pending = Vec::new();
 		let mut sent = Instant::now();
 		let mut settled = true;
 		loop {
 			let due = if !pending.is_empty() {
-				Some(sent + GAP)
+				Some(sent + gap)
 			} else {
 				(!settled).then(|| sent + SETTLE)
 			};
@@ -277,7 +293,7 @@ mod windows_mouse {
 			let urgent = pending
 				.iter()
 				.any(|event| !matches!(event, MouseEvent::Motion { .. }));
-			if !pending.is_empty() && (urgent || now >= sent + GAP) {
+			if !pending.is_empty() && (urgent || now >= sent + gap) {
 				events(&pending);
 				pending.clear();
 				(sent, settled) = (now, false);
@@ -306,6 +322,10 @@ mod windows_mouse {
 		}
 		// SAFETY: the header says the data is a mouse's; a plain query.
 		let (mouse, swapped) = unsafe { (input.data.mouse, GetSystemMetrics(SM_SWAPBUTTON) != 0) };
+		// What Leech itself puts in is nobody's hand.
+		if (INJECTED_MARK..=UNDO_MARK).contains(&(mouse.ulExtraInformation as usize)) {
+			return;
+		}
 		// Programs that move the pointer come without a device.
 		let device = input.header.hDevice.0 as isize;
 		if device != 0 && (mouse.lLastX != 0 || mouse.lLastY != 0) {

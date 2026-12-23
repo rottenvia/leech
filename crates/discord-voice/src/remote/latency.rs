@@ -113,7 +113,6 @@ fn measure(moving: bool) {
 	.unwrap();
 	let host = Host::start(
 		host_link,
-		"Test",
 		HostConfig {
 			permission: Some(Permission::Keyboard),
 			paused: true,
@@ -197,4 +196,108 @@ fn measure(moving: bool) {
 		at(1.0)
 	);
 	assert!(missed < 5, "{missed} changes never arrived");
+}
+
+/// How evenly the host's own pointer moves on the viewer's screen while pictures go out beside
+/// it. The pointer is a made up one: the real one is never touched.
+#[test]
+#[ignore = "captures the primary display; run by hand on Windows"]
+fn their_pointer_is_smooth_on_this_pc() {
+	const WIDTH: i32 = 1000;
+	// SAFETY: plain values; the pseudo handle needs no closing.
+	let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
+	let runtime = tokio::runtime::Builder::new_multi_thread()
+		.worker_threads(2)
+		.enable_all()
+		.build()
+		.unwrap();
+	let done = Arc::new(AtomicBool::new(false));
+	let stop = done.clone();
+	let start = Instant::now();
+	let hand = std::thread::spawn(move || {
+		// SAFETY: as above.
+		let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
+		let window = blinker(AT.0);
+		let mut bright = false;
+		while !stop.load(Ordering::Acquire) {
+			// A pixel a millisecond, so where it is says when it was there.
+			let at = start.elapsed().as_millis() as i32 % WIDTH;
+			*super::host::TEST_PLACE.lock().unwrap() = Some((at, 100));
+			bright = !bright;
+			fill(window, bright);
+			std::thread::sleep(Duration::from_millis(1));
+		}
+		*super::host::TEST_PLACE.lock().unwrap() = None;
+		// SAFETY: the window made above.
+		let _ = unsafe { DestroyWindow(window) };
+	});
+	let (host_link, viewer_link) = runtime.block_on(pair(94));
+	let (woken, wakes) = mpsc::sync_channel(256);
+	let viewer = Viewer::start(viewer_link, runtime.handle(), move || {
+		let _ = woken.try_send(());
+	})
+	.unwrap();
+	let host = Host::start(
+		host_link,
+		HostConfig {
+			permission: Some(Permission::Keyboard),
+			paused: true,
+			audio: false,
+			dpi: None,
+		},
+		runtime.handle(),
+		|| {},
+	)
+	.unwrap();
+	let (warm, end) = (Duration::from_secs(4), Duration::from_secs(16));
+	let begun = Instant::now();
+	let (mut last, mut before) = (None, None);
+	let (mut gaps, mut lags, mut pictures) = (Vec::new(), Vec::new(), 0);
+	while begun.elapsed() < end {
+		let _ = wakes.recv_timeout(Duration::from_millis(100));
+		let now = Instant::now();
+		let measuring = begun.elapsed() > warm;
+		pictures += u32::from(viewer.take_picture().is_some() && measuring);
+		let status = viewer.status();
+		if status.their_pointer == last || status.screen.0 == 0 {
+			continue;
+		}
+		last = status.their_pointer;
+		if let (Some((x, _)), true) = (last, measuring) {
+			let was = (x * status.screen.0 as f32) as i32;
+			let is = now.duration_since(start).as_millis() as i32 % WIDTH;
+			// Its pixel may round to the next one, which is nobody's delay.
+			lags.push(f64::from(
+				(is - was + WIDTH / 2).rem_euclid(WIDTH) - WIDTH / 2,
+			));
+			if let Some(before) = before {
+				gaps.push(now.duration_since(before).as_secs_f64() * 1000.0);
+			}
+		}
+		before = Some(now);
+	}
+	host.end();
+	done.store(true, Ordering::Release);
+	let _ = hand.join();
+	let seconds = (end - warm).as_secs_f64();
+	let line = |what: &str, values: &mut Vec<f64>| {
+		values.sort_by(f64::total_cmp);
+		let at = |share: f64| values[((values.len() - 1) as f64 * share) as usize];
+		println!(
+			"{what}: median {:.1} ms, p95 {:.1}, p99 {:.1}, worst {:.1}",
+			at(0.5),
+			at(0.95),
+			at(0.99),
+			at(1.0)
+		);
+		at(0.95)
+	};
+	println!(
+		"their pointer moved {:.0} times a second beside {:.0} pictures",
+		gaps.len() as f64 / seconds,
+		f64::from(pictures) / seconds
+	);
+	let gap = line("between two moves", &mut gaps);
+	line("behind the hand", &mut lags);
+	assert!(gap < 25.0, "it stutters");
 }

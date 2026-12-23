@@ -186,7 +186,9 @@ struct Knee {
 /// unused never grows it, so motion afterwards cannot burst past the uplink.
 pub(crate) struct Rate {
 	pub target: u32,
-	maximum: u32,
+	pub maximum: u32,
+	/// Queueing that stops growth, and that cuts.
+	pub queue: [Duration; 2],
 	knee: Option<Knee>,
 	at: Instant,
 	grown: Instant,
@@ -213,6 +215,7 @@ impl Rate {
 		Self {
 			target: START_BITRATE.min(maximum),
 			maximum,
+			queue: [QUEUE_HOLD, QUEUE_CUT],
 			knee: None,
 			at: now,
 			grown: now,
@@ -319,16 +322,17 @@ impl Rate {
 			.map_or(self.maximum, |(limit, _)| limit.min(self.maximum))
 			.max(floor);
 		let queued = self.trip.queued(now).unwrap_or_default();
+		let [queue_hold, queue_cut] = self.queue;
 		let hold = if self.trying { LOSS_TRY } else { LOSS_HOLD };
 		let mut target = self.target.min(ceiling);
 		let since_cut = self.cut.map_or(Duration::MAX, |at| now.duration_since(at));
-		if (loss >= LOSS_CUT || queued >= QUEUE_CUT) && since_cut >= SETTLE {
+		if (loss >= LOSS_CUT || queued >= queue_cut) && since_cut >= SETTLE {
 			// Heavy loss cuts in proportion; a growing queue cuts below the rate that
 			// filled it, so it drains instead of holding its delay.
 			target = self.back_off(target, (1.0 - loss / 2.0).clamp(0.5, 0.85), now);
 			// What is still lost once that settled is ours too.
 			(self.raised, self.taken) = (Some(now), 0);
-		} else if loss >= hold || queued >= QUEUE_HOLD {
+		} else if loss >= hold || queued >= queue_hold {
 			self.grown = now;
 			let ours = self
 				.raised
@@ -336,7 +340,7 @@ impl Rate {
 			if ours
 				&& self.taken < 3
 				&& since_cut >= SETTLE
-				&& (reported >= hold || self.light >= hold || queued >= QUEUE_HOLD)
+				&& (reported >= hold || self.light >= hold || queued >= queue_hold)
 			{
 				self.taken += 1;
 				target = self.back_off(target, 0.93, now);

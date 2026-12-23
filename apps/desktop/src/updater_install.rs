@@ -819,10 +819,79 @@ impl Prepared {
 		let _ = self.child.wait();
 	}
 }
+/// With every core busy, as beside a game, Windows takes many seconds to start PowerShell.
+const HELPER_STARTS: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Waits until the helper says it runs. False once it ended, Leech closes or `limit` is over.
+fn helper_runs(
+	child: &mut Child,
+	ready: &Path,
+	cancel: &AtomicBool,
+	limit: std::time::Duration,
+) -> bool {
+	let since = std::time::Instant::now();
+	while since.elapsed() < limit && !cancel.load(Ordering::Relaxed) {
+		if ready.is_file() {
+			return true;
+		}
+		if !matches!(child.try_wait(), Ok(None)) {
+			return false;
+		}
+		std::thread::sleep(std::time::Duration::from_millis(10));
+	}
+	false
+}
+
+#[cfg(windows)]
+#[test]
+fn a_slow_update_helper_is_waited_for() {
+	use std::time::{Duration, Instant};
+	let base = std::env::temp_dir().join(format!("leech-helper-wait-{}", std::process::id()));
+	fs::create_dir_all(&base).unwrap();
+	let ready = base.join("helper-ready");
+	let sleeper = || {
+		powershell()
+			.args(["-NoProfile", "-Command", "Start-Sleep 120"])
+			.stdout(Stdio::null())
+			.spawn()
+			.unwrap()
+	};
+	let long = Duration::from_secs(60);
+	let go_on = AtomicBool::new(false);
+
+	// Later than the two seconds it once had.
+	let mut child = sleeper();
+	let writer = std::thread::spawn({
+		let ready = ready.clone();
+		move || {
+			std::thread::sleep(Duration::from_millis(2500));
+			fs::write(ready, b"").unwrap();
+		}
+	});
+	assert!(helper_runs(&mut child, &ready, &go_on, long));
+	writer.join().unwrap();
+	fs::remove_file(&ready).unwrap();
+
+	// Closing Leech does not wait for it, and nobody waits for one that ended.
+	let since = Instant::now();
+	assert!(!helper_runs(
+		&mut child,
+		&ready,
+		&AtomicBool::new(true),
+		long
+	));
+	child.kill().unwrap();
+	child.wait().unwrap();
+	assert!(!helper_runs(&mut child, &ready, &go_on, long));
+	assert!(since.elapsed() < long / 2);
+	fs::remove_dir_all(&base).unwrap();
+}
+
 pub(super) fn prepare_restart(
 	directory: &Path,
 	installation: &Path,
 	version: Option<&str>,
+	cancel: &AtomicBool,
 ) -> Result<Prepared, String> {
 	let mut nonce = [0_u8; 8];
 	getrandom::fill(&mut nonce)
@@ -914,16 +983,13 @@ pub(super) fn prepare_restart(
 	};
 	#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 	{
-		let _ = (installation, marker, version);
+		let _ = (installation, marker, version, cancel);
 		Err("In-app installation is unsupported on this platform.".into())
 	}
 	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 	{
-		for _ in 0..200 {
-			if ready.is_file() {
-				return Ok(Prepared { marker, child });
-			}
-			std::thread::sleep(std::time::Duration::from_millis(10));
+		if helper_runs(&mut child, &ready, cancel, HELPER_STARTS) {
+			return Ok(Prepared { marker, child });
 		}
 		let _ = child.kill();
 		let _ = child.wait();

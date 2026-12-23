@@ -29,6 +29,8 @@ pub struct ViewerStatus {
 	pub refused_own: u32,
 	/// How many states reported input for a program running as administrator there.
 	pub refused_elevated: u32,
+	/// How many states reported that they tried to turn that PC off.
+	pub refused_power: u32,
 	pub audio: bool,
 	/// Host screen in pixels.
 	pub screen: (u32, u32),
@@ -45,15 +47,29 @@ pub struct ViewerStatus {
 	/// The host's own pointer, as fractions of its screen, while it shows there. The picture
 	/// leaves it out.
 	pub their_pointer: Option<(f32, f32)>,
+	/// How often that changed.
+	pub their_moves: u32,
 	/// What the cursor looks like under this side's pointer: a `platform::peer_cursor::LOOKS`
 	/// index.
 	pub look: u8,
 }
 
-/// Frames waiting for missing fragments are given up after this.
+/// Frames waiting for missing fragments are given up after this at the latest.
 const FRAME_WAIT: Duration = Duration::from_millis(150);
-/// Frames reassembled at once; older ones are given up for newer ones.
-const MAX_PARTIAL: usize = 4;
+/// Frames kept while an older one waits for its fragments: as many as the decoder's queue takes.
+const MAX_PARTIAL: usize = 16;
+/// Something later came this long ago: what is missing got lost, not overtaken.
+const REORDER: Duration = Duration::from_millis(2);
+/// Nothing more of a frame came for this long, and nothing later either: its end got lost.
+const QUIET: Duration = Duration::from_millis(10);
+/// Lost fragments come again within the round trip, a quarter of it and this.
+const RESEND_MARGIN: Duration = Duration::from_millis(8);
+/// Times a frame's fragments are asked for before a keyframe is.
+const ASKS: u8 = 2;
+/// Hosts before 0.1.37 never resend. After this many frames in vain none is waited for.
+const UNANSWERED: u32 = 3;
+/// How often frames that wait are looked at when nothing arrives.
+const CHASE: Duration = Duration::from_millis(2);
 const KEYFRAME_SPACING: Duration = Duration::from_millis(300);
 const TICK: Duration = Duration::from_millis(50);
 /// Loss reports every tenth tick, once enough datagrams arrived to judge.
@@ -339,6 +355,9 @@ impl View {
 			refused_elevated: remote
 				.refused_elevated
 				.wrapping_add(u32::from(state.refused_elevated)),
+			refused_power: remote
+				.refused_power
+				.wrapping_add(u32::from(state.refused_power)),
 			audio: state.audio,
 			screen: (u32::from(state.screen.0), u32::from(state.screen.1)),
 			relative_mouse: state.relative_mouse,
@@ -353,7 +372,7 @@ impl View {
 				status.paused,
 				status.taken,
 				status.refused_own,
-				status.refused_elevated,
+				(status.refused_elevated, status.refused_power),
 				status.audio,
 				status.screen,
 				(status.relative_mouse, status.pointer_shown),
@@ -389,6 +408,8 @@ async fn run(
 	let mut player: Option<Player> = None;
 	let mut tick = tokio::time::interval(TICK);
 	tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+	let mut chase = tokio::time::interval(CHASE);
+	chase.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 	let mut ticks = 0u32;
 	let mut sampled = (0, 0);
 	let mut seen = Seen::new();
@@ -414,14 +435,14 @@ async fn run(
 					}
 					wire::VIDEO | wire::REPAIR => {
 						let now = Instant::now();
-						let frame = if kind == wire::VIDEO {
-							wire::Fragment::read(&payload)
-								.and_then(|fragment| frames.push(&fragment, now))
-						} else {
-							wire::Fragment::read_repair(&payload)
-								.and_then(|repair| frames.repair(&repair, now))
-						};
-						if let Some((data, keyframe)) = frame {
+						if kind == wire::VIDEO {
+							if let Some(fragment) = wire::Fragment::read(&payload) {
+								frames.push(&fragment, now);
+							}
+						} else if let Some(repair) = wire::Fragment::read_repair(&payload) {
+							frames.repair(&repair, now);
+						}
+						while let Some((data, keyframe)) = frames.next() {
 							seen.pictures += 1;
 							let frame = Encoded { user: SOURCE, data, keyframe };
 							// The oldest one still inside counts, so a queue shows as a slow decoder.
@@ -444,6 +465,7 @@ async fn run(
 							let mut remote = view.remote.lock().unwrap_or_else(PoisonError::into_inner);
 							let changed = (remote.their_pointer, remote.look) != (place.at, place.look);
 							(remote.their_pointer, remote.look) = (place.at, place.look);
+							remote.their_moves = remote.their_moves.wrapping_add(u32::from(changed));
 							drop(remote);
 							if changed {
 								wake();
@@ -462,8 +484,8 @@ async fn run(
 					_ => {}
 				}
 			}
+			_ = chase.tick(), if !frames.partial.is_empty() => {}
 			_ = tick.tick() => {
-				frames.expire(Instant::now());
 				// The decoder failed a picture: it waits for a keyframe too.
 				if !std::mem::take(&mut *lost.lock().unwrap_or_else(PoisonError::into_inner)).is_empty() {
 					frames.lose();
@@ -495,7 +517,11 @@ async fn run(
 				}
 			}
 		}
-		if frames.need_keyframe && view.started() && requested.elapsed() >= KEYFRAME_SPACING {
+		let trip = Duration::from_millis(shared.rtt().into());
+		for request in frames.chase(Instant::now(), trip) {
+			shared.send(wire::RESEND, &request).await;
+		}
+		if frames.wants_keyframe() && view.started() && requested.elapsed() >= KEYFRAME_SPACING {
 			requested = Instant::now();
 			seen.keyframes += 1;
 			shared.send(wire::KEYFRAME, &[]).await;
@@ -506,6 +532,7 @@ async fn run(
 		.lock()
 		.unwrap_or_else(PoisonError::into_inner)
 		.average;
+	(seen.resent, seen.given_up) = (frames.resent, frames.given_up);
 	seen.note(decode);
 }
 
@@ -514,6 +541,9 @@ struct Seen {
 	began: Instant,
 	pictures: u32,
 	keyframes: u32,
+	/// Fragments that came again, and frames whose fragments never all did.
+	resent: u32,
+	given_up: u32,
 	/// The worst loss reported, per mille.
 	loss: u16,
 	/// Round trips sampled every half second, up to an hour of them.
@@ -531,6 +561,8 @@ impl Seen {
 			began: Instant::now(),
 			pictures: 0,
 			keyframes: 0,
+			resent: 0,
+			given_up: 0,
 			loss: 0,
 			rtts: Vec::new(),
 			screen: (0, 0),
@@ -565,13 +597,15 @@ impl Seen {
 			(false, false) => "",
 		};
 		Some(format!(
-			"viewed {seconds:.0} s of {}x{}: {} pictures ({:.0} a second), {rtt}, decode {:.1} ms{decoder}, {} keyframes asked, loss up to {}.{}%",
+			"viewed {seconds:.0} s of {}x{}: {} pictures ({:.0} a second), {rtt}, decode {:.1} ms{decoder}, {} keyframes asked, {} fragments resent, {} pictures given up, loss up to {}.{}%",
 			self.screen.0,
 			self.screen.1,
 			self.pictures,
 			self.pictures as f32 / seconds,
 			decode * 1000.0,
 			self.keyframes,
+			self.resent,
+			self.given_up,
 			self.loss / 10,
 			self.loss % 10,
 		))
@@ -584,26 +618,63 @@ impl Seen {
 	}
 }
 
-/// Rebuilds access units from fragments. A frame missing fragments is given up when a newer
-/// one completes or after [`FRAME_WAIT`]; predicted frames are then skipped until a keyframe.
-struct Reassembly {
+/// Rebuilds access units from fragments and hands them out in order. What got lost and no repair
+/// makes up for is asked for again; the frames after it wait meanwhile. Only when that does not
+/// come in time is the frame given up, and predicted frames are then skipped until a keyframe.
+pub(super) struct Reassembly {
+	/// Every frame after `last` that something is known of, in order and without gaps. While a
+	/// keyframe is needed the first is one.
 	partial: Vec<Partial>,
-	/// Newest frame completed or given up; older fragments are late.
+	/// Newest frame handed out or given up; older fragments are late.
 	last: u32,
 	need_keyframe: bool,
+	/// The newest frame asked for again, and how many were in vain since the host last answered.
+	asked: u32,
+	unanswered: u32,
+	pub(super) resent: u32,
+	pub(super) given_up: u32,
 }
 
 struct Partial {
 	id: u32,
-	count: u16,
-	got: u16,
+	got: usize,
 	keyframe: bool,
+	/// Empty until something of the frame came, as is `data`.
 	received: Vec<bool>,
 	data: Vec<u8>,
 	/// Empty where a repair has not come or is used up.
 	repairs: Vec<Vec<u8>>,
 	len: usize,
 	started: Instant,
+	/// When something of it came last, and since when what is missing should have been here.
+	heard: Instant,
+	over: Option<Instant>,
+	/// When it was asked for again, and how often.
+	asked: Option<Instant>,
+	asks: u8,
+}
+
+impl Partial {
+	fn new(id: u32, now: Instant) -> Self {
+		Self {
+			id,
+			got: 0,
+			keyframe: false,
+			received: Vec::new(),
+			data: Vec::new(),
+			repairs: Vec::new(),
+			len: 0,
+			started: now,
+			heard: now,
+			over: None,
+			asked: None,
+			asks: 0,
+		}
+	}
+
+	fn whole(&self) -> bool {
+		!self.received.is_empty() && self.got == self.received.len()
+	}
 }
 
 impl Default for Reassembly {
@@ -613,103 +684,129 @@ impl Default for Reassembly {
 			last: 0,
 			// The decoder starts from a keyframe; the host's first picture is one.
 			need_keyframe: true,
+			asked: 0,
+			unanswered: 0,
+			resent: 0,
+			given_up: 0,
 		}
 	}
 }
 
 impl Reassembly {
-	fn lose(&mut self) {
+	/// The decoder cannot go on: whatever builds on the frames so far is no use.
+	pub(super) fn lose(&mut self) {
 		self.need_keyframe = true;
+		let key = self.partial.iter().position(|partial| partial.keyframe);
+		self.skip(key.unwrap_or(self.partial.len()));
+	}
+
+	/// Leaves the first `count` frames out.
+	fn skip(&mut self, count: usize) {
+		for partial in self.partial.drain(..count) {
+			self.last = partial.id;
+			self.given_up += u32::from(!partial.whole());
+		}
+	}
+
+	/// The frame handed out last.
+	#[cfg(test)]
+	pub(super) fn last(&self) -> u32 {
+		self.last
+	}
+
+	/// A keyframe is needed and none is on its way in.
+	pub(super) fn wants_keyframe(&self) -> bool {
+		self.need_keyframe && self.partial.is_empty()
 	}
 
 	/// The frame `fragment` belongs to, unless that is over.
 	fn frame(&mut self, fragment: &wire::Fragment, now: Instant) -> Option<usize> {
+		if fragment.frame == self.asked {
+			self.unanswered = 0;
+		}
 		if fragment.frame <= self.last {
 			return None;
 		}
-		let at = match self
+		let count = usize::from(fragment.count);
+		let newest = |frames: &Self| frames.partial.last().map_or(frames.last, |last| last.id);
+		let ahead = fragment.frame.saturating_sub(newest(self)) as usize;
+		let held: usize = self.partial.iter().map(|other| other.received.len()).sum();
+		if ahead > MAX_PARTIAL - self.partial.len() || held + count > 2 * wire::MAX_FRAGMENTS {
+			self.skip(self.partial.len());
+			self.need_keyframe = true;
+		}
+		if self.need_keyframe && self.partial.is_empty() {
+			if !fragment.keyframe {
+				return None;
+			}
+			self.last = fragment.frame - 1;
+		}
+		for id in newest(self) + 1..=fragment.frame {
+			self.partial.push(Partial::new(id, now));
+		}
+		let at = self
 			.partial
 			.iter()
-			.position(|partial| partial.id == fragment.frame)
-		{
-			Some(at) => at,
-			None => {
-				if self.partial.len() == MAX_PARTIAL {
-					let oldest = (0..self.partial.len()).min_by_key(|&at| self.partial[at].id)?;
-					self.give_up(oldest);
-					if fragment.frame <= self.last {
-						return None;
-					}
-				}
-				let count = usize::from(fragment.count);
-				self.partial.push(Partial {
-					id: fragment.frame,
-					count: fragment.count,
-					got: 0,
-					keyframe: false,
-					received: vec![false; count],
-					data: vec![0; count * wire::MAX_FRAGMENT],
-					repairs: vec![Vec::new(); wire::repairs(count)],
-					len: 0,
-					started: now,
-				});
-				self.partial.len() - 1
-			}
-		};
-		(self.partial[at].count == fragment.count).then_some(at)
+			.position(|partial| partial.id == fragment.frame)?;
+		for before in &mut self.partial[..at] {
+			before.over.get_or_insert(now);
+		}
+		let partial = &mut self.partial[at];
+		if partial.received.is_empty() {
+			partial.received = vec![false; count];
+			partial.data = vec![0; count * wire::MAX_FRAGMENT];
+			partial.repairs = vec![Vec::new(); wire::repairs(count)];
+		}
+		partial.heard = now;
+		partial.keyframe |= fragment.keyframe;
+		(partial.received.len() == count).then_some(at)
 	}
 
-	/// Adds one fragment; returns a complete frame to decode.
-	fn push(&mut self, fragment: &wire::Fragment, now: Instant) -> Option<(Vec<u8>, bool)> {
-		let at = self.frame(fragment, now)?;
+	pub(super) fn push(&mut self, fragment: &wire::Fragment, now: Instant) {
+		let Some(at) = self.frame(fragment, now) else {
+			return;
+		};
 		let partial = &mut self.partial[at];
 		let index = usize::from(fragment.index);
 		if partial.received[index] {
-			return None;
+			return;
 		}
 		let start = index * wire::MAX_FRAGMENT;
 		partial.data[start..start + fragment.data.len()].copy_from_slice(fragment.data);
 		partial.received[index] = true;
 		partial.got += 1;
-		partial.keyframe |= fragment.keyframe;
-		if index + 1 == usize::from(partial.count) {
+		self.resent += u32::from(partial.asks > 0);
+		if index + 1 == partial.received.len() {
 			partial.len = start + fragment.data.len();
 		}
-		self.complete(at, index % wire::repairs(usize::from(fragment.count)))
+		partial.complete(index % partial.repairs.len());
 	}
 
-	/// Adds a repair; returns the frame if that was all it took.
-	fn repair(&mut self, repair: &wire::Fragment, now: Instant) -> Option<(Vec<u8>, bool)> {
-		let at = self.frame(repair, now)?;
+	pub(super) fn repair(&mut self, repair: &wire::Fragment, now: Instant) {
+		let Some(at) = self.frame(repair, now) else {
+			return;
+		};
 		let partial = &mut self.partial[at];
 		let group = usize::from(repair.index);
+		// Repairs go last.
+		partial.over.get_or_insert(now);
 		partial.repairs[group] = repair.data.to_vec();
-		partial.keyframe |= repair.keyframe;
 		partial.len =
 			(usize::from(repair.count) - 1) * wire::MAX_FRAGMENT + repair.timestamp as usize;
-		self.complete(at, group)
+		partial.complete(group);
 	}
 
-	/// Makes up for a missing fragment of `group` and returns the frame once it is whole.
-	fn complete(&mut self, at: usize, group: usize) -> Option<(Vec<u8>, bool)> {
-		let partial = &mut self.partial[at];
-		let members = (group..usize::from(partial.count)).step_by(partial.repairs.len());
-		let mut missing = members.clone().filter(|index| !partial.received[*index]);
-		if let (Some(lost), None, false) = (
-			missing.next(),
-			missing.next(),
-			partial.repairs[group].is_empty(),
-		) {
-			let mut found = std::mem::take(&mut partial.repairs[group]);
-			let place = |index: usize| index * wire::MAX_FRAGMENT..(index + 1) * wire::MAX_FRAGMENT;
-			for other in members.filter(|index| *index != lost) {
-				wire::combine(&mut found, &partial.data[place(other)]);
-			}
-			partial.data[place(lost)][..found.len()].copy_from_slice(&found);
-			partial.received[lost] = true;
-			partial.got += 1;
+	/// The next frame to decode, once it is whole.
+	pub(super) fn next(&mut self) -> Option<(Vec<u8>, bool)> {
+		// A whole keyframe needs nothing from before it.
+		if let Some(key) = self
+			.partial
+			.iter()
+			.rposition(|partial| partial.keyframe && partial.whole())
+		{
+			self.skip(key);
 		}
-		if partial.got < partial.count {
+		if !self.partial.first()?.whole() {
 			return None;
 		}
 		let Partial {
@@ -718,37 +815,73 @@ impl Reassembly {
 			mut data,
 			len,
 			..
-		} = self.partial.swap_remove(at);
-		// Older frames still waiting are lost now, as are frames never seen at all.
-		let before = self.partial.len();
-		self.partial.retain(|partial| partial.id > id);
-		if self.partial.len() != before || id != self.last.wrapping_add(1) {
-			self.need_keyframe = true;
-		}
+		} = self.partial.remove(0);
 		self.last = id;
-		if self.need_keyframe && !keyframe {
-			return None;
-		}
 		self.need_keyframe = false;
 		data.truncate(len);
 		Some((data, keyframe))
 	}
 
-	/// Gives up frames that waited too long for their fragments.
-	fn expire(&mut self, now: Instant) {
-		while let Some(at) = self
-			.partial
-			.iter()
-			.position(|partial| now.duration_since(partial.started) >= FRAME_WAIT)
-		{
-			self.give_up(at);
+	/// Asks for what got lost, as [`wire::RESEND`] payloads, and gives up the frames whose
+	/// fragments did not come again in time, `trip` being the round trip.
+	pub(super) fn chase(&mut self, now: Instant, trip: Duration) -> Vec<Vec<u8>> {
+		let answer = trip * 5 / 4 + RESEND_MARGIN;
+		let mut requests = Vec::new();
+		let mut lost = None;
+		for (at, partial) in self.partial.iter_mut().enumerate() {
+			let due = match (partial.asked, partial.over) {
+				(Some(asked), _) => asked + answer,
+				(None, Some(over)) => over + REORDER,
+				(None, None) => partial.heard + QUIET,
+			};
+			if partial.whole() || now < due.min(partial.started + FRAME_WAIT) {
+				continue;
+			}
+			let missing = (0u16..)
+				.zip(&partial.received)
+				.filter_map(|(index, received)| (!received).then_some(index))
+				.collect::<Vec<_>>();
+			let ask = partial.asks < ASKS
+				&& missing.len() <= wire::MAX_RESEND
+				&& now.duration_since(partial.started) < FRAME_WAIT;
+			if ask {
+				requests.push(wire::resend(partial.id, &missing));
+				(partial.asked, partial.asks) = (Some(now), partial.asks + 1);
+				self.asked = self.asked.max(partial.id);
+			}
+			if !ask || self.unanswered >= UNANSWERED {
+				lost = Some(at);
+				break;
+			}
 		}
+		if let Some(at) = lost {
+			self.unanswered += u32::from(self.partial[at].asks > 0);
+			self.skip(at + 1);
+			self.lose();
+		}
+		requests
 	}
+}
 
-	fn give_up(&mut self, at: usize) {
-		let partial = self.partial.swap_remove(at);
-		self.last = self.last.max(partial.id);
-		self.need_keyframe = true;
+impl Partial {
+	/// Makes up for a missing fragment of `group` if it is the only one.
+	fn complete(&mut self, group: usize) {
+		let members = (group..self.received.len()).step_by(self.repairs.len());
+		let mut missing = members.clone().filter(|index| !self.received[*index]);
+		if let (Some(lost), None, false) = (
+			missing.next(),
+			missing.next(),
+			self.repairs[group].is_empty(),
+		) {
+			let mut found = std::mem::take(&mut self.repairs[group]);
+			let place = |index: usize| index * wire::MAX_FRAGMENT..(index + 1) * wire::MAX_FRAGMENT;
+			for other in members.filter(|index| *index != lost) {
+				wire::combine(&mut found, &self.data[place(other)]);
+			}
+			self.data[place(lost)][..found.len()].copy_from_slice(&found);
+			self.received[lost] = true;
+			self.got += 1;
+		}
 	}
 }
 
@@ -763,6 +896,7 @@ mod tests {
 		seen.began -= Duration::from_secs(10);
 		seen.pictures = 600;
 		seen.keyframes = 2;
+		(seen.resent, seen.given_up) = (7, 1);
 		seen.loss = 15;
 		seen.screen = (2560, 1440);
 		seen.hardware = true;
@@ -772,7 +906,7 @@ mod tests {
 		assert_eq!(
 			seen.summary(0.004).as_deref(),
 			Some(
-				"viewed 10 s of 2560x1440: 600 pictures (60 a second), round trip 10/25/30 ms (low/median/95%), decode 4.0 ms (graphics card), 2 keyframes asked, loss up to 1.5%"
+				"viewed 10 s of 2560x1440: 600 pictures (60 a second), round trip 10/25/30 ms (low/median/95%), decode 4.0 ms (graphics card), 2 keyframes asked, 7 fragments resent, 1 pictures given up, loss up to 1.5%"
 			)
 		);
 	}
@@ -791,7 +925,7 @@ mod tests {
 					index: index as u16,
 					count: count as u16,
 					keyframe,
-					timestamp: id * 1500,
+					timestamp: id.wrapping_mul(1500),
 					data: chunk,
 				}
 				.write(&mut out);
@@ -802,58 +936,120 @@ mod tests {
 	}
 
 	fn feed(frames: &mut Reassembly, payloads: &[Vec<u8>], now: Instant) -> Vec<(Vec<u8>, bool)> {
-		payloads
-			.iter()
-			.filter_map(|payload| frames.push(&wire::Fragment::read(payload).unwrap(), now))
-			.collect()
+		let mut out = Vec::new();
+		for payload in payloads {
+			frames.push(&wire::Fragment::read(payload).unwrap(), now);
+			out.extend(std::iter::from_fn(|| frames.next()));
+		}
+		out
 	}
 
+	const TRIP: Duration = Duration::from_millis(16);
+
 	#[test]
-	fn reassembly_skips_to_a_keyframe_after_loss() {
+	fn lost_fragments_are_asked_for_and_the_frames_after_them_wait() {
 		let now = Instant::now();
+		let ms = |ms| now + Duration::from_millis(ms);
 		let mut frames = Reassembly::default();
 		let (key, mut payloads) = fragments(1, 3 * wire::MAX_FRAGMENT + 10, true);
 		// Out of order and duplicated fragments still make one frame.
 		payloads.swap(0, 3);
 		payloads.push(payloads[1].clone());
 		assert_eq!(feed(&mut frames, &payloads, now), [(key, true)]);
-		assert!(!frames.need_keyframe);
+		assert!(!frames.need_keyframe && frames.chase(ms(50), TRIP).is_empty());
 
-		// Frame 2 loses a fragment; frame 3 completes first, so 2 is given up and 3 (a
-		// predicted frame) skipped, and a keyframe is needed.
-		let (_, mut second) = fragments(2, 2 * wire::MAX_FRAGMENT, false);
-		second.remove(1);
-		assert!(feed(&mut frames, &second, now).is_empty());
-		assert!(feed(&mut frames, &fragments(3, 500, false).1, now).is_empty());
-		assert!(frames.need_keyframe);
-		// Late fragments of the given-up frame are ignored.
+		// Frame 2 loses two of its fragments, 3 all of them, and 4 and 5 arrive.
+		let (second, lossy) = fragments(2, 4 * wire::MAX_FRAGMENT, false);
+		let (third, whole) = fragments(3, 900, false);
+		let (fourth, after) = fragments(4, 500, false);
+		assert!(feed(&mut frames, &lossy[1..3], now).is_empty());
 		assert!(
-			feed(
-				&mut frames,
-				&fragments(2, 2 * wire::MAX_FRAGMENT, false).1,
-				now
-			)
-			.is_empty()
+			frames.chase(ms(3), TRIP).is_empty(),
+			"the rest may be coming"
 		);
-		assert!(feed(&mut frames, &fragments(4, 500, false).1, now).is_empty());
-		let (key, payloads) = fragments(5, 900, true);
-		assert_eq!(feed(&mut frames, &payloads, now), [(key, true)]);
-		assert!(!frames.need_keyframe);
-		let (delta, payloads) = fragments(6, 100, false);
-		assert_eq!(feed(&mut frames, &payloads, now), [(delta, false)]);
+		assert!(feed(&mut frames, &after, ms(4)).is_empty());
+		assert!(frames.chase(ms(5), TRIP).is_empty(), "or was overtaken");
+		assert_eq!(
+			frames.chase(ms(6), TRIP),
+			[wire::resend(2, &[0, 3]), wire::resend(3, &[])]
+		);
+		assert!(frames.chase(ms(20), TRIP).is_empty(), "asked once");
+		assert!(feed(&mut frames, &whole, ms(22)).is_empty());
+		assert!(feed(&mut frames, &lossy[..1], ms(22)).is_empty());
+		// One of them got lost again: asked for once more, then all come out in order.
+		assert_eq!(frames.chase(ms(34), TRIP), [wire::resend(2, &[3])]);
+		assert_eq!(
+			feed(&mut frames, &lossy[3..], ms(51)),
+			[(second, false), (third, false), (fourth, false)]
+		);
+		assert_eq!((frames.resent, frames.given_up), (3, 0));
+		assert!(!frames.need_keyframe && frames.partial.is_empty());
 
-		// A frame that never completes is given up after the wait; one never seen at all
-		// (11 vanished) is noticed when 12 completes.
-		let (_, payloads) = fragments(7, 2 * wire::MAX_FRAGMENT, false);
-		feed(&mut frames, &payloads[..1], now);
-		frames.expire(now + FRAME_WAIT / 2);
+		// The end of a picture got lost and the screen is still.
+		let (_, payloads) = fragments(5, 2 * wire::MAX_FRAGMENT, false);
+		feed(&mut frames, &payloads[..1], ms(100));
+		assert!(frames.chase(ms(109), TRIP).is_empty());
+		assert_eq!(frames.chase(ms(110), TRIP), [wire::resend(5, &[1])]);
+	}
+
+	#[test]
+	fn a_frame_that_does_not_come_again_is_given_up_for_a_keyframe() {
+		let now = Instant::now();
+		let ms = |ms| now + Duration::from_millis(ms);
+		let mut frames = Reassembly::default();
+		feed(&mut frames, &fragments(1, 50, true).1, now);
+		let (_, lossy) = fragments(2, 2 * wire::MAX_FRAGMENT, false);
+		feed(&mut frames, &lossy[..1], now);
+		feed(&mut frames, &fragments(3, 500, false).1, now);
+		// Two asks of a round trip each, well within the longest wait.
+		assert_eq!(frames.chase(ms(2), TRIP).len(), 1);
+		assert_eq!(frames.chase(ms(30), TRIP).len(), 1);
 		assert!(!frames.need_keyframe);
-		frames.expire(now + FRAME_WAIT);
-		assert!(frames.need_keyframe && frames.partial.is_empty());
-		let (key, payloads) = fragments(10, 50, true);
-		assert_eq!(feed(&mut frames, &payloads, now), [(key, true)]);
-		assert!(feed(&mut frames, &fragments(12, 50, false).1, now).is_empty());
-		assert!(frames.need_keyframe);
+		assert!(frames.chase(ms(58), TRIP).is_empty());
+		assert!(frames.wants_keyframe() && frames.given_up == 1);
+		// Late fragments and predicted frames are no use now.
+		assert!(feed(&mut frames, &lossy, ms(60)).is_empty());
+		assert!(feed(&mut frames, &fragments(4, 500, false).1, ms(60)).is_empty());
+		assert!(frames.wants_keyframe());
+		// A keyframe on its way is no reason to ask for another, and is worth asking again.
+		let (key, payloads) = fragments(6, 2 * wire::MAX_FRAGMENT, true);
+		let (after, next) = fragments(7, 90, false);
+		assert!(feed(&mut frames, &payloads[..1], ms(70)).is_empty());
+		assert!(feed(&mut frames, &next, ms(70)).is_empty());
+		assert!(!frames.wants_keyframe());
+		assert_eq!(frames.chase(ms(72), TRIP), [wire::resend(6, &[1])]);
+		assert_eq!(
+			feed(&mut frames, &payloads[1..], ms(90)),
+			[(key, true), (after, false)]
+		);
+		// A long round trip ends at the longest wait.
+		feed(&mut frames, &fragments(9, 50, false).1, ms(100));
+		let trip = Duration::from_millis(400);
+		assert_eq!(frames.chase(ms(102), trip), [wire::resend(8, &[])]);
+		assert!(frames.chase(ms(249), trip).is_empty() && !frames.need_keyframe);
+		assert!(frames.chase(ms(250), trip).is_empty() && frames.need_keyframe);
+	}
+
+	#[test]
+	fn a_host_that_never_resends_is_not_waited_for() {
+		let now = Instant::now();
+		let mut frames = Reassembly::default();
+		let mut at = now;
+		let mut waits = Vec::new();
+		for id in 0..5 {
+			feed(&mut frames, &fragments(id * 3 + 1, 50, true).1, at);
+			feed(&mut frames, &fragments(id * 3 + 3, 50, false).1, at);
+			let lost = at;
+			while !frames.need_keyframe {
+				at += Duration::from_millis(1);
+				frames.chase(at, TRIP);
+			}
+			waits.push(at.duration_since(lost).as_millis());
+		}
+		assert_eq!(waits, [58, 58, 58, 2, 2]);
+		// It still asks, and one answer is enough to wait again.
+		feed(&mut frames, &fragments(14, 50, false).1, at);
+		assert_eq!(frames.unanswered, 0);
 	}
 
 	#[test]
@@ -886,17 +1082,20 @@ mod tests {
 			let receive = |from: usize, lost: usize| {
 				let mut frames = Reassembly::default();
 				let mut got = None;
+				let mut next = |frames: &mut Reassembly| got = got.take().or(frames.next());
 				for (index, chunk) in data.chunks(wire::MAX_FRAGMENT).enumerate() {
 					if !(from..from + lost).contains(&index) {
 						let sent = part(index, chunk, 0);
-						got = got.or(frames.push(&wire::Fragment::read(&sent).unwrap(), now));
+						frames.push(&wire::Fragment::read(&sent).unwrap(), now);
+						next(&mut frames);
 					}
 				}
 				let last = wire::MAX_FRAGMENT - 100;
 				for (index, sum) in sums.iter().enumerate() {
 					let sent = part(index, if count == 1 { &sum[..last] } else { sum }, last);
 					let repair = wire::Fragment::read_repair(&sent).unwrap();
-					got = got.or(frames.repair(&repair, now));
+					frames.repair(&repair, now);
+					next(&mut frames);
 				}
 				got
 			};
@@ -915,14 +1114,22 @@ mod tests {
 	fn reassembly_bounds_frames_in_flight() {
 		let now = Instant::now();
 		let mut frames = Reassembly::default();
-		for id in 1..=10 {
+		for id in 1..=40 {
 			let (_, payloads) = fragments(id, 2 * wire::MAX_FRAGMENT, true);
 			feed(&mut frames, &payloads[..1], now);
 			assert!(frames.partial.len() <= MAX_PARTIAL);
 		}
 		// A count disagreeing with the frame's first fragment is refused.
-		let (_, payloads) = fragments(10, 3 * wire::MAX_FRAGMENT, true);
+		let (_, payloads) = fragments(40, 3 * wire::MAX_FRAGMENT, true);
 		assert!(feed(&mut frames, &payloads, now).is_empty());
+		// So are frames from nowhere, and more bytes than two of the largest pictures.
+		let largest = wire::MAX_FRAGMENTS * wire::MAX_FRAGMENT;
+		for id in [41, 42, 43, u32::MAX, u32::MAX - 1] {
+			let (_, payloads) = fragments(id, largest, true);
+			feed(&mut frames, &payloads[..1], now);
+			let held: usize = frames.partial.iter().map(|held| held.data.len()).sum();
+			assert!(held <= 2 * largest && frames.partial.len() <= MAX_PARTIAL);
+		}
 	}
 
 	#[test]
@@ -944,6 +1151,7 @@ mod tests {
 				taken: false,
 				refused_own: true,
 				refused_elevated: false,
+				refused_power: false,
 				audio: true,
 				relative_mouse: false,
 				pointer_shown: false,

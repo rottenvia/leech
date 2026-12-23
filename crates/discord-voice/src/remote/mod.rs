@@ -12,6 +12,8 @@ mod host;
 #[cfg(all(test, target_os = "windows"))]
 mod latency;
 mod playback;
+#[cfg(test)]
+mod sim;
 mod upnp;
 mod viewer;
 mod wire;
@@ -326,6 +328,7 @@ impl Endpoint {
 			highest: AtomicU64::new(0),
 			sent: AtomicU64::new(0),
 			rtt: AtomicU32::new(0),
+			trips: Default::default(),
 			ended: Mutex::new(None),
 			bye: AtomicU8::new(0),
 			stop: watch::channel(false).0,
@@ -672,6 +675,8 @@ struct Shared {
 	highest: AtomicU64,
 	sent: AtomicU64,
 	rtt: AtomicU32,
+	/// The last two round trips as measured, newest first; 0 before there are any.
+	trips: [AtomicU32; 2],
 	ended: Mutex<Option<End>>,
 	/// Goodbye reason plus one, to repeat as the link stops; zero for none.
 	bye: AtomicU8,
@@ -821,6 +826,8 @@ impl Shared {
 				{
 					// Smoothed like TCP's, so one late ping is not taken for a queue.
 					let sample = (rtt / 1000).min(60_000) as u32;
+					let before = self.trips[0].swap(sample.max(1), Ordering::Relaxed);
+					self.trips[1].store(before, Ordering::Relaxed);
 					let old = self.rtt.load(Ordering::Relaxed);
 					let smoothed = if old == 0 {
 						sample
@@ -1215,7 +1222,6 @@ mod tests {
 			let viewer = Viewer::start(viewer_link, &handle, || {}).unwrap();
 			let host = Host::start(
 				host_link,
-				"Test",
 				HostConfig {
 					permission: Some(Permission::Keyboard),
 					paused: true,
@@ -1276,7 +1282,6 @@ mod tests {
 			let viewer = Viewer::start(viewer_link, &handle, || {}).unwrap();
 			let host = Host::start(
 				host_link,
-				"Test",
 				HostConfig {
 					permission: Some(Permission::Full),
 					paused: false,
