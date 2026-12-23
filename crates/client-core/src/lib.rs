@@ -476,6 +476,8 @@ pub enum Event {
 		result: Result<Id, auth::Failure>,
 	},
 	GuildFolders(Result<model::guild_folders::Settings, auth::Failure>),
+	/// The accounts linked to this one (Spotify, games) changed somewhere.
+	LinkedAccounts,
 	/// Discord says another session (or this one) changed account settings.
 	AccountSettings {
 		status: bool,
@@ -1861,7 +1863,7 @@ impl State {
 				+ sticker.map_or(0, Sticker::heap_bytes)
 				+ 32 > MAX_DRAFT_BYTES
 		{
-			self.status = "Send exceeds the session input budget";
+			self.status = "This message is too long, or too many are still being sent";
 			return None;
 		}
 		let content = content.to_owned();
@@ -2580,6 +2582,8 @@ impl State {
 				self.apply_guild_folders(result);
 				Ok(())
 			}
+			// The desktop's Spotify worker reads the accounts itself.
+			Event::LinkedAccounts => Ok(()),
 			Event::AccountSettings { folders, .. } => {
 				self.folders_stale |= folders && self.guild_folders.is_some();
 				Ok(())

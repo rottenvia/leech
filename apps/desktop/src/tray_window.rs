@@ -7,6 +7,8 @@ pub struct State {
 	reopened: bool,
 	exiting: bool,
 	close_after_show: bool,
+	/// Drawn out of sight, a preview: showing it never takes the keyboard.
+	pub parked: bool,
 	/// Compositor IPC for Wayland sessions where winit cannot hide (Hyprland, KWin).
 	compositor: Option<platform::compositor::Hider>,
 }
@@ -18,6 +20,7 @@ impl Default for State {
 			reopened: false,
 			exiting: false,
 			close_after_show: false,
+			parked: false,
 			compositor: platform::compositor::Hider::detect(),
 		}
 	}
@@ -39,6 +42,9 @@ impl State {
 		self.hidden = false;
 		if let Some(compositor) = &self.compositor {
 			compositor.show();
+		}
+		if self.parked {
+			return;
 		}
 		ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
 		ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));

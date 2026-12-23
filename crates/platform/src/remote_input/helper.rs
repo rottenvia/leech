@@ -179,6 +179,28 @@ impl Record {
 			_ => false,
 		}
 	}
+
+	/// What lets go of the key or button this presses.
+	fn release(self) -> Option<Self> {
+		let flags = match (self.kind, self.flags) {
+			(MOUSE, LEFT_DOWN | RIGHT_DOWN | MIDDLE_DOWN | X_DOWN) => self.flags << 1,
+			(KEYBOARD, flags) if flags & KEY_UP == 0 => flags | KEY_UP,
+			_ => return None,
+		};
+		Some(Self { flags, ..self })
+	}
+}
+
+/// Notes in `held` what lets go of the keys and buttons that stay down after `records`.
+fn note(held: &mut Vec<Record>, records: &[Record]) {
+	for record in records {
+		held.retain(|up| up != record);
+		if let Some(up) = record.release()
+			&& !held.contains(&up)
+		{
+			held.push(up);
+		}
+	}
 }
 
 fn encode(records: impl Iterator<Item = Record>) -> Vec<u8> {
@@ -300,8 +322,8 @@ pub fn serve(name: &str) -> i32 {
 mod native {
 	use super::{
 		super::{INJECTED_MARK, Out, windows_input},
-		ARG, EXTENDED_KEY, Failure, HostKey, KEYBOARD, KEYS, Key, MAX_RECORDS, MOUSE, PREFIX,
-		RECORD, Record, WATCH, Watch, decode, encode, watched,
+		ARG, EXTENDED_KEY, Failure, HostKey, KEYBOARD, KEYS, Key, LEFT_UP, MAX_RECORDS, MIDDLE_UP,
+		MOUSE, PREFIX, RECORD, RIGHT_UP, Record, WATCH, Watch, decode, encode, note, watched,
 	};
 	use crate::keyboard_hook::Hook;
 	use std::path::Path;
@@ -348,8 +370,9 @@ mod native {
 			},
 			UI::{
 				Input::KeyboardAndMouse::{
-					INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-					MOUSE_EVENT_FLAGS, MOUSEINPUT, SendInput, VIRTUAL_KEY,
+					GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
+					KEYBD_EVENT_FLAGS, KEYBDINPUT, MOUSE_EVENT_FLAGS, MOUSEINPUT, SendInput,
+					VIRTUAL_KEY, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
 				},
 				Shell::{
 					SEE_MASK_FLAG_NO_UI, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
@@ -792,7 +815,8 @@ mod native {
 	}
 
 	/// Waits for the client, which must be process `client` on both pipes, then hands each
-	/// checked message to `act` until the pipe closes (0) or anything is wrong (not 0).
+	/// checked message to `act` until the pipe closes (0) or anything is wrong (not 0). What is
+	/// still down then goes up: a Leech that was killed could not do it.
 	fn replay(
 		pipe: &Owned,
 		keys: Owned,
@@ -800,6 +824,7 @@ mod native {
 		connected: &AtomicBool,
 		mut act: impl FnMut(Order, &Arc<Owned>),
 	) -> i32 {
+		let mut held = Vec::new();
 		for pipe in [pipe, &keys] {
 			// SAFETY: a synchronous wait on a pipe this process created.
 			if let Err(error) = unsafe { ConnectNamedPipe(pipe.0, None) }
@@ -817,31 +842,52 @@ mod native {
 		let keys = Arc::new(keys);
 		connected.store(true, Ordering::Release);
 		let mut buffer = vec![0_u8; RECORD * MAX_RECORDS];
-		loop {
+		let code = loop {
 			let mut read = 0;
 			// SAFETY: a synchronous read into a buffer that outlives the call. A message
 			// longer than the buffer fails with ERROR_MORE_DATA.
 			if let Err(error) =
 				unsafe { ReadFile(pipe.0, Some(&mut buffer), Some(&mut read), None) }
 			{
-				return if error.code() == ERROR_BROKEN_PIPE.to_hresult() {
+				break if error.code() == ERROR_BROKEN_PIPE.to_hresult() {
 					0
 				} else {
 					8
 				};
 			}
 			let Some(records) = decode(&buffer[..read as usize]) else {
-				return 9;
+				break 9;
 			};
 			let order = if records.iter().all(|record| record.kind != WATCH) {
+				note(&mut held, &records);
 				Order::Input(records.into_iter().map(input).collect())
 			} else if let Some(keys) = watched(&records) {
 				Order::Watch(keys)
 			} else {
-				return 9;
+				break 9;
 			};
 			act(order, &keys);
+		};
+		held.retain(|&up| still_down(up));
+		if !held.is_empty() {
+			act(Order::Input(held.into_iter().map(input).collect()), &keys);
 		}
+		code
+	}
+
+	/// Whether what `up` lets go of is down. The host's own hand may have lifted a button of the
+	/// controller's already, and a second right button up would open a menu.
+	fn still_down(up: Record) -> bool {
+		let button = match (up.flags, up.data) {
+			_ if up.kind == KEYBOARD => return true,
+			(LEFT_UP, _) => VK_LBUTTON,
+			(RIGHT_UP, _) => VK_RBUTTON,
+			(MIDDLE_UP, _) => VK_MBUTTON,
+			(_, 1) => VK_XBUTTON1,
+			_ => VK_XBUTTON2,
+		};
+		// SAFETY: plain query; it names the physical buttons, as SendInput does.
+		unsafe { GetAsyncKeyState(i32::from(button.0)) < 0 }
 	}
 
 	#[cfg(test)]
@@ -972,6 +1018,37 @@ mod native {
 			})
 			.collect();
 			assert_eq!(seen, expected);
+		}
+
+		/// A Leech that was killed closes the pipe without letting go of anything.
+		#[test]
+		fn the_helper_lets_go_of_what_a_killed_leech_held() {
+			let (path, thread) = helper(me());
+			let (send, keys) = mpsc::channel();
+			let on_key = move |key| {
+				let _ = send.send(key);
+			};
+			let mut pipe = connect(&path, me(), on_key, || true).expect("connect");
+			let key = |scan, down| Out::Key {
+				scan,
+				extended: false,
+				down,
+			};
+			let (w, a) = (0x11, 0x1E);
+			for event in [key(w, true), key(w, true), key(a, true), key(a, false)] {
+				assert!(pipe.send(&[event]));
+			}
+			// Its answer shows that all of it arrived.
+			assert!(pipe.watch([Some((0x42, false)), None]));
+			assert_eq!(keys.recv(), Ok(HostKey::Pause));
+			drop(pipe);
+			let (code, seen) = thread.join().unwrap();
+			assert_eq!((code, seen.len()), (0, 5));
+			let up = record(&windows_input::to_input(
+				key(w, false),
+				windows_input::desk(),
+			));
+			assert_eq!(seen[4], [up]);
 		}
 
 		#[test]

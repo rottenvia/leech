@@ -3544,7 +3544,7 @@ settings-storage-page-messages-and-drafts-are-cached-on-this-device-inside-bound
 # Context: storage_page
 settings-storage-page-removes-cached-messages-and-media-drafts-and-your-login-stay = 會清除快取的訊息與媒體。草稿和你的登入會保留。
 # Context: storage_page
-settings-storage-page-leech-does-not-collect-telemetry-or-upload-diagnostics-discord-retains = Leech 不收集遙測資料，也不上傳診斷資訊。Discord 的服務端資料依它自己的政策保留。
+settings-storage-page-statistics-and-discord-data = Leech 會向開發者傳送效能統計和出錯記錄；可在「設定 → 更新」中關閉。絕不傳送訊息、名稱、伺服器或頻道。Discord 的服務端資料依它自己的政策保留。
 # Context: storage_page
 settings-storage-page-your-privacy = 你的隱私
 # Context: cosmetic_settings
@@ -3995,23 +3995,19 @@ updates-update-settings-download-updates-in-the-background-restart-when-you-are-
 # Context: performance_statistics
 updates-performance-statistics = 效能統計
 # Context: performance_statistics
-updates-performance-statistics-description = 保存啟動時間、影格時間、記憶體使用量和直播品質，並傳送給 Leech 的開發者。複製的診斷資訊會包含這些資料。也會傳送連線事件，用於追查登出和通話中斷。
+updates-performance-statistics-description = 保存啟動時間、影格時間、記憶體使用量和直播品質，並傳送給 Leech 的開發者。複製的診斷資訊會包含這些資料。也會傳送連線事件、當機、卡住、音訊故障和被拒絕的點擊，用於追查問題。
 # Context: performance_statistics
 updates-performance-notice-title = 效能統計
 # Context: performance_statistics
-updates-performance-notice-body = Leech 會保存效能統計並傳送給開發者，用來找出並修正變慢的原因：
+updates-performance-notice-body = Leech 會把執行情況傳送給開發者：速度、記憶體用量、直播品質、版本，以及你的系統、顯示卡和螢幕。
 # Context: performance_statistics
-updates-performance-notice-speed = 啟動時間、影格時間和記憶體使用量
+updates-performance-notice-events = 它還會記錄連線、當機、卡住、被拒絕的點擊、音訊裝置變更和更新，用來找出並修正問題。
 # Context: performance_statistics
-updates-performance-notice-streams = 直播品質（按每次直播彙總）：影格率、編碼時間、位元率、封包遺失和延遲
+updates-performance-notice-never = 絕不包含訊息、名稱、權杖、Discord ID、音訊或影片。
 # Context: performance_statistics
-updates-performance-notice-system = Leech 版本、系統、顯示卡和螢幕更新率
+updates-performance-notice-later = 之後可在 設定 → 更新 中變更。
 # Context: performance_statistics
-updates-performance-notice-connection = 連線事件：登入、斷線、Discord 錯誤代碼，以及工作階段或通話結束的原因
-# Context: performance_statistics
-updates-performance-notice-never = 絕不包含訊息、名稱、伺服器、頻道、帳號資訊、音訊或影片。可隨時在 設定 → 更新 中關閉。
-# Context: performance_statistics
-updates-performance-notice-got-it = 知道了
+updates-performance-notice-keep = 保持開啟
 # Context: performance_statistics
 updates-performance-notice-turn-off = 關閉
 # Context: updater_status
@@ -4205,7 +4201,7 @@ voice-device-default = 系統預設
 # Context: frame
 voice-frame-open-voice = 開啟語音
 # Context: gain_controls
-voice-gain-controls-100-is-the-original-level-higher-levels-may-distort = 100% 是原始音量，過高可能失真。
+voice-gain-controls-100-is-the-original-level = 100% 是原始音量。
 # Context: labels
 voice-labels-choose-camera = 選擇攝影機
 # Context: live_badge
@@ -4218,8 +4214,6 @@ voice-live-badge-streaming = 串流中
 voice-microphone-preview-controls-hear-yourself-through-your-selected-speakers-use-headphones-to-avoid = 會在所選喇叭聽到自己的聲音。請戴耳機避免回授。
 # Context: microphone_preview_controls
 voice-microphone-preview-controls-input-level = 輸入音量
-# Context: microphone_preview_controls
-voice-microphone-preview-controls-leave-the-call-to-test-your-microphone-locally = 請先離開通話，才能在本機測試麥克風。
 # Context: microphone_preview_controls
 voice-microphone-preview-controls-microphone-test = 麥克風測試
 # Context: microphone_preview_controls

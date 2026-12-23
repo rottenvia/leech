@@ -38,6 +38,9 @@ pub struct H264Decoder {
 	_device: Option<ID3D11Device>,
 	_runtime: Runtime,
 	sink: Sink,
+	/// The last picture's bytes, for the next one: megabytes of new memory for every picture cost
+	/// about as much as copying it.
+	spare: Vec<u8>,
 	pictures: i64,
 	output: Option<OutputFormat>,
 	provides_samples: bool,
@@ -108,6 +111,7 @@ impl H264Decoder {
 				_device: device,
 				_runtime: runtime,
 				sink,
+				spare: Vec::new(),
 				pictures: 0,
 				output: None,
 				provides_samples: false,
@@ -312,7 +316,7 @@ impl H264Decoder {
 						height: size.1,
 						..format
 					};
-					crop_nv12(bytes, format).ok()
+					crop_nv12(bytes, format, std::mem::take(&mut self.spare)).ok()
 				})
 				.flatten();
 			read.context.Unmap(&read.staging, 0);
@@ -369,9 +373,14 @@ impl H264Decoder {
 			};
 			let picture = match self.read_back(&sample, format) {
 				Some(picture) => picture,
-				None => crop_nv12(&sample_bytes(&sample)?, format)?,
+				None => crop_nv12(
+					&sample_bytes(&sample)?,
+					format,
+					std::mem::take(&mut self.spare),
+				)?,
 			};
-			(self.sink)(picture);
+			(self.sink)(&picture);
+			self.spare = picture.data;
 		}
 	}
 }
@@ -473,8 +482,8 @@ fn sample_bytes(sample: &IMFSample) -> Result<Vec<u8>, &'static str> {
 }
 
 /// Crop one strided NV12 picture to its display aperture as tightly packed NV12. The
-/// colour stays limited-range BT.601, the WebRTC default.
-fn crop_nv12(bytes: &[u8], format: OutputFormat) -> Result<Frame, &'static str> {
+/// colour stays limited-range BT.601, the WebRTC default. `data` is memory to use again.
+fn crop_nv12(bytes: &[u8], format: OutputFormat, mut data: Vec<u8>) -> Result<Frame, &'static str> {
 	let (stride, height) = (format.stride as usize, format.height as usize);
 	let (x0, y0, width, out_height) = (
 		format.crop.0 as usize,
@@ -505,6 +514,7 @@ fn crop_nv12(bytes: &[u8], format: OutputFormat) -> Result<Frame, &'static str> 
 				),
 				..format
 			},
+			data,
 		)?;
 		let (aligned_width, _, rgba) = aligned.to_rgba().ok_or(INVALID)?;
 		let mut data = Vec::with_capacity(width * out_height * 4);
@@ -525,7 +535,8 @@ fn crop_nv12(bytes: &[u8], format: OutputFormat) -> Result<Frame, &'static str> 
 	let len = Layout::Nv12
 		.len(format.crop.2, format.crop.3)
 		.ok_or(INVALID)?;
-	let mut data = Vec::with_capacity(len);
+	data.clear();
+	data.reserve_exact(len);
 	let (chroma_x, chroma_y) = (x0, y0 / 2);
 	pack_plane(
 		&mut data,
@@ -568,7 +579,7 @@ mod tests {
 		};
 		let mut bytes = vec![235u8; 8];
 		bytes.extend([128u8, 128, 7, 7]);
-		let frame = crop_nv12(&bytes, format).unwrap();
+		let frame = crop_nv12(&bytes, format, vec![9; 99]).unwrap();
 		assert_eq!((frame.width, frame.height), (2, 2));
 		assert_eq!(frame.data, [235, 235, 235, 235, 128, 128]);
 		let (_, _, rgba) = frame.to_rgba().unwrap();
@@ -578,18 +589,21 @@ mod tests {
 				.iter()
 				.all(|px| *px == [255, 255, 255, 255])
 		);
-		assert!(crop_nv12(&bytes[..6], format).is_err());
+		assert!(crop_nv12(&bytes[..6], format, Vec::new()).is_err());
 		let shifted = OutputFormat {
 			crop: (2, 0, 2, 2),
 			..format
 		};
-		assert_eq!(&crop_nv12(&bytes, shifted).unwrap().data[4..], &[7, 7]);
+		assert_eq!(
+			&crop_nv12(&bytes, shifted, Vec::new()).unwrap().data[4..],
+			&[7, 7]
+		);
 		// An odd origin keeps chroma aligned through the RGBA fallback.
 		let odd = OutputFormat {
 			crop: (1, 0, 2, 2),
 			..format
 		};
-		let picture = crop_nv12(&bytes, odd).unwrap();
+		let picture = crop_nv12(&bytes, odd, Vec::new()).unwrap();
 		assert_eq!(
 			(picture.layout, picture.width, picture.height),
 			(Layout::Rgba, 2, 2)
@@ -600,6 +614,7 @@ mod tests {
 				crop: (0, 0, 3, 2),
 				..format
 			},
+			Vec::new(),
 		)
 		.unwrap()
 		.to_rgba()

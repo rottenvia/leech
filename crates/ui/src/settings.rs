@@ -852,7 +852,7 @@ impl MessagingUi {
 				ui.scope_builder(egui::UiBuilder::new().max_rect(avatar), |ui| {
 					if let Some(user) = &state.user {
 						self.avatars.with_avatar_animation(true, |avatars| {
-							avatars.show(ui, user, 80.0, state.demo)
+							avatars.show_plain(ui, user, 80.0, state.demo)
 						});
 					} else {
 						design::avatar(ui, &name, 80.0);
@@ -1461,9 +1461,7 @@ impl MessagingUi {
 			|ui| {
 				design::hint(
 					ui,
-					&crate::i18n::translate(
-						"settings-storage-page-leech-does-not-collect-telemetry-or-upload-diagnostics-discord-retains",
-					),
+					&crate::i18n::translate("settings-storage-page-statistics-and-discord-data"),
 				);
 			},
 		);

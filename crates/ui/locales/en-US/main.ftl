@@ -3554,7 +3554,7 @@ settings-storage-page-messages-and-drafts-are-cached-on-this-device-inside-bound
 # Context: storage_page
 settings-storage-page-removes-cached-messages-and-media-drafts-and-your-login-stay = Removes cached messages and media. Drafts and your login stay.
 # Context: storage_page
-settings-storage-page-leech-does-not-collect-telemetry-or-upload-diagnostics-discord-retains = Leech does not collect telemetry or upload diagnostics. Discord retains service-side data according to its own policies.
+settings-storage-page-statistics-and-discord-data = Leech sends performance statistics and what went wrong to its developer; turn that off in Settings → Updates. It never sends messages, names, servers or channels. Discord retains service-side data according to its own policies.
 # Context: storage_page
 settings-storage-page-your-privacy = Your privacy
 # Context: cosmetic_settings
@@ -4121,23 +4121,19 @@ updates-update-settings-download-updates-in-the-background-restart-when-you-are-
 # Context: performance_statistics
 updates-performance-statistics = Performance statistics
 # Context: performance_statistics
-updates-performance-statistics-description = Keep startup time, frame times, memory use and stream quality, and send them to Leech's developer. Copied diagnostics include them. Connection events go too, to trace sign-outs and dropped calls.
+updates-performance-statistics-description = Keep startup time, frame times, memory use and stream quality, and send them to Leech's developer. Copied diagnostics include them. Connection events, crashes, freezes, audio trouble and refused clicks go too, to trace what went wrong.
 # Context: performance_statistics
 updates-performance-notice-title = Performance statistics
 # Context: performance_statistics
-updates-performance-notice-body = Leech keeps performance statistics and sends them to its developer, to find and fix what makes it slow:
+updates-performance-notice-body = Leech sends its developer how well it runs: its speed, memory use and stream quality, its version, and your system, graphics cards and displays.
 # Context: performance_statistics
-updates-performance-notice-speed = Startup time, frame times and memory use
+updates-performance-notice-events = It also notes connections, crashes, freezes, refused clicks, audio device changes and updates, to find and fix problems.
 # Context: performance_statistics
-updates-performance-notice-streams = Stream quality, summed up per stream: frame rate, encode time, bitrate, packet loss and latency
+updates-performance-notice-never = Never messages, names, tokens, Discord IDs, audio or video.
 # Context: performance_statistics
-updates-performance-notice-system = The Leech version, system, graphics card and display refresh rate
+updates-performance-notice-later = You can change this later in Settings → Updates.
 # Context: performance_statistics
-updates-performance-notice-connection = Connection events: sign-ins, disconnects, Discord's error codes and why a session or call ended
-# Context: performance_statistics
-updates-performance-notice-never = Never messages, names, servers, channels, account details, audio or video. Turn this off any time in Settings → Updates.
-# Context: performance_statistics
-updates-performance-notice-got-it = Got it
+updates-performance-notice-keep = Keep on
 # Context: performance_statistics
 updates-performance-notice-turn-off = Turn off
 # Context: updater_status
@@ -4331,7 +4327,7 @@ voice-device-default = System default
 # Context: frame
 voice-frame-open-voice = Open voice
 # Context: gain_controls
-voice-gain-controls-100-is-the-original-level-higher-levels-may-distort = 100% is the original level. Higher levels may distort.
+voice-gain-controls-100-is-the-original-level = 100% is the original level.
 # Context: labels
 voice-labels-choose-camera = Choose camera
 # Context: live_badge
@@ -4345,13 +4341,45 @@ voice-microphone-preview-controls-hear-yourself-through-your-selected-speakers-u
 # Context: microphone_preview_controls
 voice-microphone-preview-controls-input-level = Input level
 # Context: microphone_preview_controls
-voice-microphone-preview-controls-leave-the-call-to-test-your-microphone-locally = Leave the call to test your microphone locally.
-# Context: microphone_preview_controls
 voice-microphone-preview-controls-microphone-test = Microphone test
 # Context: microphone_preview_controls
 voice-microphone-preview-controls-start-testing = Start testing
 # Context: microphone_preview_controls
 voice-microphone-preview-controls-stop-testing = Stop testing
+# Context: voice settings
+voice-microphone-preview-controls-in-call = Hear yourself the way the call does. Use headphones to avoid feedback.
+# Context: voice settings
+voice-microphone-preview-controls-others-cannot-hear-you = Others can't hear you during the test, and you don't hear them.
+# Context: voice settings
+voice-mic-test-playing = Playing your microphone through the selected speakers.
+# Context: voice settings
+voice-mic-test-opening = Opening microphone and speakers…
+# Context: voice settings
+voice-mic-test-unavailable = Microphone unavailable. Check its permission or choose another input. Retrying…
+# Context: voice settings
+voice-mic-test-waits-for-call = The test starts once the call is connected.
+# Context: voice settings
+voice-mic-test-stopped = The microphone test stopped. Try again.
+# Context: voice settings
+voice-mic-test-did-not-open = Your audio devices did not open. Check the selected devices and the microphone permission.
+# Context: voice settings
+voice-mic-test-demo = The demo keeps your microphone closed.
+# Context: voice settings
+voice-profile-isolation-detail = Removes noise and echo and evens out your loudness. Best for talking.
+# Context: voice settings
+voice-noise-strength = Noise reduction
+# Context: voice settings
+voice-noise-strength-detail = The most that noise is turned down. Lower keeps more of your natural sound, 0 changes nothing.
+# Context: voice settings
+voice-noise-filter-deepfilter = Keeps your voice, even quiet words. Best for most rooms.
+# Context: voice settings
+voice-noise-filter-rnnoise = Older and lighter, but harsher on quiet speech.
+# Context: voice settings
+voice-noise-filter-webrtc = Simple filter for steady noise such as a fan.
+# Context: voice settings
+voice-sensitivity-automatic = Set automatically
+# Context: voice settings
+voice-sensitivity-automatic-detail = Opens when you speak, however quietly.
 # Context: mute_toggle
 voice-mute-toggle-applies-to-your-next-call = applies to your next call.
 # Context: mute_toggle

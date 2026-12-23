@@ -1,18 +1,20 @@
-//! The controller's own pointer on the host's screen during remote control, in the picture the
-//! controller has on their own PC (a pink arrow until it arrives), in a click-through window
-//! the screen capture leaves out. It fades once the controller's mouse rests.
+//! Two pointers on the host's screen during remote control, in windows no screen capture shows.
 //!
-//! Windows has one cursor, which the controller borrows for a press, wheel or drag. Meanwhile
-//! a mouse hook holds this PC's own mouse back: its motion moves a stand-in of this PC's
-//! pointer, where the cursor goes afterwards, so neither hand drags what the other holds. A
-//! press of this PC's own keeps the controller's presses back until it lets go. A game that
-//! hides the cursor takes one mouse: this PC's own hand has it while it holds a button and
-//! until it rested [`HAND_RESTS`], the controller after that. Games read raw input, which no
-//! hook holds back: this PC's own motion still reaches a game during the controller's press.
+//! Windows has one cursor. While this PC's own hand rests, the controller has it, so everything
+//! under their pointer answers as it does to a mouse (hover, menus, tooltips, the text cursor),
+//! and a stand-in keeps this PC's own pointer in sight where it was. A mouse hook sees this
+//! PC's own hand: its first motion, press or wheel step brings the cursor home before it counts.
+//! A press wins over whatever the controller holds. While both hands move, the cursor is this
+//! PC's, the controller's pointer is drawn in the picture it has on their PC, and it borrows the
+//! cursor only for a press, the wheel or a drag, during which this PC's own motion moves the
+//! stand-in. The controller's pointer carries their name.
+//!
+//! A game that hides the cursor has no pointer to keep apart: there both hands count, as two
+//! mice on one PC do.
 #![allow(unsafe_code)]
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Shown this long after the controller's pointer last moved.
@@ -36,9 +38,8 @@ const FILL: (f32, f32, f32) = (214.0, 51.0, 108.0);
 /// Largest side of a pointer picture, in pixels.
 pub const MAX_SIDE: u32 = 128;
 
-/// A game that hides this PC's cursor goes to the controller once this PC's own mouse rested
-/// this long.
-pub const HAND_RESTS: Duration = Duration::from_millis(600);
+/// The controller gets the cursor once this PC's own mouse rested this long.
+const HAND_RESTS: Duration = Duration::from_millis(350);
 
 /// A pointer picture: premultiplied BGRA pixels row by row, and the pixel it points with.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -155,30 +156,35 @@ fn see_through(black: u32, white: u32) -> u32 {
 	alpha << 24 | colour(16) | colour(8) | colour(0)
 }
 
-/// The controller has this PC's cursor: its own mouse is held back.
-static HOLDING: AtomicBool = AtomicBool::new(false);
+/// Who has the cursor: [`FREE`], [`HOVER`] or [`PRESS`].
+static HOLD: AtomicU8 = AtomicU8::new(FREE);
+/// This PC's own hand.
+const FREE: u8 = 0;
+/// The controller points with it; this PC's own hand takes it back by moving.
+const HOVER: u8 = 1;
+/// The controller presses or scrolls with it: this PC's own motion moves its stand-in, a press
+/// of its own takes the cursor back.
+const PRESS: u8 = 2;
+/// The cursor arrived at the controller's pointer, which needs no drawing then.
+static THERE: AtomicBool = AtomicBool::new(false);
+/// This PC's own hand took the cursor back since [`taken`].
+static TAKEN: AtomicBool = AtomicBool::new(false);
 /// Where this PC's own pointer is meanwhile, x and y packed.
 static HOME: AtomicU64 = AtomicU64::new(0);
-/// The mouse hook runs, so held-back motion moves [`HOME`].
+/// Held while the cursor changes hands, so neither side moves it after the other took it.
+static CURSOR: Mutex<()> = Mutex::new(());
+/// The mouse hook runs. Without it nobody could tell this PC's own hand from the controller's.
 static HOOKED: AtomicBool = AtomicBool::new(false);
 /// Buttons this PC's own hand holds, as the hook saw them.
 static PRESSED: AtomicU8 = AtomicU8::new(0);
 /// When this PC's own hand last used its mouse, as [`clock`] milliseconds; 0 never.
 static TOUCHED: AtomicU64 = AtomicU64::new(0);
-/// When the controller's last button went down or up, as [`clock`] milliseconds; 0 never.
-static PEER_BUTTON: AtomicU64 = AtomicU64::new(0);
 /// Buttons the controller holds, as bits like [`PRESSED`].
 static PEER_HELD: AtomicU8 = AtomicU8::new(0);
-/// A button down this long after the controller's last one is not theirs.
-const PEER_QUIET: Duration = Duration::from_millis(250);
-/// In [`PRESSED`]: a button of this PC's own that only the key state showed.
-const UNSEEN: u8 = 0x80;
-/// Presses of this PC's own hand the hook saw, and ones it missed, since [`own_presses`].
+/// Presses of this PC's own hand, and how often it took the cursor back, since [`own_presses`].
 static SEEN: AtomicU32 = AtomicU32::new(0);
-static MISSED: AtomicU32 = AtomicU32::new(0);
-/// Buttons pressed while held back, whose release is held back too.
-static SWALLOWED: AtomicU8 = AtomicU8::new(0);
-/// The pointer window's thread, woken when this PC's own pointer moves while held back.
+static TOOK: AtomicU32 = AtomicU32::new(0);
+/// The pointer window's thread, woken when the cursor changes hands or the stand-in moves.
 static DRAWER: AtomicU32 = AtomicU32::new(0);
 
 fn pack((x, y): (i32, i32)) -> u64 {
@@ -189,21 +195,113 @@ fn unpack(packed: u64) -> (i32, i32) {
 	((packed >> 32) as u32 as i32, packed as u32 as i32)
 }
 
-/// Holds this PC's own mouse back while the controller has the cursor, from `home`, where its
-/// pointer was.
-pub(crate) fn hold(home: (i32, i32)) {
-	HOME.store(pack(home), Ordering::Release);
-	HOLDING.store(true, Ordering::Release);
+fn cursor() -> MutexGuard<'static, ()> {
+	CURSOR.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Lets this PC's own mouse go: where its pointer went meanwhile.
+/// The controller takes the cursor from `home`, where this PC's own pointer stays in sight, to
+/// point with or (`press`) to press, drag or scroll. False when this PC's own hand took it back
+/// a moment ago, which the controller's side has to see first.
+pub(crate) fn hold(home: (i32, i32), press: bool) -> bool {
+	let _cursor = cursor();
+	if TAKEN.load(Ordering::Acquire) {
+		return false;
+	}
+	if HOLD.load(Ordering::Acquire) == FREE {
+		HOME.store(pack(home), Ordering::Release);
+	}
+	HOLD.store(if press { PRESS } else { HOVER }, Ordering::Release);
+	THERE.fetch_or(press, Ordering::AcqRel);
+	wake_drawer();
+	true
+}
+
+/// The controller gives the cursor back: where this PC's own pointer went meanwhile.
 pub(crate) fn release() -> (i32, i32) {
-	HOLDING.store(false, Ordering::Release);
+	let _cursor = cursor();
+	if HOLD.swap(FREE, Ordering::AcqRel) != FREE {
+		THERE.store(false, Ordering::Release);
+		wake_drawer();
+	}
 	unpack(HOME.load(Ordering::Acquire))
 }
 
+/// Points with the cursor at `at`; false when this PC's own hand has it.
+pub(crate) fn point(at: (i32, i32)) -> bool {
+	let _cursor = cursor();
+	let theirs = HOLD.load(Ordering::Acquire) != FREE;
+	if theirs {
+		set_cursor(at);
+		if !THERE.swap(true, Ordering::AcqRel) {
+			wake_drawer();
+		}
+	}
+	theirs
+}
+
+/// This PC's own hand took the cursor back since the controller last got it.
+pub(crate) fn taken() -> bool {
+	TAKEN.swap(false, Ordering::AcqRel)
+}
+
 fn holding() -> bool {
-	HOLDING.load(Ordering::Acquire)
+	HOLD.load(Ordering::Acquire) != FREE
+}
+
+/// The controller has the cursor, and this PC's own pointer shows as a stand-in.
+pub fn apart() -> bool {
+	holding()
+}
+
+/// This PC's own pointer: where its stand-in is while the controller has the cursor.
+pub fn own_place() -> Option<(i32, i32)> {
+	if holding() {
+		Some(unpack(HOME.load(Ordering::Acquire)))
+	} else {
+		crate::remote_input::cursor_place()
+	}
+}
+
+/// What the cursor looks like where the controller points: a [`LOOKS`] index, 0 (the arrow)
+/// while this PC's own hand has it.
+pub fn look() -> u8 {
+	if holding() { cursor_look() } else { 0 }
+}
+
+/// Windows' own pointers, by the number that travels for them. The arrow stands for any other.
+pub const LOOKS: [Look; 13] = [
+	Look::Arrow,
+	Look::Text,
+	Look::Hand,
+	Look::Vertical,
+	Look::Horizontal,
+	Look::Falling,
+	Look::Rising,
+	Look::All,
+	Look::Wait,
+	Look::Progress,
+	Look::No,
+	Look::Cross,
+	Look::Help,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Look {
+	Arrow,
+	Text,
+	Hand,
+	/// Resizes up and down, left and right, along the falling and the rising diagonal.
+	Vertical,
+	Horizontal,
+	Falling,
+	Rising,
+	/// Moves something in any direction.
+	All,
+	Wait,
+	Progress,
+	No,
+	Cross,
+	Help,
 }
 
 /// Milliseconds since this module first looked, from 1.
@@ -220,15 +318,18 @@ fn since(when: &AtomicU64) -> Duration {
 	}
 }
 
-/// This PC's own hand has the mouse: it holds a button, or in a game (`game`, the cursor
-/// hidden) it used the mouse within [`HAND_RESTS`]. The controller's mouse waits meanwhile.
-pub fn host_hand(game: bool) -> bool {
-	host_presses() || (game && since(&TOUCHED) < HAND_RESTS)
+/// This PC's own hand leaves its mouse alone, as far as the hook sees it.
+pub fn hand_rests() -> bool {
+	HOOKED.load(Ordering::Acquire) && !host_presses() && since(&TOUCHED) >= HAND_RESTS
+}
+
+/// This PC's own hand moved the cursor where the hook does not see it.
+pub(crate) fn hand_moved() {
+	TOUCHED.store(clock(), Ordering::Release);
 }
 
 /// The controller's button `bit` just went down or up.
 pub(crate) fn peer_button(bit: u8, down: bool) {
-	PEER_BUTTON.store(clock(), Ordering::Release);
 	if down {
 		PEER_HELD.fetch_or(bit, Ordering::AcqRel);
 	} else {
@@ -236,39 +337,42 @@ pub(crate) fn peer_button(bit: u8, down: bool) {
 	}
 }
 
-/// Presses of this PC's own hand since the last call: how many the mouse hook saw, and how
-/// many only the key state showed (a program running as administrator in front, or Windows
-/// dropped the hook).
+/// Since the last call: presses of this PC's own hand, and how often it took the cursor back
+/// from the controller.
 pub fn own_presses() -> (u32, u32) {
 	(
 		SEEN.swap(0, Ordering::AcqRel),
-		MISSED.swap(0, Ordering::AcqRel),
+		TOOK.swap(0, Ordering::AcqRel),
 	)
 }
 
 #[cfg(target_os = "windows")]
-use windows_cursor::host_presses;
+pub(crate) use windows_cursor::host_presses;
 #[cfg(target_os = "windows")]
 pub use windows_cursor::{PeerCursor, own_pointer};
+#[cfg(target_os = "windows")]
+use windows_cursor::{cursor_look, set_cursor, wake_drawer};
 
 #[cfg(target_os = "windows")]
 mod windows_cursor {
 	use super::{
-		DRAWER, FADE_IN, FADE_OUT, HOME, HOOKED, IDLE, MAX_SIDE, MISSED, PEER_BUTTON, PEER_HELD,
-		PEER_QUIET, PRESSED, SEEN, SWALLOWED, Shape, TOUCHED, UNSEEN, arrow, clock, holding, pack,
-		see_through, since, unpack,
+		DRAWER, FADE_IN, FADE_OUT, FREE, HOLD, HOME, HOOKED, HOVER, IDLE, MAX_SIDE, PEER_HELD,
+		PRESS, PRESSED, SEEN, Shape, TAKEN, THERE, TOOK, TOUCHED, arrow, clock, holding, pack,
+		see_through, unpack,
 	};
 	use crate::remote_input::INJECTED_MARK;
 	use std::sync::atomic::Ordering;
 	use std::sync::mpsc;
 	use std::thread::JoinHandle;
 	use std::time::{Duration, Instant};
-	use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+	use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 	use windows::Win32::Graphics::Gdi::{
-		AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
-		CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush,
-		GetDC, GetDeviceCaps, GetObjectW, HBITMAP, HDC, HGDIOBJ, LOGPIXELSX, ReleaseDC,
-		SelectObject,
+		AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAP, BITMAPINFO,
+		BITMAPINFOHEADER, BLENDFUNCTION, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection,
+		CreateFontW, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CALCRECT, DT_END_ELLIPSIS, DT_NOPREFIX,
+		DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, FW_SEMIBOLD, GdiFlush, GetDC,
+		GetDeviceCaps, GetObjectW, HBITMAP, HDC, HGDIOBJ, LOGPIXELSX, OUT_DEFAULT_PRECIS,
+		ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 	};
 	use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 	use windows::Win32::System::Threading::{
@@ -276,21 +380,27 @@ mod windows_cursor {
 		THREAD_PRIORITY_TIME_CRITICAL,
 	};
 	use windows::Win32::UI::Input::KeyboardAndMouse::{
-		GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
+		GetAsyncKeyState, INPUT, INPUT_0, INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_HWHEEL,
+		MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+		MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
+		MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1,
+		VK_XBUTTON2,
 	};
 	use windows::Win32::UI::WindowsAndMessaging::{
-		CallNextHookEx, CreateWindowExW, DI_NORMAL, DestroyWindow, DispatchMessageW, DrawIconEx,
-		GetCursorPos, GetIconInfo, GetMessageW, GetSystemMetrics, HC_ACTION, HICON, HWND_TOPMOST,
-		ICONINFO, IDC_ARROW, LoadCursorW, MSG, MSLLHOOKSTRUCT, MWMO_INPUTAVAILABLE,
+		CURSORINFO, CallNextHookEx, CreateWindowExW, DI_NORMAL, DestroyWindow, DispatchMessageW,
+		DrawIconEx, GetCursorInfo, GetCursorPos, GetIconInfo, GetMessageW, GetSystemMetrics,
+		HC_ACTION, HICON, HWND_TOPMOST, ICONINFO, IDC_APPSTARTING, IDC_ARROW, IDC_CROSS, IDC_HAND,
+		IDC_HELP, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
+		IDC_SIZEWE, IDC_WAIT, LoadCursorW, MSG, MSLLHOOKSTRUCT, MWMO_INPUTAVAILABLE,
 		MsgWaitForMultipleObjectsEx, PM_NOREMOVE, PM_REMOVE, PeekMessageW, PostThreadMessageW,
-		QS_ALLINPUT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-		SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-		SetWindowDisplayAffinity, SetWindowPos, SetWindowsHookExW, ShowWindow, ULW_ALPHA,
-		UnhookWindowsHookEx, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WH_MOUSE_LL, WM_APP,
-		WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-		WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
-		WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-		WS_POPUP, XBUTTON1,
+		QS_ALLINPUT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_SWAPBUTTON, SM_XVIRTUALSCREEN,
+		SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+		SetCursorPos, SetWindowDisplayAffinity, SetWindowPos, SetWindowsHookExW, ShowWindow,
+		ULW_ALPHA, UnhookWindowsHookEx, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WH_MOUSE_LL,
+		WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
+		WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN,
+		WM_XBUTTONUP, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+		WS_EX_TRANSPARENT, WS_POPUP, XBUTTON1, XBUTTON2,
 	};
 	use windows::core::{PCWSTR, w};
 
@@ -298,8 +408,11 @@ mod windows_cursor {
 	const HIDE: u32 = WM_APP + 1;
 	/// A new picture of the controller's pointer waits in the channel.
 	const RESHAPE: u32 = WM_APP + 2;
-	/// The hold began or ended, or this PC's own pointer moved meanwhile.
+	/// The cursor changed hands, or this PC's own pointer moved meanwhile.
 	const HELD: u32 = WM_APP + 3;
+	/// Marks this PC's own press or wheel step sent again after the cursor came home, so the hook
+	/// lets it pass.
+	const REPLAY_MARK: usize = INJECTED_MARK + 1;
 	/// Animation steps while it shows or fades.
 	const FRAME: Duration = Duration::from_millis(16);
 	/// Back above windows that came to the front at most this often while it moves.
@@ -312,16 +425,20 @@ mod windows_cursor {
 		hook: Option<(u32, JoinHandle<()>)>,
 		shapes: mpsc::Sender<Shape>,
 		last: Option<(i32, i32)>,
-		held: bool,
 	}
 
 	impl PeerCursor {
-		pub fn start() -> Option<Self> {
+		/// `name` goes beside the controller's pointer.
+		pub fn start(name: &str) -> Option<Self> {
+			// Whatever an earlier session left.
+			super::release();
+			super::taken();
 			let (ready, started) = mpsc::sync_channel(1);
 			let (shapes, pictures) = mpsc::channel();
+			let name = name.to_owned();
 			let thread = std::thread::Builder::new()
 				.name("peer-cursor".to_owned())
-				.spawn(move || run(&ready, &pictures))
+				.spawn(move || run(&name, &ready, &pictures))
 				.ok()?;
 			let thread_id = match started.recv() {
 				Ok(Some(thread_id)) => thread_id,
@@ -331,7 +448,7 @@ mod windows_cursor {
 				}
 			};
 			DRAWER.store(thread_id, Ordering::Release);
-			// Without the hook this PC's mouse still moves the borrowed cursor, as it did.
+			// Without the hook the controller only borrows the cursor to press and scroll.
 			let (ready, started) = mpsc::sync_channel(1);
 			let hook = std::thread::Builder::new()
 				.name("host-mouse".to_owned())
@@ -350,18 +467,11 @@ mod windows_cursor {
 				hook,
 				shapes,
 				last: None,
-				held: false,
 			})
 		}
 
-		/// Puts the tip on this virtual-desktop pixel; `None` takes it away at once. Also shows
-		/// where this PC's own pointer waits while the controller has the cursor.
+		/// Puts the tip on this virtual-desktop pixel; `None` takes it away at once.
 		pub fn place(&mut self, at: Option<(i32, i32)>) {
-			let held = holding();
-			if held != self.held {
-				self.held = held;
-				self.post(HELD, 0, 0);
-			}
 			if at == self.last {
 				return;
 			}
@@ -409,8 +519,58 @@ mod windows_cursor {
 		}
 	}
 
+	/// Moves the cursor without going through the input queue: no hook sees it, and a program
+	/// running as administrator in front does not stop it.
+	pub(super) fn set_cursor(at: (i32, i32)) {
+		// SAFETY: plain values; fails on the secure desktop.
+		let _ = unsafe { SetCursorPos(at.0, at.1) };
+	}
+
+	pub(super) fn wake_drawer() {
+		// SAFETY: posts plain integers; a thread that is gone just fails it.
+		let _ = unsafe {
+			PostThreadMessageW(DRAWER.load(Ordering::Acquire), HELD, WPARAM(0), LPARAM(0))
+		};
+	}
+
+	/// The [`super::LOOKS`] index of the cursor on screen now.
+	pub(super) fn cursor_look() -> u8 {
+		let mut info = CURSORINFO {
+			cbSize: size_of::<CURSORINFO>() as u32,
+			..Default::default()
+		};
+		// SAFETY: a stack struct with its size set; the shared system cursors are never freed.
+		unsafe {
+			if GetCursorInfo(&mut info).is_err() || info.hCursor.is_invalid() {
+				return 0;
+			}
+			[
+				IDC_ARROW,
+				IDC_IBEAM,
+				IDC_HAND,
+				IDC_SIZENS,
+				IDC_SIZEWE,
+				IDC_SIZENWSE,
+				IDC_SIZENESW,
+				IDC_SIZEALL,
+				IDC_WAIT,
+				IDC_APPSTARTING,
+				IDC_NO,
+				IDC_CROSS,
+				IDC_HELP,
+			]
+			.into_iter()
+			.position(|system| LoadCursorW(None, system).is_ok_and(|system| system == info.hCursor))
+			.unwrap_or(0) as u8
+		}
+	}
+
 	/// This PC's own hand holds a mouse button.
-	pub(super) fn host_presses() -> bool {
+	pub(crate) fn host_presses() -> bool {
+		let pressed = PRESSED.load(Ordering::Acquire);
+		if pressed == 0 {
+			return false;
+		}
 		// A release the hook missed (a program running as administrator in front) shows here.
 		let down = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
 			.into_iter()
@@ -418,23 +578,8 @@ mod windows_cursor {
 			.any(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } < 0);
 		if !down {
 			PRESSED.store(0, Ordering::Release);
-			return false;
 		}
-		if PRESSED.load(Ordering::Acquire) != 0 {
-			return true;
-		}
-		// The hook missed a press: one while the controller holds none and did not lately is
-		// this PC's own. One it held back went nowhere.
-		if SWALLOWED.load(Ordering::Acquire) != 0
-			|| PEER_HELD.load(Ordering::Acquire) != 0
-			|| since(&PEER_BUTTON) < PEER_QUIET
-		{
-			return false;
-		}
-		if PRESSED.fetch_or(UNSEEN, Ordering::AcqRel) == 0 {
-			MISSED.fetch_add(1, Ordering::Relaxed);
-		}
-		true
+		down
 	}
 
 	/// The low-level mouse hook on its own thread for the whole session: every move of this
@@ -463,7 +608,6 @@ mod windows_cursor {
 		// SAFETY: the hook this thread installed above.
 		let _ = unsafe { UnhookWindowsHookEx(hook) };
 		PRESSED.store(0, Ordering::Release);
-		SWALLOWED.store(0, Ordering::Release);
 	}
 
 	unsafe extern "system" fn procedure(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -472,20 +616,21 @@ mod windows_cursor {
 			let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
 			// Everything but the controller's input, which the injector marks, is this PC's own
 			// hand: also when mouse software replays it and Windows calls it injected.
-			if info.dwExtraInfo != INJECTED_MARK {
+			if ![INJECTED_MARK, REPLAY_MARK].contains(&info.dwExtraInfo) {
+				// Also what is held back below: the hand that scrolls is not at rest.
+				TOUCHED.store(clock(), Ordering::Release);
 				if own(wparam.0 as u32, info) {
 					return LRESULT(1);
 				}
-				TOUCHED.store(clock(), Ordering::Release);
 			}
 		}
 		// SAFETY: forwards this call's own arguments down the hook chain.
 		unsafe { CallNextHookEx(None, code, wparam, lparam) }
 	}
 
-	/// Notes this PC's own buttons; true to hold the event back.
+	/// Notes this PC's own hand and brings the cursor home for it; true to hold the event back.
 	fn own(message: u32, info: &MSLLHOOKSTRUCT) -> bool {
-		let held = holding();
+		let hold = HOLD.load(Ordering::Acquire);
 		let button = match message {
 			WM_LBUTTONDOWN | WM_LBUTTONUP => 1,
 			WM_RBUTTONDOWN | WM_RBUTTONUP => 2,
@@ -495,7 +640,7 @@ mod windows_cursor {
 			_ => 0,
 		};
 		match message {
-			WM_MOUSEMOVE if held => {
+			WM_MOUSEMOVE if hold != FREE => {
 				let mut at = POINT::default();
 				// SAFETY: writes the one point it is given. Before this move, the cursor is where
 				// the controller put it: the difference is this PC's own motion.
@@ -505,27 +650,110 @@ mod windows_cursor {
 						let (x, y) = unpack(home);
 						Some(pack(on_desk(x.saturating_add(dx), y.saturating_add(dy))))
 					});
-					let drawer = DRAWER.load(Ordering::Acquire);
-					// SAFETY: posts plain integers; a thread that is gone just fails it.
-					let _ = unsafe { PostThreadMessageW(drawer, HELD, WPARAM(0), LPARAM(0)) };
+				}
+				if hold == HOVER {
+					take_back();
+				} else {
+					wake_drawer();
 				}
 				true
 			}
 			WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
-				if held {
-					SWALLOWED.fetch_or(button, Ordering::AcqRel);
-				} else if PRESSED.fetch_or(button, Ordering::AcqRel) & button == 0 {
+				if PRESSED.fetch_or(button, Ordering::AcqRel) & button == 0 {
 					SEEN.fetch_add(1, Ordering::Relaxed);
 				}
-				held
+				if hold == FREE {
+					return false;
+				}
+				// The press belongs where this PC's own pointer is.
+				take_back();
+				replay(&[press(button, true, REPLAY_MARK)]);
+				true
 			}
 			WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP => {
 				PRESSED.fetch_and(!button, Ordering::AcqRel);
-				// Up and down go together: a press held back is released held back too.
-				SWALLOWED.fetch_and(!button, Ordering::AcqRel) & button != 0
+				false
 			}
-			WM_MOUSEWHEEL | WM_MOUSEHWHEEL => held,
+			WM_MOUSEWHEEL | WM_MOUSEHWHEEL if hold != FREE => {
+				if hold == HOVER {
+					take_back();
+					let flags = if message == WM_MOUSEWHEEL {
+						MOUSEEVENTF_WHEEL
+					} else {
+						MOUSEEVENTF_HWHEEL
+					};
+					let delta = i32::from((info.mouseData >> 16) as i16);
+					replay(&[mouse(delta as u32, flags, REPLAY_MARK)]);
+				}
+				true
+			}
 			_ => false,
+		}
+	}
+
+	/// This PC's own hand gets the cursor, at its own pointer. What the controller holds goes up
+	/// first, where it is.
+	fn take_back() {
+		let _cursor = super::cursor();
+		if HOLD.swap(FREE, Ordering::AcqRel) == PRESS {
+			let held = PEER_HELD.swap(0, Ordering::AcqRel);
+			let ups: Vec<INPUT> = [1, 2, 4, 8, 16]
+				.into_iter()
+				.filter(|bit| held & bit != 0)
+				.map(|bit| press(bit, false, INJECTED_MARK))
+				.collect();
+			replay(&ups);
+		}
+		TAKEN.store(true, Ordering::Release);
+		THERE.store(false, Ordering::Release);
+		TOOK.fetch_add(1, Ordering::Relaxed);
+		set_cursor(unpack(HOME.load(Ordering::Acquire)));
+		wake_drawer();
+	}
+
+	fn mouse(data: u32, flags: MOUSE_EVENT_FLAGS, mark: usize) -> INPUT {
+		INPUT {
+			r#type: INPUT_MOUSE,
+			Anonymous: INPUT_0 {
+				mi: MOUSEINPUT {
+					mouseData: data,
+					dwFlags: flags,
+					dwExtraInfo: mark,
+					..Default::default()
+				},
+			},
+		}
+	}
+
+	/// Button `bit` as windows see it going down or up.
+	fn press(bit: u8, down: bool, mark: usize) -> INPUT {
+		// SAFETY: reads a system value. SendInput presses physical buttons; the hook and the
+		// controller mean primary and secondary.
+		let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+		let bit = match bit {
+			1 if swapped => 2,
+			2 if swapped => 1,
+			bit => bit,
+		};
+		let (data, flags) = match (bit, down) {
+			(1, true) => (0, MOUSEEVENTF_LEFTDOWN),
+			(1, false) => (0, MOUSEEVENTF_LEFTUP),
+			(2, true) => (0, MOUSEEVENTF_RIGHTDOWN),
+			(2, false) => (0, MOUSEEVENTF_RIGHTUP),
+			(4, true) => (0, MOUSEEVENTF_MIDDLEDOWN),
+			(4, false) => (0, MOUSEEVENTF_MIDDLEUP),
+			(8, true) => (XBUTTON1, MOUSEEVENTF_XDOWN),
+			(8, false) => (XBUTTON1, MOUSEEVENTF_XUP),
+			(_, true) => (XBUTTON2, MOUSEEVENTF_XDOWN),
+			(_, false) => (XBUTTON2, MOUSEEVENTF_XUP),
+		};
+		mouse(u32::from(data), flags, mark)
+	}
+
+	fn replay(inputs: &[INPUT]) {
+		if !inputs.is_empty() {
+			// SAFETY: initialized mouse INPUTs with the documented element size.
+			unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
 		}
 	}
 
@@ -658,9 +886,8 @@ mod windows_cursor {
 	}
 
 	impl Layer {
-		/// A hidden click-through window holding `shape`, left out of screen captures when
-		/// `unseen`.
-		fn new(shape: &Shape, unseen: bool) -> Option<Self> {
+		/// A hidden click-through window holding `shape`, left out of screen captures.
+		fn new(shape: &Shape) -> Option<Self> {
 			// SAFETY: a window of this thread and GDI objects that Layer releases on drop. The
 			// DIB is written through the pointer Windows hands back, within its stated size.
 			unsafe {
@@ -682,9 +909,7 @@ mod windows_cursor {
 					None,
 				)
 				.ok()?;
-				if unseen {
-					let _ = SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE);
-				}
+				let _ = SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE);
 				let (width, height) = (shape.width as i32, shape.height as i32);
 				let screen = GetDC(None);
 				let mut bits = std::ptr::null_mut();
@@ -791,8 +1016,8 @@ mod windows_cursor {
 		}
 	}
 
-	/// Leech's pink arrow at this screen's scale.
-	fn pink() -> Shape {
+	/// This screen's scale: 1 at 96 dpi.
+	fn scale() -> f32 {
 		// SAFETY: a screen DC, released at once.
 		let dpi = unsafe {
 			let screen = GetDC(None);
@@ -800,14 +1025,131 @@ mod windows_cursor {
 			ReleaseDC(None, screen);
 			dpi
 		};
-		arrow(dpi.max(96) as f32 / 96.0)
+		dpi.max(96) as f32 / 96.0
 	}
 
-	fn run(ready: &mpsc::SyncSender<Option<u32>>, pictures: &mpsc::Receiver<Shape>) {
-		// The controller sees the host's screen already; their own pointer stays out of it.
-		let Some(mut layer) = Layer::new(&pink(), true) else {
+	/// The controller's name in a pink pill, to go beside their pointer.
+	pub(super) fn name_tag(name: &str, scale: f32) -> Option<Shape> {
+		let name = name.trim();
+		if name.is_empty() {
+			return None;
+		}
+		let px = |points: f32| (points * scale).round() as i32;
+		let (pad, height, longest) = (px(8.0), px(20.0), px(150.0));
+		// DrawTextW may write past the end while it shortens with an ellipsis.
+		let mut text: Vec<u16> = name
+			.chars()
+			.take(64)
+			.collect::<String>()
+			.encode_utf16()
+			.collect();
+		let length = text.len();
+		text.resize(length + 4, 0);
+		// SAFETY: GDI objects made, selected and released here; the DIB is read through the
+		// pointer Windows hands back, within its stated size.
+		let (width, ink) = unsafe {
+			let screen = GetDC(None);
+			let memory = CreateCompatibleDC(Some(screen));
+			ReleaseDC(None, screen);
+			let font = CreateFontW(
+				-px(12.0),
+				0,
+				0,
+				0,
+				FW_SEMIBOLD.0 as i32,
+				0,
+				0,
+				0,
+				DEFAULT_CHARSET,
+				OUT_DEFAULT_PRECIS,
+				CLIP_DEFAULT_PRECIS,
+				ANTIALIASED_QUALITY,
+				0,
+				w!("Segoe UI"),
+			);
+			let old_font = SelectObject(memory, HGDIOBJ(font.0));
+			let line = DT_SINGLELINE | DT_NOPREFIX;
+			let mut area = RECT::default();
+			DrawTextW(memory, &mut text[..length], &mut area, line | DT_CALCRECT);
+			let inside = area.right.clamp(1, longest);
+			let width = inside + 2 * pad;
+			let mut bits = std::ptr::null_mut();
+			let ink = CreateDIBSection(
+				Some(memory),
+				&bitmap_info(width, height),
+				DIB_RGB_COLORS,
+				&mut bits,
+				None,
+				0,
+			)
+			.ok()
+			.map(|bitmap| {
+				let old = SelectObject(memory, HGDIOBJ(bitmap.0));
+				SetBkMode(memory, TRANSPARENT);
+				SetTextColor(memory, COLORREF(0x00FF_FFFF));
+				let mut place = RECT {
+					left: pad,
+					top: 0,
+					right: pad + inside,
+					bottom: height,
+				};
+				DrawTextW(
+					memory,
+					&mut text[..length],
+					&mut place,
+					line | DT_VCENTER | DT_END_ELLIPSIS,
+				);
+				let _ = GdiFlush();
+				let count = (width * height) as usize;
+				let ink = std::slice::from_raw_parts(bits.cast::<u32>(), count).to_vec();
+				SelectObject(memory, old);
+				let _ = DeleteObject(HGDIOBJ(bitmap.0));
+				ink
+			});
+			SelectObject(memory, old_font);
+			let _ = DeleteObject(HGDIOBJ(font.0));
+			let _ = DeleteDC(memory);
+			(width, ink?)
+		};
+		// White text on black says how much of each pixel is ink.
+		let radius = height as f32 / 2.0;
+		let pixels = ink
+			.iter()
+			.enumerate()
+			.map(|(index, ink)| {
+				let (x, y) = (index as i32 % width, index as i32 / width);
+				let (x, y) = (x as f32 + 0.5, y as f32 + 0.5);
+				let near = x.clamp(radius, width as f32 - radius);
+				let away = ((x - near).powi(2) + (y - radius).powi(2)).sqrt();
+				let pill = (radius - away + 0.5).clamp(0.0, 1.0);
+				let ink = ((ink >> 8) & 255) as f32 / 255.0;
+				let channel = |fill: f32| ((fill + (255.0 - fill) * ink) * pill).round() as u32;
+				let (red, green, blue) = super::FILL;
+				(((pill * 255.0).round() as u32) << 24)
+					| (channel(red) << 16)
+					| (channel(green) << 8)
+					| channel(blue)
+			})
+			.collect();
+		Some(Shape {
+			width: width as u32,
+			height: height as u32,
+			hot: (0, 0),
+			pixels,
+		})
+	}
+
+	fn run(name: &str, ready: &mpsc::SyncSender<Option<u32>>, pictures: &mpsc::Receiver<Shape>) {
+		// The controller draws both pointers on their own PC, where they do not lag behind.
+		let scale = scale();
+		let Some(mut layer) = Layer::new(&arrow(scale)) else {
 			let _ = ready.send(None);
 			return;
+		};
+		let tag = name_tag(name, scale).and_then(|tag| Layer::new(&tag));
+		let beside = |(x, y): (i32, i32)| {
+			let px = |points: f32| (points * scale).round() as i32;
+			(x + px(14.0), y + px(20.0))
 		};
 		let mut message = MSG::default();
 		// SAFETY: makes this thread's queue before anyone posts to it.
@@ -815,14 +1157,14 @@ mod windows_cursor {
 			let _ = PeekMessageW(&mut message, None, 0, 0, PM_REMOVE);
 			let _ = ready.send(Some(GetCurrentThreadId()));
 		}
-		// This PC's own pointer while the controller has the cursor: in the picture, where the
-		// cursor itself would be.
+		// This PC's own pointer while the controller has the cursor.
 		let mut stand_in: Option<Layer> = None;
 		let mut stood: Option<(i32, i32)> = None;
 		let mut at: Option<(i32, i32)> = None;
 		let mut moved = Instant::now();
 		let mut alpha = 0.0_f32;
-		let mut shown = false;
+		// What shows: the pointer, its name.
+		let mut shown = (false, false);
 		let mut step = Instant::now();
 		let mut topped = Instant::now();
 		loop {
@@ -857,10 +1199,10 @@ mod windows_cursor {
 						}
 						RESHAPE => {
 							if let Some(next) = pictures.try_iter().last()
-								&& let Some(next) = Layer::new(&next, true)
+								&& let Some(next) = Layer::new(&next)
 							{
 								layer = next;
-								shown = false;
+								shown.0 = false;
 							}
 						}
 						HELD => {}
@@ -870,15 +1212,11 @@ mod windows_cursor {
 					}
 				}
 			}
-			// The cursor is away at the controller's pointer and this PC's motion waits; a game
-			// that hides the cursor shows no pointer of this PC's either.
-			let away = holding()
-				&& HOOKED.load(Ordering::Acquire)
-				&& !crate::remote_input::cursor_hidden();
-			if away {
+			let theirs = holding();
+			if theirs {
 				let home = unpack(HOME.load(Ordering::Acquire));
 				if stand_in.is_none() {
-					stand_in = own_pointer().and_then(|shape| Layer::new(&shape, false));
+					stand_in = own_pointer().and_then(|shape| Layer::new(&shape));
 				}
 				if let Some(stand_in) = &stand_in
 					&& stood != Some(home)
@@ -907,19 +1245,29 @@ mod windows_cursor {
 			} else {
 				(alpha - elapsed / FADE_OUT).max(wanted)
 			};
-			match at {
-				Some(point) if alpha > 0.0 => {
-					layer.show(point, alpha);
-					if !shown || (placed && topped.elapsed() >= TOP_EVERY) {
-						layer.top(!shown);
-						(shown, topped) = (true, Instant::now());
+			let raise = placed && topped.elapsed() >= TOP_EVERY;
+			if raise {
+				topped = Instant::now();
+			}
+			let draw = |layer: &Layer, was: &mut bool, place: Option<(i32, i32)>| match place {
+				Some(place) if alpha > 0.0 => {
+					layer.show(place, alpha);
+					if !*was || raise {
+						layer.top(!*was);
+						*was = true;
 					}
 				}
-				_ if shown => {
+				_ if *was => {
 					layer.hide();
-					shown = false;
+					*was = false;
 				}
 				_ => {}
+			};
+			// With the cursor itself there, only the name goes with it.
+			let there = theirs && THERE.load(Ordering::Acquire);
+			draw(&layer, &mut shown.0, at.filter(|_| !there));
+			if let Some(tag) = &tag {
+				draw(tag, &mut shown.1, at.map(beside));
 			}
 		}
 	}
@@ -931,7 +1279,7 @@ pub struct PeerCursor;
 
 #[cfg(not(target_os = "windows"))]
 impl PeerCursor {
-	pub fn start() -> Option<Self> {
+	pub fn start(_name: &str) -> Option<Self> {
 		None
 	}
 	pub fn place(&mut self, _at: Option<(i32, i32)>) {}
@@ -944,171 +1292,102 @@ pub fn own_pointer() -> Option<Shape> {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn host_presses() -> bool {
+pub(crate) fn host_presses() -> bool {
 	false
 }
+
+#[cfg(not(target_os = "windows"))]
+fn cursor_look() -> u8 {
+	0
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_cursor(_at: (i32, i32)) {}
+
+#[cfg(not(target_os = "windows"))]
+fn wake_drawer() {}
 
 #[cfg(test)]
 mod tests {
 	use super::*;
 
-	/// Nudges this PC's cursor two pixels and back through Windows, as the controller and as
-	/// mouse software would, and once held back.
+	/// The whole handover on a real desktop, with marked and unmarked input as the controller
+	/// and this PC's own hand send it. Everything ends where it began.
 	#[cfg(target_os = "windows")]
 	#[test]
-	#[ignore = "nudges this PC's cursor a few pixels and back"]
+	#[ignore = "moves this PC's cursor for a second"]
 	#[allow(unsafe_code)]
-	fn this_pcs_own_hand_is_told_from_the_controller_by_the_mark_alone() {
-		use crate::remote_input::INJECTED_MARK;
-		use windows::Win32::Foundation::POINT;
+	fn this_pcs_own_hand_takes_the_cursor_back_from_the_controller() {
+		use crate::remote_input::cursor_place;
 		use windows::Win32::UI::Input::KeyboardAndMouse::{
 			INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT, SendInput,
 		};
-		use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
-		let nudge = |dx: i32, extra: usize| {
+		let nudge = |dx: i32| {
 			let input = INPUT {
 				r#type: INPUT_MOUSE,
 				Anonymous: INPUT_0 {
 					mi: MOUSEINPUT {
 						dx,
 						dwFlags: MOUSEEVENTF_MOVE,
-						dwExtraInfo: extra,
 						..Default::default()
 					},
 				},
 			};
 			// SAFETY: one well-formed input record.
 			unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
-			std::thread::sleep(Duration::from_millis(80));
+			std::thread::sleep(Duration::from_millis(60));
 		};
-		let at = || {
-			let mut point = POINT::default();
-			// SAFETY: writes the one point it is given.
-			unsafe { GetCursorPos(&mut point) }.expect("cursor");
-			(point.x, point.y)
-		};
-		let peer = PeerCursor::start().expect("the hook");
-		std::thread::sleep(Duration::from_millis(200));
-		TOUCHED.store(0, Ordering::Release);
-		nudge(2, INJECTED_MARK);
-		nudge(-2, INJECTED_MARK);
-		assert!(!host_hand(true), "the controller's motion is theirs");
-		nudge(2, 0);
-		nudge(-2, 0);
-		assert!(host_hand(true), "unmarked motion is this PC's own hand");
-		assert!(
-			!host_hand(false),
-			"on the desktop motion alone takes nothing"
-		);
-		let start = at();
-		hold(start);
-		nudge(40, 0);
-		let away = unpack(HOME.load(Ordering::Acquire));
-		let still = at();
-		nudge(-40, 0);
-		release();
-		drop(peer);
+		let peer = PeerCursor::start("Test").expect("the pointer");
+		std::thread::sleep(HAND_RESTS + Duration::from_millis(100));
+		assert!(hand_rests());
+		let home = cursor_place().expect("the cursor");
+		assert!(hold(home, false) && point((400, 300)));
 		assert_eq!(
-			still, start,
-			"held back, this PC's own motion leaves the cursor"
+			(cursor_place(), own_place()),
+			(Some((400, 300)), Some(home))
 		);
-		assert!(away.0 > start.0, "and moves where its pointer waits");
+		// Its first motion brings the cursor home, that motion included.
+		nudge(20);
+		assert!(taken() && !holding());
+		let back = cursor_place().expect("the cursor");
+		assert!(back.0 > home.0 && (back.1 - home.1).abs() <= 1);
+		// While the controller presses, its motion moves only where its pointer is.
+		assert!(hold(back, true) && point((400, 300)));
+		nudge(20);
+		assert_eq!(cursor_place(), Some((400, 300)));
+		assert!(own_place().expect("the stand-in").0 > back.0);
+		release();
+		set_cursor(home);
+		drop(peer);
 	}
 
-	/// Shows the arrow on this screen for a moment, then this PC's own pointer picture in its
-	/// place, then the stand-in of this PC's pointer while held back (this PC's mouse waits
-	/// for half a second then). With `LEECH_SHOW_ARROW` set each stays in screenshots for two
-	/// seconds.
+	/// With `LEECH_TAG` naming a file, writes the name tag there as raw RGBA to look at.
 	#[cfg(target_os = "windows")]
 	#[test]
-	#[ignore = "draws on this screen and holds this PC's mouse back for a moment"]
-	#[allow(unsafe_code)]
-	fn the_pointer_shows_where_it_is_put_and_fades_when_it_rests() {
-		use windows::Win32::Foundation::{HWND, LPARAM, RECT};
-		use windows::Win32::UI::WindowsAndMessaging::{
-			EnumThreadWindows, GetWindowRect, IsWindowVisible, SetWindowDisplayAffinity, WDA_NONE,
-		};
-		use windows::core::BOOL;
-		unsafe extern "system" fn each(window: HWND, found: LPARAM) -> BOOL {
-			// SAFETY: the pointer passed below, to a live Vec.
-			unsafe { (*(found.0 as *mut Vec<HWND>)).push(window) };
-			BOOL(1)
-		}
-		// The thread's visible windows and where they are.
-		let shown = |cursor: &PeerCursor| {
-			let mut windows: Vec<HWND> = Vec::new();
-			// SAFETY: the thread's own windows, a live Vec and stack RECTs.
-			unsafe {
-				let _ = EnumThreadWindows(
-					cursor.thread_id,
-					Some(each),
-					LPARAM((&raw mut windows) as isize),
-				);
-				windows
-					.into_iter()
-					.filter(|window| IsWindowVisible(*window).as_bool())
-					.map(|window| {
-						let mut rect = RECT::default();
-						GetWindowRect(window, &mut rect).expect("its place");
-						(window, rect)
+	fn a_name_tag_is_a_pink_pill_with_white_text() {
+		assert!(windows_cursor::name_tag("  ", 1.0).is_none());
+		for scale in [1.0, 1.5] {
+			let tag = windows_cursor::name_tag("Marta", scale).expect("a tag");
+			let at = |x: u32, y: u32| tag.pixels[(y * tag.width + x) as usize];
+			assert_eq!(at(0, 0) >> 24, 0, "round corners");
+			assert_eq!(at(tag.width / 2, 1), 0xFFD6_336C, "pink above the text");
+			assert!(tag.pixels.contains(&0xFFFF_FFFF), "white text");
+			if let Some(path) = std::env::var_os("LEECH_TAG") {
+				let bytes: Vec<u8> = tag
+					.pixels
+					.iter()
+					.flat_map(|pixel| {
+						let [blue, green, red, alpha] = pixel.to_le_bytes();
+						[red, green, blue, alpha]
 					})
-					.collect::<Vec<_>>()
+					.collect();
+				std::fs::write(path, bytes).expect("written");
+				println!("{}x{}", tag.width, tag.height);
 			}
-		};
-		let linger = |window: HWND| {
-			if std::env::var_os("LEECH_SHOW_ARROW").is_some() {
-				// SAFETY: a live window of the cursor's thread.
-				unsafe {
-					let _ = SetWindowDisplayAffinity(window, WDA_NONE);
-				}
-				std::thread::sleep(Duration::from_secs(2));
-			}
-		};
-		let mut cursor = PeerCursor::start().expect("the pointer's window opens");
-		let place = (400, 300);
-		cursor.place(Some(place));
-		std::thread::sleep(Duration::from_millis(300));
-		let [(window, rect)] = shown(&cursor)[..] else {
-			panic!("one pointer shows");
-		};
-		let pink = arrow(1.0);
-		assert!(rect.right - rect.left >= pink.width as i32);
-		let tip = (rect.right - rect.left) * pink.hot.0 as i32 / pink.width as i32;
-		assert!((rect.left + tip - place.0).abs() <= 1 && (rect.top + tip - place.1).abs() <= 1);
-		linger(window);
-		// This PC's own pointer picture takes its place, its point where the arrow's was.
-		let own = own_pointer().expect("this PC's pointer");
-		cursor.reshape(own.clone());
-		cursor.place(Some((401, 300)));
-		std::thread::sleep(Duration::from_millis(300));
-		let [(window, rect)] = shown(&cursor)[..] else {
-			panic!("one pointer shows");
-		};
-		let corner = |at: (i32, i32)| (at.0 - own.hot.0 as i32, at.1 - own.hot.1 as i32);
-		assert_eq!((rect.left, rect.top), corner((401, 300)));
-		assert_eq!(rect.right - rect.left, own.width as i32);
-		linger(window);
-		// Held back, this PC's own pointer shows where it waits, and goes with the hold.
-		hold((480, 300));
-		cursor.place(Some((402, 300)));
-		std::thread::sleep(Duration::from_millis(300));
-		let windows = shown(&cursor);
-		let stand_in = windows
-			.iter()
-			.find(|(_, rect)| (rect.left, rect.top) == corner((480, 300)))
-			.expect("the stand-in shows");
-		assert_eq!(windows.len(), 2);
-		let stand_in = stand_in.0;
-		std::thread::sleep(Duration::from_millis(200));
-		// Where this PC's own hand moved it meanwhile, if it did.
-		release();
-		cursor.place(Some((401, 300)));
-		std::thread::sleep(Duration::from_millis(100));
-		// SAFETY: a live window of the cursor's thread.
-		assert!(!unsafe { IsWindowVisible(stand_in) }.as_bool());
-		std::thread::sleep(IDLE + Duration::from_millis(600));
-		assert!(shown(&cursor).is_empty());
-		drop(cursor);
+		}
+		// A long name is cut, not spread over the screen.
+		let long = windows_cursor::name_tag(&"Wide name ".repeat(12), 1.0).expect("a tag");
+		assert!(long.width <= 166);
 	}
 
 	#[cfg(target_os = "windows")]

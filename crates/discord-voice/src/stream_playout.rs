@@ -32,7 +32,7 @@ impl Playout {
 		let gain = f32::from(volume.min(200)) / 100.0;
 		for sample in &mut frame {
 			*sample = if sample.is_finite() {
-				(*sample * gain).clamp(-1.0, 1.0)
+				*sample * gain
 			} else {
 				0.0
 			};

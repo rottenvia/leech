@@ -105,6 +105,12 @@ impl Dialog {
 		self.width = width;
 		self
 	}
+	/// Leaves out the close button. The caller also ignores [`Response::close`], so only an
+	/// answer in the footer closes the dialog.
+	pub fn needs_answer(mut self) -> Self {
+		self.dismissable = false;
+		self
+	}
 	pub fn show<R>(self, ctx: &egui::Context, add: impl FnOnce(&mut Body<'_>) -> R) -> Response<R> {
 		self.show_inner(ctx, None::<fn(&mut egui::Ui)>, add)
 	}

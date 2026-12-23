@@ -33,6 +33,15 @@ fn permission_mutes_microphone(
 
 const DEVICE_OPEN_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Which device, for the journal: never its name.
+fn device_kind<T>(chosen: Option<&T>) -> &'static str {
+	if chosen.is_some() {
+		"a chosen"
+	} else {
+		"the default"
+	}
+}
+
 fn device_wait(
 	deadline: &mut Option<Instant>,
 	pending: bool,
@@ -215,6 +224,8 @@ struct CallMedia {
 	// Terminal errors must survive a full progress queue; retain the first safe reason.
 	failure: Arc<OnceLock<&'static str>>,
 	speakers: watch::Receiver<[u64; 64]>,
+	/// Who watches a stream they do not see, as their Leech says.
+	away: watch::Receiver<Vec<Id>>,
 	task: JoinHandle<()>,
 	devices: Devices,
 	device_deadline: Option<Instant>,
@@ -235,8 +246,12 @@ struct CallMedia {
 pub struct Voice {
 	camera_test: Option<CameraTest>,
 	mic_preview: Option<MicPreview>,
+	/// The call the microphone test last saw; the test ends with a call and when one starts.
+	mic_test_call: Option<u64>,
 	screen: crate::screen::Screen,
 	watch: crate::watch::Watch,
+	/// Whether the watched stream is on this screen, for the streamer to see.
+	attention: Option<crate::attention::Attention>,
 	call: Option<CallMedia>,
 	/// Audio pipelines still closing. New calls never wait for them.
 	retiring: Vec<mpsc::Receiver<()>>,
@@ -270,6 +285,7 @@ impl Voice {
 		self.cues = CallCues::default();
 	}
 	fn stop_call(&mut self) {
+		self.attention = None;
 		if let Some(call) = self.call.take() {
 			call.audio.set_ready(false);
 			call.task.abort();
@@ -332,6 +348,25 @@ impl Voice {
 			ui.voice_camera_available = state.voice.camera_negotiated();
 			self.screen.poll_simulated(state, ui);
 			self.watch.poll_simulated(state, ui);
+			// `--demo-attention`: prints when the watched stream goes out of sight and back.
+			#[cfg(feature = "demo")]
+			if self.attention.is_none()
+				&& state.voice.watch_live()
+				&& std::env::args().any(|arg| arg == "--demo-attention")
+			{
+				let (controls, mut heard) = watch::channel(Controls::default());
+				self.attention = crate::attention::Attention::start(controls);
+				runtime.spawn(async move {
+					while heard.changed().await.is_ok() {
+						let away = heard.borrow_and_update().away;
+						let now = std::time::UNIX_EPOCH
+							.elapsed()
+							.unwrap_or_default()
+							.as_millis();
+						eprintln!("[Leech attention] {now} away={away:?}");
+					}
+				});
+			}
 			return;
 		}
 		let plan = state.voice.media_plan();
@@ -341,6 +376,7 @@ impl Voice {
 			ui.voice_remote_video.clear();
 			self.remote_textures.clear();
 			ui.voice_privacy_code = None;
+			ui.stream_viewers.away.clear();
 			self.stop_call();
 			if let Some(plan) = plan
 				&& let Err(error) = self.start_media(runtime, state, plan.id, ui, ctx)
@@ -365,6 +401,20 @@ impl Voice {
 		self.screen.poll(runtime, state, ui, ctx, identity.clone());
 		self.watch
 			.poll(runtime, state, ui, ctx, identity, stream_audio);
+		if !state.voice.watch_live() {
+			self.attention = None;
+		} else if self.attention.is_none()
+			&& let Some(call) = &self.call
+		{
+			self.attention = crate::attention::Attention::start(call.controls.clone());
+		}
+	}
+
+	/// Where this frame put the watched stream, for the one who streams.
+	pub fn stream_place(&self, place: impl FnOnce() -> crate::attention::Place) {
+		if let Some(attention) = &self.attention {
+			attention.place(place());
+		}
 	}
 
 	fn poll_audio_devices(&mut self, demo: bool, ui: &mut ui::MessagingUi, ctx: &egui::Context) {
@@ -390,6 +440,14 @@ impl Voice {
 		if let Some(scan) = &self.device_scan {
 			match scan.try_recv() {
 				Ok(Ok(devices)) => {
+					client_core::journal::note(
+						"audio",
+						format!(
+							"{} inputs, {} outputs found",
+							devices.inputs.len(),
+							devices.outputs.len()
+						),
+					);
 					ui.voice_inputs = devices.inputs;
 					ui.voice_outputs = devices.outputs;
 					ui.voice_device_status =
@@ -397,6 +455,7 @@ impl Voice {
 					self.device_scan = None;
 				}
 				Ok(Err(error)) => {
+					client_core::journal::note("audio", format!("device search failed: {error}"));
 					ui.voice_device_status = error;
 					self.device_scan = None;
 				}
@@ -462,9 +521,15 @@ impl Voice {
 			|| deafened
 			|| (ui.voice_push_to_talk && !ui.voice_ptt_active)
 			|| ui.voice_ptm_active;
+		// The test only borrows the microphone: mute and deafen keep their state for afterwards,
+		// and the transport stays muted so nothing of it can leave this device.
+		let testing = ui.voice_preview_requested;
 		media.audio.set_controls(muted, deafened);
+		media.audio.set_testing(testing);
 		media.audio.set_processing(ui.voice_processing.effective());
-		media.audio.set_input_enabled(state.can_speak(call.channel));
+		media
+			.audio
+			.set_input_enabled(testing || state.can_speak(call.channel));
 		media
 			.audio
 			.set_gain(ui.voice_gain.input_percent, ui.voice_gain.output_percent);
@@ -475,6 +540,8 @@ impl Voice {
 			.effective()
 			.sensitivity_db
 			.unwrap_or(-70);
+		let hears_level = testing || !muted;
+		let muted = muted || testing;
 		media.controls.send_if_modified(|control| {
 			let next = (
 				muted,
@@ -505,6 +572,14 @@ impl Voice {
 				input: ui.voice_input.clone(),
 				output: ui.voice_output.clone(),
 			};
+			client_core::journal::note(
+				"audio",
+				format!(
+					"device changed during the call: {} input, {} output",
+					device_kind(devices.input.as_ref()),
+					device_kind(devices.output.as_ref())
+				),
+			);
 			media.audio.set_devices(devices.clone());
 			media.devices = devices;
 			media.device_deadline = None;
@@ -539,12 +614,32 @@ impl Voice {
 			}
 		}
 		ui.voice_privacy_code = media.privacy_code.clone();
-		ui.voice_microphone_unavailable = media.audio.microphone_unavailable();
-		if ui.voice_settings_open() {
+		let microphone_lost = media.audio.microphone_unavailable();
+		if ui.voice_microphone_unavailable != microphone_lost {
+			client_core::journal::note(
+				"audio",
+				if microphone_lost {
+					"microphone unavailable in the call"
+				} else {
+					"microphone back"
+				},
+			);
+		}
+		ui.voice_microphone_unavailable = microphone_lost;
+		if std::mem::take(&mut ui.voice_level_wanted) && hears_level {
 			ui.voice_preview_level = Some(media.audio.preview_level_db());
 			ctx.request_repaint_after(Duration::from_millis(50));
 		}
 		let devices_ready = media.audio.is_ready();
+		if testing {
+			ui.voice_preview_status = if ui.voice_microphone_unavailable {
+				"voice-mic-test-unavailable"
+			} else if devices_ready {
+				"voice-mic-test-playing"
+			} else {
+				"voice-mic-test-waits-for-call"
+			};
+		}
 		let mut failure = media.failure.get().copied();
 		let report = match media.connected {
 			Some(_) if !devices_ready => {
@@ -593,6 +688,9 @@ impl Voice {
 		}
 		let report = failure.map_or(report, Report::Failed);
 		if media.reported != Some(report) {
+			if let Report::Failed(error) = report {
+				client_core::journal::note("voice", format!("call stopped: {error}"));
+			}
 			media.reported = Some(report);
 			reports.push(report);
 		}
@@ -613,6 +711,9 @@ impl Voice {
 					.filter(|user| *user != 0 && !(controls.muted && own == Some(*user)))
 					.map(Id),
 			);
+		}
+		if media.away.has_changed().unwrap_or(false) {
+			ui.stream_viewers.away = media.away.borrow_and_update().clone();
 		}
 		self.poll_remote_video(state, ui, ctx);
 		for report in reports {
@@ -679,21 +780,38 @@ impl Voice {
 		}
 	}
 	fn poll_mic_preview(&mut self, state: &State, ui: &mut ui::MessagingUi, ctx: &egui::Context) {
-		if state.demo
-			|| !ui.voice_available
+		let calling = state.voice.active.as_ref().map(|call| call.request);
+		if std::mem::replace(&mut self.mic_test_call, calling) != calling
 			|| !ui.voice_settings_open()
-			|| state.voice.active.is_some()
-			|| self.call.is_some()
+			|| ui.window_hidden
 		{
+			// Nobody may stay silent in a call because of a test they can no longer see.
 			ui.voice_preview_requested = false;
 			ui.voice_preview_status = "";
+		} else if ui.voice_preview_requested {
+			let refusal = if state.demo || state.voice.simulated {
+				Some("voice-mic-test-demo")
+			} else if !ui.voice_available {
+				Some(
+					"voice-voice-settings-content-install-a-voice-enabled-build-to-use-these-controls",
+				)
+			} else {
+				None
+			};
+			if let Some(reason) = refusal {
+				ui.voice_preview_requested = false;
+				ui.voice_preview_status = reason;
+			}
 		}
-		if !ui.voice_preview_requested {
-			if self.mic_preview.is_some() {
+		ui.voice_preview_level = None;
+		if !ui.voice_preview_requested || calling.is_some() {
+			if self.mic_preview.take().is_some() {
 				ui.voice_preview_status = "";
 			}
-			self.mic_preview = None;
-			ui.voice_preview_level = None;
+			// The call's own audio runs the test, in `poll_call`.
+			if ui.voice_preview_requested {
+				ui.voice_preview_status = "voice-mic-test-waits-for-call";
+			}
 			return;
 		}
 		if self.mic_preview.is_none() {
@@ -749,12 +867,10 @@ impl Voice {
 		preview.audio.set_ready(true);
 		let error = preview.failure.get().copied().or_else(|| {
 			if preview.audio.is_stopped() {
-				Some("Microphone test stopped; try again.")
+				Some("voice-mic-test-stopped")
 			} else if !preview.audio.is_ready() && preview.started.elapsed() >= DEVICE_OPEN_TIMEOUT
 			{
-				Some(
-					"Audio devices did not open; check device selection and microphone permission.",
-				)
+				Some("voice-mic-test-did-not-open")
 			} else {
 				None
 			}
@@ -768,11 +884,11 @@ impl Voice {
 		}
 		ui.voice_preview_level = Some(preview.audio.preview_level_db());
 		ui.voice_preview_status = if preview.audio.microphone_unavailable() {
-			"Microphone unavailable; check permission or choose another input. Retrying…"
+			"voice-mic-test-unavailable"
 		} else if preview.audio.is_ready() {
-			"Playing your microphone through the selected speakers."
+			"voice-mic-test-playing"
 		} else {
-			"Opening microphone and speakers…"
+			"voice-mic-test-opening"
 		};
 		ctx.request_repaint_after(Duration::from_millis(50));
 	}
@@ -1033,6 +1149,7 @@ impl Voice {
 		let failure = Arc::new(OnceLock::new());
 		let audio_failure = failure.clone();
 		let (speaking, speakers) = watch::channel([0; 64]);
+		let (away_send, away) = watch::channel(Vec::new());
 		let audio_send = send.clone();
 		let wake = ctx.clone();
 		let devices = Devices {
@@ -1066,6 +1183,7 @@ impl Voice {
 			deafened: false,
 			user_volumes: ui.voice_user_volumes(),
 			stream_volume: ui.voice_stream_volume(),
+			away: None,
 		});
 		let remote_video: Arc<std::sync::Mutex<RemotePictures>> =
 			Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1128,6 +1246,11 @@ impl Voice {
 							status_wake.request_repaint();
 							return Ok(());
 						}
+						Status::Away(users) => {
+							away_send.send_replace(users.into_iter().map(Id).collect());
+							status_wake.request_repaint();
+							return Ok(());
+						}
 						// Only a share of this device's own says who watches.
 						Status::Viewers(_) => return Ok(()),
 					};
@@ -1159,6 +1282,7 @@ impl Voice {
 			events,
 			failure,
 			speakers,
+			away,
 			task,
 			devices,
 			device_deadline: None,
@@ -1242,7 +1366,7 @@ pub fn debug_mic_preview_check() {
 	preferences.apply(&mut view);
 	assert_eq!(
 		view.voice_processing.effective().suppression,
-		model::voice_settings::NoiseSuppression::RnNoise
+		model::voice_settings::NoiseSuppression::DeepFilter
 	);
 	view.voice_processing.custom.sensitivity_db = Some(-63);
 	preferences.observe(&view);
@@ -1350,6 +1474,65 @@ pub fn debug_call_cues_check() {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn the_microphone_test_ends_with_a_call_and_says_why_it_cannot_run() {
+		let ctx = egui::Context::default();
+		let mut state = State::default();
+		let mut view = ui::MessagingUi::default();
+		view.voice_available = true;
+		view.preview_settings("voice");
+		let mut voice = Voice::default();
+		let call = |request| voice::Call {
+			channel: Id(25),
+			guild: None,
+			connected_at: None,
+			channel_started_at: None,
+			server_muted: false,
+			server_deafened: false,
+			request,
+			phase: voice::Phase::Connected,
+			muted: true,
+			deafened: false,
+			participants: Vec::new(),
+			camera: false,
+			watching: None,
+		};
+		state.voice.active = Some(call(1));
+		voice.poll_mic_preview(&state, &mut view, &ctx);
+		// In a call the test runs on the call's own microphone and opens none itself.
+		view.voice_preview_requested = true;
+		for _ in 0..2 {
+			voice.poll_mic_preview(&state, &mut view, &ctx);
+			assert!(view.voice_preview_requested && voice.mic_preview.is_none());
+		}
+		assert!(state.voice.active.as_ref().is_some_and(|call| call.muted));
+		for after in [Some(call(2)), None] {
+			state.voice.active = after;
+			view.voice_preview_requested = true;
+			voice.poll_mic_preview(&state, &mut view, &ctx);
+			assert!(!view.voice_preview_requested && voice.mic_preview.is_none());
+		}
+		// Out of sight it ends too, so nobody stays silent by accident.
+		state.voice.active = Some(call(3));
+		voice.poll_mic_preview(&state, &mut view, &ctx);
+		view.voice_preview_requested = true;
+		view.window_hidden = true;
+		voice.poll_mic_preview(&state, &mut view, &ctx);
+		assert!(!view.voice_preview_requested);
+		view.window_hidden = false;
+		view.voice_preview_requested = true;
+		view.preview_settings("appearance");
+		voice.poll_mic_preview(&state, &mut view, &ctx);
+		assert!(!view.voice_preview_requested);
+		// Refused, the button says why instead of doing nothing.
+		view.preview_settings("voice");
+		state.demo = true;
+		view.voice_preview_requested = true;
+		voice.poll_mic_preview(&state, &mut view, &ctx);
+		assert!(!view.voice_preview_requested);
+		assert_eq!(view.voice_preview_status, "voice-mic-test-demo");
+	}
 
 	#[test]
 	fn call_cues_track_joins_and_departures_without_reconnect_noise() {

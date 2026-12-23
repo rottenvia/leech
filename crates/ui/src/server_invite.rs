@@ -215,7 +215,7 @@ impl InviteDialog {
 							egui::UiBuilder::new().max_rect(rect.shrink2(egui::vec2(8.0, 9.0))),
 							|ui| {
 								ui.horizontal(|ui| {
-									avatars.show(ui, user, 34.0, state.demo);
+									avatars.show_plain(ui, user, 34.0, state.demo);
 									ui.add_space(4.0);
 									// Right to left: the action keeps its natural width at the edge and
 									// the name takes what remains, so rows never overflow the list.

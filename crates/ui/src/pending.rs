@@ -121,7 +121,7 @@ pub fn show(
 					ui.scope(|ui| {
 						ui.set_opacity(0.55);
 						if let Some(user) = &state.user {
-							avatars.show(ui, user, 40.0, state.demo);
+							avatars.show_plain(ui, user, 40.0, state.demo);
 						} else {
 							ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
 						}

@@ -8,6 +8,7 @@ use model::Id;
 const MARK: &str = "\u{2063}lr1 ";
 /// What other clients show for the moment the message exists.
 const NOTE: &str = "-# Leech remote control · open Leech to answer ";
+const SHOW_NOTE: &str = "-# Leech · asks you to share your screen · open Leech to answer ";
 /// Bounds a signal's body; offers stay under 400 characters.
 const MAX_TOKEN: usize = 600;
 /// Signals and deletions waiting for the desktop; anything past this is dropped.
@@ -23,7 +24,17 @@ pub enum Kind {
 	Yes,
 	/// Declines, cancels or ends before a connection.
 	No,
+	/// The sender asks the recipient to share their screen with the call. Remote control has no
+	/// part in this one or the two below; a Leech that does not know them hides them.
+	Show,
+	/// They are choosing what to share.
+	ShowYes,
+	/// Declines or cancels a `Show`; the token [`UNANSWERED`] says nobody answered.
+	ShowNo,
 }
+
+/// The token of a `ShowNo` that ran out instead of being declined.
+pub const UNANSWERED: &str = "late";
 
 impl Kind {
 	fn word(self) -> &'static str {
@@ -32,6 +43,9 @@ impl Kind {
 			Self::Give => "give",
 			Self::Yes => "yes",
 			Self::No => "no",
+			Self::Show => "show",
+			Self::ShowYes => "showyes",
+			Self::ShowNo => "showno",
 		}
 	}
 }
@@ -46,8 +60,12 @@ pub struct Signal {
 
 impl Signal {
 	pub fn encode(&self) -> String {
+		let note = match self.kind {
+			Kind::Show | Kind::ShowYes | Kind::ShowNo => SHOW_NOTE,
+			_ => NOTE,
+		};
 		format!(
-			"@silent {NOTE}{MARK}{} {:x} {}",
+			"@silent {note}{MARK}{} {:x} {}",
 			self.kind.word(),
 			self.session,
 			self.token
@@ -62,6 +80,9 @@ impl Signal {
 			"give" => Kind::Give,
 			"yes" => Kind::Yes,
 			"no" => Kind::No,
+			"show" => Kind::Show,
+			"showyes" => Kind::ShowYes,
+			"showno" => Kind::ShowNo,
 			_ => return None,
 		};
 		let session = u64::from_str_radix(words.next()?, 16).ok()?;
@@ -94,6 +115,8 @@ pub struct Received {
 #[derive(Default)]
 pub struct Remote {
 	received: Vec<Received>,
+	/// The ones about sharing a screen, which something else handles.
+	shows: Vec<Received>,
 	/// Signals for users whose direct message is still being opened, and whether the open
 	/// was asked for.
 	outbox: Vec<(Id, Signal, bool)>,
@@ -122,10 +145,19 @@ impl State {
 			.unwrap_or_default()
 	}
 
+	/// Whether `user` is in this device's call, also while it reconnects.
+	pub fn in_call(&self, user: Id) -> bool {
+		self.voice.active.as_ref().is_some_and(|call| {
+			call.participants
+				.iter()
+				.any(|participant| participant.user == user)
+		})
+	}
+
 	/// Sends a signal to someone in the call through their direct message, opening it first
 	/// (without navigating) when there is none yet.
 	pub fn send_remote_signal(&mut self, user: Id, signal: Signal) -> Option<Command> {
-		if !self.remote_peers().contains(&user) {
+		if !self.in_call(user) {
 			return None;
 		}
 		match self.remote_dm(user) {
@@ -152,7 +184,7 @@ impl State {
 		for (user, signal, requested) in waiting {
 			if let Some(channel) = self.remote_dm(user) {
 				commands.push(self.remote_send(channel, &signal));
-			} else if !self.remote_peers().contains(&user) {
+			} else if !self.in_call(user) {
 				// They left the call.
 			} else if self.user_action_pending() {
 				self.remote.outbox.push((user, signal, requested));
@@ -172,6 +204,11 @@ impl State {
 			// Asked, finished, and still no direct message: the open failed.
 		}
 		(std::mem::take(&mut self.remote.received), commands)
+	}
+
+	/// Signals about sharing a screen received since the last call.
+	pub fn take_stream_asks(&mut self) -> Vec<Received> {
+		std::mem::take(&mut self.remote.shows)
 	}
 
 	fn remote_dm(&self, user: Id) -> Option<Id> {
@@ -218,14 +255,19 @@ impl State {
 					.is_some_and(|user| user.id == message.author.id);
 				if !own
 					&& self.remote_dm(message.author.id) == Some(message.channel)
-					&& self.remote_peers().contains(&message.author.id)
-					&& self.remote.received.len() < MAX_QUEUE
+					&& self.in_call(message.author.id)
 					&& let Some(signal) = Signal::decode(&message.content)
 				{
-					self.remote.received.push(Received {
-						from: message.author.id,
-						signal,
-					});
+					let queue = match signal.kind {
+						Kind::Show | Kind::ShowYes | Kind::ShowNo => &mut self.remote.shows,
+						_ => &mut self.remote.received,
+					};
+					if queue.len() < MAX_QUEUE {
+						queue.push(Received {
+							from: message.author.id,
+							signal,
+						});
+					}
 				}
 				true
 			}
@@ -274,6 +316,20 @@ mod tests {
 			token: String::new(),
 		};
 		assert_eq!(Signal::decode(&no.encode()), Some(no));
+		for (kind, token) in [
+			(Kind::Show, ""),
+			(Kind::ShowYes, ""),
+			(Kind::ShowNo, UNANSWERED),
+		] {
+			let show = Signal {
+				kind,
+				session: 9,
+				token: token.into(),
+			};
+			let text = show.encode();
+			assert!(is_signal(&text) && text.contains("share your screen"));
+			assert_eq!(Signal::decode(&text), Some(show));
+		}
 		for bad in [
 			"hello",
 			"\u{2063}lr1 take 1 x",

@@ -78,10 +78,24 @@ fn decode_limited<T: serde::de::DeserializeOwned>(
 	bytes: &[u8],
 	limit: usize,
 ) -> Result<T, DecodeError> {
+	let refuse = |cause: String| {
+		let kind = std::any::type_name::<T>().rsplit("::").next();
+		REFUSAL.set(Some(format!("{} {cause}", kind.unwrap_or_default())));
+		DecodeError
+	};
 	if bytes.len() > limit {
-		return Err(DecodeError);
+		return Err(refuse(format!("{} bytes, limit {limit}", bytes.len())));
 	}
-	serde_json::from_slice(bytes).map_err(|_| DecodeError)
+	serde_json::from_slice(bytes)
+		.map_err(|_| refuse(diagnostics::trace::<T>("", bytes).unwrap_or_default()))
+}
+thread_local! {
+	static REFUSAL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+/// The last payload this thread could not decode: the type, the schema path and the kind of
+/// error, never a received value. For the connection journal.
+pub fn take_refusal() -> Option<String> {
+	REFUSAL.take()
 }
 #[derive(Clone, Deserialize)]
 pub struct UserDto {

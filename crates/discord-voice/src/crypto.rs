@@ -2,13 +2,17 @@ use chacha20poly1305::{
 	KeyInit, XChaCha20Poly1305, XNonce,
 	aead::{Aead, Payload},
 };
-use davey::{DaveSession, ProposalsOperationType, SigningKeyPair};
+use davey::{DaveSession, ProposalsOperationType, SessionStatus, SigningKeyPair};
 use openmls::prelude::{
 	ContentType, MlsMessageBodyIn, MlsMessageIn, Proposal, ProposalOrRefType, Sender,
 	SenderExtensionIndex,
 	tls_codec::{DeserializeBytes, VLBytes},
 };
-use std::{num::NonZeroU16, sync::Arc};
+use std::{
+	num::NonZeroU16,
+	sync::Arc,
+	time::{Duration, Instant},
+};
 use zeroize::Zeroize;
 
 pub(crate) const MODE: &str = "aead_xchacha20_poly1305_rtpsize";
@@ -44,6 +48,8 @@ pub struct Rtp {
 	pub timestamp: u32,
 	pub marker: bool,
 	pub payload_type: u8,
+	/// Discord's unofficial extension 5, only after transport authentication.
+	pub transport_sequence: Option<u16>,
 	pub payload: Vec<u8>,
 }
 /// Feedback for our video SSRC, returned only after the whole compound packet validates.
@@ -121,8 +127,16 @@ impl Encryption {
 	/// Parse authenticated RFC 3550 reports, RFC 4585 PLI/NACK, and WebRTC REMB.
 	/// Invalid trailing packets discard all preceding feedback; NACKs are bounded to 128.
 	pub fn feedback(&self, packet: &[u8], video_ssrc: u32) -> Option<Feedback> {
-		if video_ssrc == 0
-			|| !(28..=MAX_PACKET).contains(&packet.len())
+		if video_ssrc == 0 {
+			return None;
+		}
+		Self::parse_feedback(&self.open_rtcp(packet)?, video_ssrc)
+	}
+
+	/// Authenticate a control datagram with the same protected header as `seal_rtcp`.
+	/// Callers still validate the complete compound RTCP framing before using its contents.
+	pub fn open_rtcp(&self, packet: &[u8]) -> Option<Vec<u8>> {
+		if !(28..=MAX_PACKET).contains(&packet.len())
 			|| packet[0] >> 6 != 2
 			|| !(192..=223).contains(&packet[1])
 		{
@@ -142,7 +156,10 @@ impl Encryption {
 		let mut compound = Vec::with_capacity(8 + body.len());
 		compound.extend_from_slice(&packet[..8]);
 		compound.extend_from_slice(&body);
-		let mut remaining = compound.as_slice();
+		Some(compound)
+	}
+
+	fn parse_feedback(mut remaining: &[u8], video_ssrc: u32) -> Option<Feedback> {
 		let mut feedback = Feedback::default();
 		while !remaining.is_empty() {
 			if remaining.len() < 4 || remaining[0] >> 6 != 2 || !(192..=223).contains(&remaining[1])
@@ -273,12 +290,16 @@ impl Encryption {
 				},
 			)
 			.ok()?;
+		let mut transport_sequence = None;
 		if extended {
 			let extension_len = usize::from(u16::from_be_bytes(
 				packet[csrc_end + 2..csrc_end + 4].try_into().ok()?,
 			)) * 4;
 			if extension_len > frame.len() {
 				return None;
+			}
+			if packet[csrc_end..csrc_end + 2] == [0xbe, 0xde] {
+				transport_sequence = Self::transport_sequence(&frame[..extension_len]);
 			}
 			frame.drain(..extension_len);
 		}
@@ -295,9 +316,45 @@ impl Encryption {
 			timestamp: u32::from_be_bytes(packet[4..8].try_into().ok()?),
 			marker: packet[1] & 0x80 != 0,
 			payload_type: packet[1] & 0x7f,
+			transport_sequence,
 			payload: frame,
 		})
 	}
+	/// Extension 5 of an RFC 8285 one-byte block. None from a block that overruns, repeats it
+	/// or gives it another size.
+	fn transport_sequence(mut bytes: &[u8]) -> Option<u16> {
+		let mut found = None;
+		while let Some((&header, rest)) = bytes.split_first() {
+			bytes = rest;
+			// A zero byte is padding; ID 0 with a length, or ID 15, ends the block.
+			match header >> 4 {
+				0 if header == 0 => continue,
+				0 | 15 => break,
+				_ => {}
+			}
+			let (value, rest) = bytes.split_at_checked(usize::from(header & 15) + 1)?;
+			bytes = rest;
+			if header >> 4 == 5 && found.replace(value).is_some() {
+				return None;
+			}
+		}
+		Some(u16::from_be_bytes(found?.try_into().ok()?))
+	}
+}
+
+/// Prepared transitions kept while their execute is awaited; the oldest makes room.
+const MAX_PREPARED: usize = 8;
+/// More refused commits or welcomes than this within the window means recovery is looping.
+const MAX_RESETS: usize = 3;
+const RESET_WINDOW: Duration = Duration::from_secs(60);
+
+/// A transition Discord prepared and has not executed yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Prepared {
+	id: u16,
+	/// A commit or welcome changed the group. Otherwise only protocol version 1 was agreed,
+	/// which never changes the keys.
+	group: bool,
 }
 
 pub(crate) struct Dave {
@@ -309,10 +366,9 @@ pub(crate) struct Dave {
 	announced: Vec<u64>,
 	pub waiting: bool,
 	channel: u64,
-	pub pending: Option<u16>,
-	pub pending_protocol: Option<u16>,
+	prepared: Vec<Prepared>,
 	pub ready: bool,
-	pub resets: u8,
+	resets: Vec<Instant>,
 	epochs: u16,
 	identity: Arc<Identity>,
 	pending_commit: Option<Vec<u8>>,
@@ -337,10 +393,9 @@ impl Dave {
 			announced: vec![own],
 			waiting: false,
 			channel,
-			pending: None,
-			pending_protocol: None,
+			prepared: Vec::new(),
 			ready: false,
-			resets: 0,
+			resets: Vec::new(),
 			epochs: 0,
 			identity,
 			pending_commit: None,
@@ -431,8 +486,7 @@ impl Dave {
 		if !self.alone() || self.session.epoch().is_none_or(|epoch| epoch.as_u64() != 0) {
 			return Err("Unexpected sole-member DAVE transition");
 		}
-		self.pending = None;
-		self.pending_protocol = None;
+		self.prepared.clear();
 		self.ready = false;
 		self.waiting = true;
 		Ok(())
@@ -451,18 +505,23 @@ impl Dave {
 		self.wait_for_peer()
 	}
 	pub fn reset(&mut self) -> Result<(), &'static str> {
-		self.resets += 1;
-		if self.resets > 3 {
+		self.reset_at(Instant::now())
+	}
+	/// Counted within a window: a long call may refuse a commit now and then.
+	fn reset_at(&mut self, now: Instant) -> Result<(), &'static str> {
+		self.resets
+			.retain(|at| now.duration_since(*at) < RESET_WINDOW);
+		if self.resets.len() == MAX_RESETS {
 			return Err("DAVE recovery limit reached; rejoin the call");
 		}
+		self.resets.push(now);
 		self.reinitialize()
 	}
 	pub fn reinitialize(&mut self) -> Result<(), &'static str> {
 		self.transition_budget()?;
 		self.ready = false;
 		self.waiting = false;
-		self.pending = None;
-		self.pending_protocol = None;
+		self.prepared.clear();
 		self.pending_commit = None;
 		self.session
 			.reinit(
@@ -524,10 +583,19 @@ impl Dave {
 				}
 			}
 		}
-		let result = self
+		let result = match self
 			.session
 			.process_proposals(operation, data, Some(&self.participants))
-			.map_err(|_| "DAVE proposal validation failed")?;
+		{
+			Ok(result) => result,
+			// After our own reset, proposals for the group the others still share keep coming.
+			// They cannot be used here; the welcome brings this device back in.
+			Err(_) if !self.established() => {
+				journal("proposals for another group ignored");
+				return Ok(None);
+			}
+			Err(_) => return Err("DAVE proposal validation failed"),
+		};
 		if let Some(group) = self.session.group()
 			&& (group.pending_proposals().count() > MAX_PARTICIPANTS * 2
 				|| group.pending_proposals().any(|p| {
@@ -556,9 +624,33 @@ impl Dave {
 			}
 		}
 	}
-	pub fn group_changed(&mut self, opcode: u8, payload: &[u8]) -> Result<u16, &'static str> {
+	/// Whether this device is in a group agreed with someone, not only its own local one.
+	fn established(&self) -> bool {
+		self.session.group().is_some()
+			&& self
+				.session
+				.epoch()
+				.is_some_and(|epoch| epoch.as_u64() != 0)
+	}
+	/// Applies a commit (opcode 29) or welcome (30). `None` for a commit that is not for this
+	/// device, which must neither be answered nor reset anything.
+	pub fn group_changed(
+		&mut self,
+		opcode: u8,
+		payload: &[u8],
+	) -> Result<Option<u16>, &'static str> {
 		if payload.len() < 3 || payload.len() > MAX_SIGNAL {
 			return Err("Truncated DAVE group transition");
+		}
+		// Before this device is in a group, only its own proposed commit concerns it. Any other
+		// is for the members already in; the welcome follows. Like libdave, ignore it: refusing
+		// it would discard the key package that welcome is made for.
+		if opcode == 29
+			&& !self.established()
+			&& self.pending_commit.as_deref() != Some(&payload[2..])
+		{
+			journal("commit before joining the group ignored");
+			return Ok(None);
 		}
 		// Davey keeps the previous epoch's decryption keys for ten seconds, so an
 		// established call keeps its media flowing through a member change.
@@ -568,14 +660,6 @@ impl Dave {
 		self.transition_budget()?;
 		let transition = u16::from_be_bytes([payload[0], payload[1]]);
 		if opcode == 29 {
-			if self
-				.session
-				.epoch()
-				.is_some_and(|epoch| epoch.as_u64() == 0)
-				&& self.pending_commit.as_deref() != Some(&payload[2..])
-			{
-				return Err("Initial DAVE commit differs from the locally proposed commit");
-			}
 			self.session
 				.process_commit(&payload[2..])
 				.map_err(|_| "DAVE commit validation failed")?;
@@ -587,13 +671,13 @@ impl Dave {
 		self.validate_group()?;
 		self.pending_commit = None;
 		self.prune();
-		self.pending = Some(transition);
+		self.prepare(transition, true);
 		if transition == 0 {
 			self.execute(transition)?;
 		} else {
 			self.ready = was_ready;
 		}
-		Ok(transition)
+		Ok(Some(transition))
 	}
 	/// Departed members stay authenticated only while the MLS group still contains them.
 	fn prune(&mut self) {
@@ -635,37 +719,76 @@ impl Dave {
 	}
 	/// A transition Discord has prepared but not yet executed.
 	pub fn transitioning(&self) -> bool {
-		self.pending.is_some() || self.pending_protocol.is_some()
+		!self.prepared.is_empty()
+	}
+	fn prepare(&mut self, id: u16, group: bool) {
+		if self.prepared.len() == MAX_PREPARED {
+			self.prepared.remove(0);
+		}
+		self.prepared.push(Prepared { id, group });
 	}
 	/// Unverified: Discord can prepare protocol version 1 before the MLS group exists.
 	/// Only version 1 is accepted, so a protocol transition never changes the media keys.
 	pub fn prepare_protocol(&mut self, id: u16) {
-		self.pending_protocol = Some(id);
+		self.prepare(id, false);
 	}
+	/// Protocol version 1 applies at once (transition 0) while no group exists yet: the group
+	/// that follows secures the call.
+	pub fn forget_protocol(&mut self) {
+		self.prepared.retain(|next| next.group);
+		self.ready = false;
+	}
+	/// Discord repeats executes, and sends them for transitions this device already refused or
+	/// replaced. Those change nothing here: only the newest group executed enables media.
 	pub fn execute(&mut self, id: u16) -> Result<(), &'static str> {
-		let is_protocol = self.pending_protocol == Some(id);
-		let is_mls = self.pending == Some(id);
-		if !is_protocol && !is_mls {
-			return Err("Unexpected DAVE encryption transition");
-		}
-		if is_protocol {
-			self.pending_protocol = None;
-		}
-		if !self.session.is_ready() {
-			return if is_protocol {
-				Ok(())
+		let Some(last) = self.prepared.iter().rposition(|next| next.id == id) else {
+			journal(if self.ready {
+				"execute for an unprepared transition ignored while secured"
 			} else {
-				Err("Unexpected DAVE encryption transition")
-			};
-		}
-		if !is_mls && self.pending.is_some() {
+				"execute for an unprepared transition ignored before securing"
+			});
+			return Ok(());
+		};
+		// Executes come in order, so whatever was prepared before this one is superseded. A
+		// protocol transition says nothing about the group's, which keep waiting for theirs.
+		let group = self.prepared[..=last]
+			.iter()
+			.any(|next| next.id == id && next.group);
+		let mut index = 0;
+		self.prepared.retain(|next| {
+			index += 1;
+			index > last + 1 || (next.group && !group)
+		});
+		if !self.session.is_ready() || self.prepared.iter().any(|next| next.group) {
 			return Ok(());
 		}
 		self.validate_group()?;
-		self.pending = None;
 		self.ready = true;
 		Ok(())
 	}
+	/// Where a negotiation stands, in numbers, for the connection journal.
+	pub fn progress(&self) -> String {
+		format!(
+			"{} others announced, group {}, epoch {}, {} transitions prepared, {} recent resets",
+			self.announced.len().saturating_sub(1),
+			match self.session.status() {
+				SessionStatus::INACTIVE => "missing",
+				SessionStatus::PENDING => "waiting for proposals",
+				SessionStatus::AWAITING_RESPONSE => "commit sent",
+				SessionStatus::ACTIVE => "joined",
+			},
+			self.session
+				.epoch()
+				.map_or_else(|| "none".to_owned(), |epoch| epoch.as_u64().to_string()),
+			self.prepared.len(),
+			self.resets.len(),
+		)
+	}
+}
+
+/// Fixed labels only; see `client_core::journal`.
+fn journal(label: &'static str) {
+	client_core::journal::note("voice", format!("call encryption: {label}"));
 }
 
 impl Drop for Dave {
@@ -677,6 +800,20 @@ impl Drop for Dave {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	#[test]
+	fn the_transport_sequence_comes_only_from_a_sound_extension_block() {
+		let read = Encryption::transport_sequence;
+		assert_eq!(read(&[0x51, 0x12, 0x34, 0]), Some(0x1234));
+		// Beside other elements and padding.
+		assert_eq!(read(&[0x90, 4, 0, 0, 0x51, 0, 7, 0]), Some(7));
+		assert_eq!(read(&[0x90, 4, 0, 0]), None);
+		// The wrong size, cut off, twice, or after the end.
+		assert_eq!(read(&[0x50, 1, 0, 0]), None);
+		assert_eq!(read(&[0x51, 1]), None);
+		assert_eq!(read(&[0x51, 0, 1, 0x51, 0, 2, 0, 0]), None);
+		assert_eq!(read(&[0xf0, 1, 0x51, 0, 1, 0]), None);
+		assert_eq!(read(&[]), None);
+	}
 	use openmls::prelude::{OpenMlsProvider, ProtocolVersion};
 	#[test]
 	fn proposals_before_local_group_are_ignored_without_weakening_later_validation() {
@@ -923,7 +1060,8 @@ mod tests {
 		assert!(crypto.seal(&header, b"x").is_err());
 		let mut dave = Dave::new(1, Some(2), 3).unwrap();
 		assert!(!dave.ready);
-		assert!(dave.execute(0).is_err());
+		dave.execute(0).unwrap();
+		assert!(!dave.ready, "an unprepared execute enables nothing");
 		let package = dave.key_package().unwrap();
 		assert_eq!(&package[..5], &[26, 0, 1, 0, 2]);
 		let package =
@@ -934,6 +1072,20 @@ mod tests {
 			.unwrap();
 		assert!(dave.group_changed(30, &[0, 0, 0]).is_err());
 		assert!(!dave.ready);
+	}
+	#[test]
+	fn recovery_is_limited_within_a_minute_not_over_a_whole_call() {
+		let mut dave = Dave::new(1, Some(2), 3).unwrap();
+		let start = Instant::now();
+		// One refused commit every half minute never ends the call.
+		for at in 0..20 {
+			dave.reset_at(start + Duration::from_secs(at * 30)).unwrap();
+		}
+		let later = start + Duration::from_secs(3600);
+		for _ in 0..MAX_RESETS {
+			dave.reset_at(later).unwrap();
+		}
+		assert!(dave.reset_at(later + Duration::from_secs(1)).is_err());
 	}
 	#[test]
 	fn sole_member_departure_waiting_and_group_membership() {

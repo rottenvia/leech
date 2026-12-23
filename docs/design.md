@@ -76,7 +76,7 @@ Icon buttons come from `crates/ui/src/icons.rs`: bare (plate on hover) and accen
 while enabled, the composer's send). Their
 hover and pressed plates are veils of the text colour with an 8px radius. Toggles keep a faint
 plate while on. A toggle whose state must read at a glance (noise suppression in the voice
-panel) shows its state in the glyph: a plain glyph while on, the same glyph slashed while off. It opens a popover with the switch, the filter (RNNoise or WebRTC and its strength), the
+panel) shows its state in the glyph: a plain glyph while on, the same glyph slashed while off. It opens a popover with the switch, the filter (DeepFilterNet, RNNoise or WebRTC) and its strength, the
 live microphone level and a link into the voice settings; disconnect beside it is quiet at
 rest and turns red under the pointer. Account labels (APP, BOT) are tinted accent chips, not solid blocks. The title
 bar's status chips (OFFLINE PREVIEW, the DEV and NIGHTLY build chips) share that treatment at

@@ -1,11 +1,13 @@
 //! Discord DM and guild voice media. No bot manager, relay, recording, or key persistence.
 mod activity;
+mod attention;
 pub mod audio;
 pub mod camera;
 mod capture;
 mod crypto;
 mod diagnostics;
 mod jitter;
+mod limiter;
 mod mixer;
 pub mod remote;
 pub mod screen;
@@ -13,11 +15,13 @@ pub mod stream_log;
 mod stream_playout;
 mod timer;
 mod transport;
+mod transport_feedback;
 mod video;
 // Linux has no shared hardware encoder, but the camera's GStreamer encoder still takes the
 // same configuration, so the facade is compiled on every supported platform.
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 mod video_encode;
+mod video_feedback;
 mod video_receive;
 mod video_sps;
 pub use crypto::Identity;
@@ -38,6 +42,9 @@ pub struct Controls {
 	pub user_volumes: [(u64, u16); 64],
 	/// Watched stream playback percentage, independently muted with zero.
 	pub stream_volume: u16,
+	/// A stream is watched, and whether its picture is out of sight here. The streamer's Leech
+	/// hears of it inside the call's audio; `None` says nothing.
+	pub away: Option<bool>,
 }
 impl Default for Controls {
 	fn default() -> Self {
@@ -48,6 +55,7 @@ impl Default for Controls {
 			deafened: false,
 			user_volumes: [(0, 100); 64],
 			stream_volume: 100,
+			away: None,
 		}
 	}
 }
@@ -66,6 +74,8 @@ pub enum Status {
 	Speaking(Box<[u64; 64]>),
 	/// This device's own share: who is connected to it, at most 64.
 	Viewers(Vec<u64>),
+	/// Who said that the stream they watch is out of their sight, all of them on each change.
+	Away(Vec<u64>),
 }
 
 #[cfg(test)]

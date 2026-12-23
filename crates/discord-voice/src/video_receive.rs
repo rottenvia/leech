@@ -525,6 +525,10 @@ pub(crate) struct Receivers {
 	rtx: Vec<(u32, u32)>,
 	/// Users whose decoder lost a reference picture; only a keyframe restarts their video.
 	awaiting_keyframe: Vec<u64>,
+	/// Users asked for a keyframe only because their video stalled. Nothing was lost, so their
+	/// predictions keep decoding: dropping them would throw away every picture after the
+	/// keyframe that should end the stall, and so keep it going.
+	refresh: Vec<u64>,
 	/// Depacketizer outcomes since the last `take_stats`, for diagnostics.
 	stats: ReceiveStats,
 }
@@ -572,6 +576,7 @@ impl Receivers {
 			.retain(|(_, media)| self.sources.iter().any(|(ssrc, _, _)| ssrc == media));
 		if !self.sources.iter().any(|(_, owner, _)| *owner == user) {
 			self.awaiting_keyframe.retain(|u| *u != user);
+			self.refresh.retain(|u| *u != user);
 		}
 	}
 	pub fn announce_rtx(&mut self, media: u32, rtx: u32) -> Result<(), &'static str> {
@@ -621,12 +626,23 @@ impl Receivers {
 	}
 	/// One video SSRC per user still waiting for a keyframe, for Picture Loss Indications.
 	pub fn keyframe_requests(&self) -> impl Iterator<Item = u32> + '_ {
-		self.awaiting_keyframe.iter().filter_map(|user| {
-			self.sources
-				.iter()
-				.find(|(_, u, _)| u == user)
-				.map(|(ssrc, _, _)| *ssrc)
-		})
+		let refresh = self
+			.refresh
+			.iter()
+			.filter(|user| !self.awaiting_keyframe.contains(user));
+		self.awaiting_keyframe
+			.iter()
+			.chain(refresh)
+			.filter_map(|user| {
+				self.sources
+					.iter()
+					.find(|(_, u, _)| u == user)
+					.map(|(ssrc, _, _)| *ssrc)
+			})
+	}
+	/// Whether this video source was announced.
+	pub fn has_source(&self, ssrc: u32) -> bool {
+		self.sources.iter().any(|(known, _, _)| *known == ssrc)
 	}
 	/// Whether any sender still owes this receiver a keyframe.
 	pub fn awaiting(&self) -> bool {
@@ -637,10 +653,13 @@ impl Receivers {
 		!self.sources.is_empty()
 	}
 	/// Ask every announced sender for a keyframe. Used when video stops without the
-	/// depacketizer seeing loss, which no per-picture signal would ever reveal.
-	pub fn require_all_keyframes(&mut self) {
-		for index in 0..self.sources.len() {
-			self.require_keyframe(self.sources[index].1);
+	/// depacketizer seeing loss, which no per-picture signal would ever reveal. Pictures that
+	/// come without one still decode: no reference was lost.
+	pub fn request_all_keyframes(&mut self) {
+		for (_, user, _) in &self.sources {
+			if !self.refresh.contains(user) {
+				self.refresh.push(*user);
+			}
 		}
 	}
 	/// Drains the depacketizer counters.
@@ -652,6 +671,7 @@ impl Receivers {
 	pub fn accept(&mut self, user: u64, keyframe: bool) -> bool {
 		if keyframe {
 			self.awaiting_keyframe.retain(|u| *u != user);
+			self.refresh.retain(|u| *u != user);
 			return true;
 		}
 		!self.awaiting_keyframe.contains(&user)
@@ -726,6 +746,8 @@ pub(crate) fn spawn_decoder(sink: VideoSink) -> Result<(DecoderQueue, Lost), &'s
 	let worker = std::thread::Builder::new()
 		.name("remote-video".into())
 		.spawn(move || {
+			// A game on the watching PC must not hold the picture up.
+			let _resolution = super::timer::Resolution::acquire();
 			decode_loop(receive, sink, report, thread_counters, true);
 			// Signal only after every decoder and native runtime has been released.
 			#[cfg(test)]

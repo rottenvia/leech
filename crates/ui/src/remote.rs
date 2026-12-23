@@ -15,8 +15,11 @@
 //! then scaled to the other mouse's, so a game there turns as far as it does for its owner.
 //!
 //! The answer says that the controller gets this PC's mouse and keyboard in every app; accepting
-//! acknowledges it. Programs running as administrator are included unless "Admin apps too" is
-//! turned off there: Windows keeps Leech itself out of them, so a helper replays the input.
+//! acknowledges it. Programs running as administrator are included: Windows keeps Leech itself
+//! out of them, so a helper replays the input.
+//!
+//! Both pointers are drawn here and not filmed there: this one is the window's own, in the shape
+//! the other PC's cursor has under it, and theirs comes as a place and a picture.
 //!
 //! The interface only draws; the desktop signals, connects, captures, injects and fills in
 //! [`Phase`] as the session moves on.
@@ -28,12 +31,12 @@ use std::{ops::RangeInclusive, sync::LazyLock, time::Instant};
 pub const NOTICE_SECS: f64 = 15.0;
 /// It slides in and out this fast.
 const NOTICE_ENTERS: f64 = 0.36;
-const NOTICE_LEAVES: f64 = 0.22;
+pub(crate) const NOTICE_LEAVES: f64 = 0.22;
 /// Its card, how far that stays from the edges of the screen, and the room around it for its
 /// shadow.
-const NOTICE_SIZE: egui::Vec2 = egui::vec2(356.0, 92.0);
-const NOTICE_EDGE: f32 = 16.0;
-const NOTICE_GAP: f32 = 24.0;
+pub(crate) const NOTICE_SIZE: egui::Vec2 = egui::vec2(356.0, 92.0);
+pub(crate) const NOTICE_EDGE: f32 = 16.0;
+pub(crate) const NOTICE_GAP: f32 = 24.0;
 /// How long the one who asked waits for an answer, the setup included.
 pub const ANSWER_SECS: f64 = 60.0;
 /// Control opens without the other screen's first picture after this long.
@@ -199,6 +202,13 @@ pub enum MouseInput {
 	},
 }
 
+/// The other PC's own pointer.
+pub struct Pointer {
+	pub texture: egui::TextureHandle,
+	/// The pixel it points with.
+	pub hot: egui::Vec2,
+}
+
 /// The controller's side of a running session; the desktop fills the picture and state.
 pub struct Viewing {
 	pub peer: Id,
@@ -221,6 +231,13 @@ pub struct Viewing {
 	pub relative: bool,
 	/// Its pointer still shows then, held in place.
 	pub pointer_shown: bool,
+	/// Where the pointer of the one there is, as fractions of the other screen, while it shows.
+	pub their_pointer: Option<(f32, f32)>,
+	pub their_shape: Option<Pointer>,
+	/// When it last moved, for the name beside it.
+	their_moved: (Option<(f32, f32)>, f64),
+	/// What the cursor there looks like under this one.
+	pub look: egui::CursorIcon,
 	/// `relative` for a while already: Windows also hides a pointer for a moment while typing.
 	pub settled: bool,
 	/// A button is held down there, read by the desktop itself ([`Self::direct`]).
@@ -282,6 +299,10 @@ impl Viewing {
 			audio: false,
 			relative: false,
 			pointer_shown: false,
+			their_pointer: None,
+			their_shape: None,
+			their_moved: (None, f64::NEG_INFINITY),
+			look: egui::CursorIcon::Default,
 			settled: false,
 			dragging: false,
 			rtt_ms: 0,
@@ -372,16 +393,16 @@ pub enum Phase {
 }
 
 /// The notification of a request, which stays after the request while it slides away.
-struct Notice {
-	peer: Id,
-	name: String,
-	give: bool,
+pub(crate) struct Notice {
+	pub(crate) peer: Id,
+	pub(crate) name: String,
+	pub(crate) give: bool,
 	/// When the request came in, for the countdown.
-	since: f64,
+	pub(crate) since: f64,
 	/// When it first showed: it slides in from there.
-	shown: Option<f64>,
+	pub(crate) shown: Option<f64>,
 	/// When the request was answered or gave up.
-	gone: Option<f64>,
+	pub(crate) gone: Option<f64>,
 }
 
 /// The call bar button's popover.
@@ -401,10 +422,6 @@ pub enum Menu {
 pub struct Remote {
 	pub phase: Phase,
 	pub requests: Vec<Request>,
-	/// The controller may use apps that run as administrator on this PC. Acknowledged when
-	/// accepting a request; the desktop runs the helper for them while this is set, and
-	/// clears it when the helper cannot run.
-	pub admin_apps: bool,
 	pub keys: Keys,
 	/// The keys changed and should be saved.
 	pub keys_changed: bool,
@@ -543,7 +560,6 @@ impl Remote {
 
 	fn end(&mut self, request: Request) {
 		self.requests.push(request);
-		self.admin_apps = false;
 		self.phase = Phase::Idle;
 		self.dialog = false;
 		self.menu = Menu::None;
@@ -757,7 +773,7 @@ impl crate::MessagingUi {
 			.size()
 			.x;
 		ui.set_width((text + 72.0).clamp(272.0, 380.0));
-		if access_row(ui, &detail).clicked() {
+		if access_row(ui, "Access", &detail, paint_remote_glyph).clicked() {
 			match peers {
 				[peer] => self.remote.ask(*peer, peer_name(state, *peer)),
 				_ => self.remote.menu = Menu::Who,
@@ -944,9 +960,6 @@ impl crate::MessagingUi {
 			}
 		}
 		design::menu_check(ui, "Share PC audio", &mut grant.audio);
-		design::menu_check(ui, "Admin apps", &mut remote.admin_apps).on_hover_text(
-			"Apps and games that run as administrator. Windows may ask you to confirm.",
-		);
 		let name = name.clone();
 		let grant = *grant;
 		if locked {
@@ -1267,7 +1280,7 @@ impl crate::MessagingUi {
 								user,
 								state.demo,
 								&name,
-								(!give).then_some(&mut remote.admin_apps),
+								give,
 								(now - since) / ANSWER_SECS,
 							);
 						});
@@ -1435,6 +1448,11 @@ impl crate::MessagingUi {
 		let corner = self.monitors.primary.max - egui::vec2(0.0, 48.0 + NOTICE_EDGE - NOTICE_GAP);
 		let user = state_user(state, notice.peer).cloned();
 		let mut clicked = None;
+		let title = if notice.give {
+			"offers you control of their PC"
+		} else {
+			"wants to control your PC"
+		};
 		overlay::window(
 			ctx,
 			overlay::REQUEST,
@@ -1446,6 +1464,7 @@ impl crate::MessagingUi {
 					user.as_ref(),
 					state.demo,
 					notice,
+					[title, "Click to answer in Leech"],
 					now,
 				);
 			},
@@ -1641,12 +1660,12 @@ pub(crate) fn scan_code(key: egui::Key) -> Option<(u16, bool)> {
 	Some((code, false))
 }
 
-fn state_user(state: &client_core::State, user: Id) -> Option<&model::User> {
+pub(crate) fn state_user(state: &client_core::State, user: Id) -> Option<&model::User> {
 	let channel = state.voice.active.as_ref()?.channel;
 	crate::voice::participant_user(state, channel, user)
 }
 
-fn peer_name(state: &client_core::State, user: Id) -> String {
+pub(crate) fn peer_name(state: &client_core::State, user: Id) -> String {
 	state_user(state, user).map_or_else(|| "Someone".to_owned(), |user| user.name.clone())
 }
 
@@ -1663,8 +1682,14 @@ fn row_hover(ui: &egui::Ui, response: &egui::Response, rect: egui::Rect) -> f32 
 	hover
 }
 
-/// The Access choice: the glyph on an accent plate, the title and what it does.
-fn access_row(ui: &mut egui::Ui, detail: &str) -> egui::Response {
+/// The Access choice, or another of its kind: the glyph on an accent plate, the title and what
+/// it does.
+pub(crate) fn access_row(
+	ui: &mut egui::Ui,
+	title: &str,
+	detail: &str,
+	paint: impl FnOnce(&egui::Painter, egui::Rect, egui::Color32),
+) -> egui::Response {
 	let colors = design::palette(ui);
 	let (rect, response) =
 		ui.allocate_exact_size(egui::vec2(ui.available_width(), 56.0), egui::Sense::click());
@@ -1675,12 +1700,12 @@ fn access_row(ui: &mut egui::Ui, detail: &str) -> egui::Response {
 	);
 	ui.painter()
 		.rect_filled(plate, 9, colors.accent.gamma_multiply(0.16 + 0.08 * hover));
-	paint_remote_glyph(ui.painter(), plate.shrink(8.0), colors.accent);
+	paint(ui.painter(), plate.shrink(8.0), colors.accent);
 	let left = plate.right() + 12.0;
 	ui.painter().text(
 		egui::pos2(left, rect.center().y - 9.0),
 		egui::Align2::LEFT_CENTER,
-		"Access",
+		title,
 		egui::FontId::new(14.5, design::semibold_family(ui.ctx())),
 		colors.text_strong,
 	);
@@ -1697,12 +1722,12 @@ fn access_row(ui: &mut egui::Ui, detail: &str) -> egui::Response {
 		galley,
 		colors.muted,
 	);
-	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Access"));
+	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), title));
 	response
 }
 
 /// One person to ask: avatar and name.
-fn person_row(
+pub(crate) fn person_row(
 	ui: &mut egui::Ui,
 	avatars: &mut crate::avatars::Avatars,
 	user: Option<&model::User>,
@@ -1770,7 +1795,12 @@ fn status_header(ui: &mut egui::Ui, title: &str, detail: &str, dot: egui::Color3
 }
 
 /// A small section title over menu rows, with an optional note at its right.
-fn menu_heading(ui: &mut egui::Ui, title: &str, note: Option<&str>, colors: &design::Palette) {
+pub(crate) fn menu_heading(
+	ui: &mut egui::Ui,
+	title: &str,
+	note: Option<&str>,
+	colors: &design::Palette,
+) {
 	ui.add_space(4.0);
 	let (rect, _) =
 		ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::hover());
@@ -1992,17 +2022,19 @@ const WAITING_WORDS: [&str; 6] = [
 
 /// How far an Access request got.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Wait {
+pub(crate) enum Wait {
 	/// The notification is out.
 	Asking,
 	/// They said yes; the two PCs are finding each other.
 	Connecting,
 	/// Connected; they choose what you can do and their pause key.
 	SettingUp,
+	/// Asked for a stream: they said yes and choose what to share.
+	Choosing,
 }
 
 /// Two screens and a signal travelling between them while the other side answers.
-fn waiting_scene(ui: &mut egui::Ui, name: &str, elapsed: f64, wait: Wait) {
+pub(crate) fn waiting_scene(ui: &mut egui::Ui, name: &str, elapsed: f64, wait: Wait) {
 	let colors = design::palette(ui);
 	let (rect, _) = ui.allocate_exact_size(
 		egui::vec2(ui.available_width(), 158.0),
@@ -2075,7 +2107,7 @@ fn waiting_scene(ui: &mut egui::Ui, name: &str, elapsed: f64, wait: Wait) {
 	let word = match wait {
 		Wait::Asking => WAITING_WORDS[((elapsed / 3.2) as usize).min(WAITING_WORDS.len() - 1)],
 		Wait::Connecting => "Connecting",
-		Wait::SettingUp => "Almost there",
+		Wait::SettingUp | Wait::Choosing => "Almost there",
 	};
 	let text = format!("{word}…");
 	let font = egui::FontId::new(14.0, design::medium_family(ui.ctx()));
@@ -2098,6 +2130,7 @@ fn waiting_scene(ui: &mut egui::Ui, name: &str, elapsed: f64, wait: Wait) {
 		Wait::Asking => format!("{name} has to accept · {}s", elapsed as u32),
 		Wait::Connecting => format!("{name} said yes"),
 		Wait::SettingUp => format!("{name} is choosing what you can do"),
+		Wait::Choosing => format!("{name} is choosing what to share"),
 	};
 	ui.painter().text(
 		egui::pos2(rect.center().x, rect.top() + 138.0),
@@ -2134,15 +2167,14 @@ pub(crate) fn avatar(
 }
 
 /// The answer in Leech, in the notification's style: who, what they want, a draining bar.
-/// Who asks and what accepting means. `admin_apps` is the choice that goes with a request;
-/// `None` is an offer of their PC, from an older Leech.
+/// Who asks and what accepting means. `give` is an offer of their PC, from an older Leech.
 fn answer_card(
 	ui: &mut egui::Ui,
 	avatars: &mut crate::avatars::Avatars,
 	user: Option<&model::User>,
 	demo: bool,
 	name: &str,
-	admin_apps: Option<&mut bool>,
+	give: bool,
 	spent: f64,
 ) {
 	let colors = design::palette(ui);
@@ -2153,7 +2185,7 @@ fn answer_card(
 			ui.add_space(4.0);
 			ui.label(design::semibold(
 				ui,
-				if admin_apps.is_none() {
+				if give {
 					format!("{name} offers you control of their PC")
 				} else {
 					format!("{name} wants to control your PC")
@@ -2161,7 +2193,7 @@ fn answer_card(
 				16.0,
 			));
 			ui.label(
-				egui::RichText::new(if admin_apps.is_none() {
+				egui::RichText::new(if give {
 					"You will see their screen fullscreen and steer it. Alt+Tab takes you to your own PC, holding Escape to Leech."
 				} else {
 					"Next you choose keyboard, mouse or both, and a key that pauses them at once."
@@ -2172,22 +2204,13 @@ fn answer_card(
 		});
 	});
 	ui.add_space(10.0);
-	if let Some(admin_apps) = admin_apps {
+	if !give {
 		design::notice(
 			ui,
 			design::Level::Warning,
 			&format!(
-				"If you accept, {name} can move your mouse and type in every app on this PC, as if they sat at it. Accept only someone you trust."
+				"If you accept, {name} can use your mouse and keyboard in every app on this PC, including ones that run as administrator, as if they sat at it. Accept only someone you trust. Windows may ask you to confirm."
 			),
-		);
-		ui.add_space(4.0);
-		design::switch(
-			ui,
-			"Admin apps too",
-			Some(
-				"Apps and games that run as administrator, where they can change Windows itself. Windows may ask you to confirm.",
-			),
-			admin_apps,
 		);
 		ui.add_space(4.0);
 	}
@@ -2206,14 +2229,16 @@ fn drain_bar(ui: &mut egui::Ui, left: f32, color: egui::Color32) {
 	);
 }
 
-/// The notification's surface. Returns `Some(true)` when clicked, `Some(false)` when
-/// dismissed with its ×.
-fn notification_card(
+/// The notification's surface: `words` are what they want, after their name, and what a click
+/// does. Returns
+/// `Some(true)` when clicked, `Some(false)` when dismissed with its ×.
+pub(crate) fn notification_card(
 	ui: &mut egui::Ui,
 	avatars: &mut crate::avatars::Avatars,
 	user: Option<&model::User>,
 	demo: bool,
 	notice: &mut Notice,
+	words: [&str; 2],
 	now: f64,
 ) -> Option<bool> {
 	let colors = design::palette(ui);
@@ -2234,7 +2259,7 @@ fn notification_card(
 	ui.set_opacity(enter * (1.0 - leave));
 	let surface = ui.interact(
 		rect,
-		egui::Id::unique("remote-notification-card"),
+		egui::Id::unique(("remote-notification-card", words[1])),
 		egui::Sense::click(),
 	);
 	let hover = design::hover_motion(ui, &surface);
@@ -2267,27 +2292,33 @@ fn notification_card(
 	let text_left = avatar_rect.right() + 14.0;
 	let ring_center = egui::pos2(rect.right() - 40.0, rect.center().y + 4.0);
 	let wrap = ring_center.x - 30.0 - text_left;
-	let title = ui.painter().layout(
-		if notice.give {
-			format!("{name} offers you control of their PC")
-		} else {
-			format!("{name} wants to control your PC")
-		},
-		egui::FontId::new(14.0, design::semibold_family(ui.ctx())),
-		colors.text_strong,
-		wrap,
-	);
-	let title_height = title.size().y;
-	ui.painter().galley(
-		egui::pos2(text_left, rect.top() + 22.0),
-		title,
-		colors.text_strong,
-	);
-	ui.painter().text(
-		egui::pos2(text_left, rect.top() + 28.0 + title_height),
-		egui::Align2::LEFT_TOP,
-		"Click to answer in Leech",
+	let title = |name: &str| {
+		ui.painter().layout(
+			format!("{name} {}", words[0]),
+			egui::FontId::new(14.0, design::semibold_family(ui.ctx())),
+			colors.text_strong,
+			wrap,
+		)
+	};
+	// Two rows fit. A longer name gives way, not what its owner wants.
+	let mut short = name.to_owned();
+	let mut heading = title(name);
+	while heading.rows.len() > 2 && short.pop().is_some() {
+		heading = title(&format!("{}…", short.trim_end()));
+	}
+	let hint = ui.painter().layout_no_wrap(
+		words[1].to_owned(),
 		egui::FontId::proportional(12.0),
+		egui::Color32::PLACEHOLDER,
+	);
+	let gap = 6.0;
+	let top = rect.center().y - (heading.size().y + gap + hint.size().y) * 0.5;
+	let below = top + heading.size().y + gap;
+	ui.painter()
+		.galley(egui::pos2(text_left, top), heading, colors.text_strong);
+	ui.painter().galley(
+		egui::pos2(text_left, below),
+		hint,
 		colors.muted.lerp_to_gamma(colors.accent_text, hover),
 	);
 	// The countdown: a draining ring around the seconds left.
@@ -2328,7 +2359,7 @@ fn notification_card(
 	);
 	let close = ui.interact(
 		close_rect,
-		egui::Id::unique("remote-notification-close"),
+		egui::Id::unique(("remote-notification-close", words[1])),
 		egui::Sense::click(),
 	);
 	let close_hover = design::hover_motion(ui, &close);
@@ -2744,7 +2775,75 @@ pub(crate) fn paint_screen(
 				.with_texture(texture.id, uv),
 		);
 	}
+	paint_their_pointer(ui, viewing, content);
 	content
+}
+
+/// Their own pointer over the screen, as big as it is there and never too small to find.
+fn paint_their_pointer(ui: &egui::Ui, viewing: &Viewing, content: egui::Rect) {
+	let (Some((x, y)), Some(pointer)) = (viewing.their_pointer, &viewing.their_shape) else {
+		return;
+	};
+	let size = pointer.texture.size_vec2();
+	let scale = (content.width() / viewing.screen[0].max(1) as f32).max(20.0 / size.y);
+	let tip = content.min + egui::vec2(x, y) * content.size();
+	ui.painter().with_clip_rect(content).image(
+		pointer.texture.id(),
+		egui::Rect::from_min_size(tip - pointer.hot * scale, size * scale),
+		egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+		egui::Color32::WHITE,
+	);
+}
+
+/// Whose pointer that is, beside it while it moves and for a moment after.
+fn paint_their_name(ui: &egui::Ui, viewing: &mut Viewing, content: egui::Rect, now: f64) {
+	if viewing.their_moved.0 != viewing.their_pointer {
+		// Where it first shows is no motion.
+		let moved = viewing.their_moved.0.is_some() && viewing.their_pointer.is_some();
+		let since = if moved { now } else { viewing.their_moved.1 };
+		viewing.their_moved = (viewing.their_pointer, since);
+	}
+	let rested = (now - viewing.their_moved.1) as f32;
+	let (Some((x, y)), true) = (viewing.their_pointer, rested < 1.8) else {
+		return;
+	};
+	let fade = 1.0 - ((rested - 1.4) / 0.4).clamp(0.0, 1.0);
+	let mut job = egui::text::LayoutJob::simple_singleline(
+		viewing.name.clone(),
+		egui::FontId::new(11.5, design::medium_family(ui.ctx())),
+		egui::Color32::WHITE.gamma_multiply(fade),
+	);
+	job.wrap.max_rows = 1;
+	job.wrap.max_width = 140.0;
+	let name = ui.painter().layout_job(job);
+	let tip = content.min + egui::vec2(x, y) * content.size();
+	let size = name.size() + egui::vec2(14.0, 6.0);
+	// Inside the screen, on the pointer's other side near its edges.
+	let beside = |at: f32, away: f32, length: f32, end: f32| {
+		if at + away + length <= end {
+			at + away
+		} else {
+			at - 6.0 - length
+		}
+	};
+	let pill = egui::Rect::from_min_size(
+		egui::pos2(
+			beside(tip.x, 13.0, size.x, content.right()),
+			beside(tip.y, 18.0, size.y, content.bottom()),
+		),
+		size,
+	);
+	ui.painter().rect_filled(
+		pill,
+		size.y * 0.5,
+		egui::Color32::from_black_alpha((190.0 * fade) as u8),
+	);
+	ui.painter().galley(
+		pill.center() - name.size() * 0.5,
+		name,
+		egui::Color32::WHITE,
+	);
+	ui.ctx().request_repaint();
 }
 
 /// Why the other screen cannot be steered yet, as a title and a detail, with a spinner while
@@ -2885,6 +2984,10 @@ fn controlled_screen(
 	let dragging = viewing.dragging || !viewing.held.is_empty();
 	let lock = mouse && (viewing.settled || viewing.relative && dragging);
 	let hide = lock && !viewing.pointer_shown;
+	if mouse && !lock {
+		ui.ctx().set_cursor_icon(viewing.look);
+	}
+	paint_their_name(ui, viewing, content, now);
 	if mouse && !viewing.direct {
 		collect_pointer(ui, viewing, content);
 	}

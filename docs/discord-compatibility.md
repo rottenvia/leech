@@ -1,5 +1,22 @@
 # Discord compatibility — checked 2026-09-10
 
+## Messages Leech cannot read, and rate limits — December 22, 2026
+
+- **Gateway:** after READY one unreadable dispatch no longer ends the session. The journal gets
+  the event's name (one of Leech's own constants) and which parser refused it, and the event is
+  skipped. For the ones that carry server, channel, role, own member or relationship state,
+  Leech starts a fresh session instead, at most three times in 30 minutes, and skips them after
+  that. Unknown opcodes and binary frames are ignored. A refused login still ends the session.
+- **Large servers:** `GUILD_CREATE` may use the whole 64 MiB Gateway budget instead of the
+  4 MiB of one REST reply.
+- **Rate limits:** the wait after a 429 comes from the body's `retry_after`. A message that hit
+  one is sent again with the same nonce after that wait, at most five times and one minute.
+  Slowmode (code 20016) fails that message at once with its reason and no longer holds back
+  every other request. Reading the account and the Gateway address at sign-in waits out short
+  limits too.
+
+Checked against a local HTTP server and recorded-shape frames; live behavior is unverified.
+
 ## Call options and region — October 16, 2026
 
 The call bar's options menu follows Discord's: Grid View, Show My Own Camera and Show
@@ -664,23 +681,36 @@ retiring a finished audio worker no longer stops video. Viewer stream snapshots 
 SSRC/RTX mappings without resetting unchanged pictures, and failed video authentication
 requests a fresh keyframe. No encryption fallback or additional codec is introduced.
 
-Sender rate control (revised October 29, 2026) starts at 2.5 Mbps, or the preset if lower,
+Sender rate control (revised December 22, 2026) starts at 2.5 Mbps, or the preset if lower,
 and is reconsidered every 250 ms between 250 kbps and the preset. Loss is the larger of
 the RTCP fraction lost, first-time NACKed packets over packets sent, and datagrams the
 local socket refused. At 10% loss, or with 80 ms of uplink queueing, the target is cut by
 15% or half the loss rate, whichever is more (at most half), and the next cut waits 500
-ms for the queue to drain. At 2% loss or 30 ms of queueing it holds. Otherwise fresh
-feedback grows it 8% a second, or 2% near the rate of the last cut. Queueing is the voice
-server's UDP pong round trip above its ten-to-twenty-second minimum: while sharing,
-pings go out every 250 ms instead of every five seconds. Discord's SFU sent a constant
-4.2 Mbps REMB in every owner log, so REMB stays only a ceiling (less 20% wire overhead,
-expiring after five seconds). On a simulated 2 Mbps uplink with a 500 ms router buffer
-the previous once-a-second loss controller averaged 355 ms of queued video (500 ms
-worst); this one averages 21 ms (115 ms worst) at the same throughput. Live pong
-behavior is unverified; without pongs the loss signals still apply. Missing feedback
-does not increase the rate. Native encoder rates
-update in place where supported; software encoders and older Linux plugins restart with
-an IDR. Linux restarts retain the approved portal session and application audio.
+ms for the queue to drain. At 2% loss or 30 ms of queueing it holds, and takes back 7% if
+that began within five seconds of its own growth. Otherwise fresh feedback grows it an
+eighth a second. A cut remembers the rate at which the link gave out: growth then stops 3%
+below it and tries past it 2% a second after 10 seconds, or 20, 40 and 80 when it keeps
+failing there. On a link that lost nothing before, 0.4% loss already ends such a try.
+Queueing is the voice server's UDP pong round trip above its ten-to-twenty-second minimum:
+while sharing, pings go out every 250 ms instead of every five seconds. Missing feedback
+does not increase the rate.
+
+Discord's SFU sent a constant 4.2 Mbps REMB in every owner log, which used to pin 1080p60
+at 3.4 Mbps without loss or queueing. A REMB that has not moved for four seconds is
+therefore no longer a ceiling; one that does move is (less 20% wire overhead, expiring
+after five seconds). Whether the media server forwards more than 4.2 Mbps is unverified
+live; if it drops the rest, the loss signals settle the target just below.
+
+In simulation a clean link reaches the 12 Mbps preset after 16 seconds and stays. A server
+that silently drops everything above 6 Mbps gets 5.9 with 0.03% lost, and a 2 Mbps uplink
+with a 500 ms router buffer 1.76 with at most 49 ms queued (before: 115 ms). Live pong
+behavior is unverified; without pongs the loss signals still apply. Until the link shows a
+limit, a picture larger than its share of the target leaves within 25 ms, at 40 Mbps at
+most: 60 KB took 55 ms at 3.4 Mbps, and every picture behind it waited. Native encoder
+rates update in place where supported; software encoders and older Linux plugins restart
+with an IDR. Linux restarts retain the approved portal session and application audio.
+NVENC's quality-against-speed setting stays at its default for 60 fps and below: 70 and 100
+gave no better picture at 4 and 8 Mbps (0.1 to 1.7 dB less on one synthetic scene).
 
 Matching authenticated NACKs use RFC 4588 RTX (PT 102) on the server-assigned RTX SSRC,
 retaining the original DAVE ciphertext with a fresh transport nonce. History is bounded
@@ -709,6 +739,15 @@ RTCP sender-clock synchronization remains absent. The
 [Discord-RE sender](https://github.com/Discord-RE/Discord-video-stream/blob/master/src/client/voice/WebRtcWrapper.ts)
 provides the comparison for pacing, feedback and retransmission behavior.
 
+Viewer attention (December 22, 2026) is Leech's own and no Discord feature: while this account
+watches a stream, some of its microphone packets in the call carry eight bytes of Opus padding
+(RFC 6716 section 3.2.5, framed as an experimental extension) inside the DAVE ciphertext,
+saying whether the stream is on the screen. While the microphone is silent they ride in
+encrypted silent packets: three on a change and one every two seconds, without a speaking
+state. Decoders skip padding. Watching announces the audio SSRC once more (opcode 5, and 12
+with a camera), so the others can map someone who never spoke. That Discord forwards these
+packets for a muted account is unverified live.
+
 September 15 transport follow-up: screen audio keeps stereo 48 kHz Opus, 20 ms
 frames, the stream connection's audio SSRC, and opcode 5 Soundshare. It now also
 marks each audio packet with the native speaking RTP extension (ID 9, value 4).
@@ -730,6 +769,16 @@ already requests periodic PipeWire keepalive frames. Sender RTX repair, receiver
 requests and adaptive bitrate remain unsupported. The viewer accepts announced RTX
 packets and bounded packet reordering within the current picture; native/live video
 quality is not established by these changes.
+
+A connection that receives video now reports it back, which it never did: a receiver report
+once a second (RTCP 201: loss and jitter per source, timed by the sender's own reports) and
+transport-wide feedback ten times a second (RTCP 205, FMT 15: which packets came, and when).
+Discord's server estimates each viewer's line from these. The sequence comes from RTP
+extension 5, an unofficial mapping, and packets without it are not reported. Both travel in
+the authenticated transport and add no estimate of their own. Ported from Serein, whose
+owner saw active feedback and steady playback; whether watching through Leech gets a higher
+rate is unverified. Call and stream sockets also ask Windows for a 4 MB receive buffer, since
+the default 64 KB holds only a few milliseconds of a stream.
 
 Watched streams have a session-only 0–200% audio volume and mute control, independent
 of participant voice levels. Audio playout retains at most two queued 20 ms frames
@@ -2114,7 +2163,9 @@ Normal-account behavior and live artwork delivery remain unverified.
 
 Leech also polls the linked Spotify account at most every 15 seconds while visible (sooner
 at track end, with a one-second minimum interval), independently
-of local game detection. It reads the connection's `show_activity` preference, obtains a
+of local game detection. It reads which account is linked and its `show_activity` preference
+from Discord (once, then every 10 minutes, hourly while none is linked, and at once when the
+Gateway sends `USER_CONNECTIONS_UPDATE`), obtains a
 session-only bearer through Discord's unofficial connection access-token endpoint, and reads
 Spotify's [`GET /v1/me/player`](https://developer.spotify.com/documentation/web-api/reference/get-information-about-the-users-current-playback).
 The token route and outgoing activity fields follow
@@ -2124,7 +2175,10 @@ remain live-unverified. No local Spotify IPC, playback control or extra Spotify 
 Paused, private, local-file, ad, episode, unavailable or failed playback clears the activity;
 Invisible stops polling and clears publication. Spotify shares the existing rate-limited Gateway
 sender alongside games/custom status. The local profile previews Spotify when no game is active.
-Unlinking or disabling Spotify activity is detected on the next poll; service cooldowns apply.
+Unlinking or disabling Spotify activity is noticed with the Gateway event, or within 10 minutes
+without it; service cooldowns apply. That Discord sends the event for this preference is
+live-unverified. A refused token is asked for again after five minutes, one that failed on the
+network after one. Without an answer, what the account last hid (a private session) stays hidden.
 Track-end polls retain the previous activity while awaiting the next response, with a
 10–30 second request timeout instead of cancelling immediately at the old track deadline.
 The offline debug command is `cargo run --locked -p leech --features demo -- --demo --demo-check-spotify`.

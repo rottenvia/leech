@@ -2,8 +2,9 @@
 //! CPAL callbacks use preallocated lock-free rings; codecs and channels stay off them.
 use crate::Frame;
 use crate::diagnostics::{Metrics, Scope, Stage};
+use crate::limiter::Limiter;
 mod echo;
-use model::voice_settings::{NoiseSuppression, Processing, VoiceProcessing};
+use model::voice_settings::{MAX_NOISE_REDUCTION, NoiseSuppression, Processing, VoiceProcessing};
 #[cfg(target_os = "macos")]
 mod permission_macos;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -77,6 +78,9 @@ pub struct Gate {
 	echo_reset: AtomicBool,
 	preview_level: AtomicU16,
 	processing_ready: AtomicBool,
+	/// The microphone test: its processed sound comes back out of this device's speakers and
+	/// goes nowhere else, whether or not the call is muted or deafened.
+	testing: AtomicBool,
 }
 impl Default for Gate {
 	fn default() -> Self {
@@ -101,6 +105,7 @@ impl Default for Gate {
 			echo_reset: AtomicBool::new(false),
 			preview_level: AtomicU16::new(0),
 			processing_ready: AtomicBool::new(true),
+			testing: AtomicBool::new(false),
 		}
 	}
 }
@@ -145,12 +150,12 @@ impl Gate {
 			&& self.input_enabled.load(Ordering::Acquire)
 			&& self.input_failed_revision.load(Ordering::Acquire)
 				!= self.revision.load(Ordering::Acquire)
-			&& !self.muted.load(Ordering::Acquire)
+			&& (!self.muted.load(Ordering::Acquire) || self.testing.load(Ordering::Acquire))
 			&& !self.stopped.load(Ordering::Acquire)
 	}
 	fn playback(&self) -> bool {
 		self.is_ready()
-			&& !self.deafened.load(Ordering::Acquire)
+			&& (!self.deafened.load(Ordering::Acquire) || self.testing.load(Ordering::Acquire))
 			&& !self.stopped.load(Ordering::Acquire)
 	}
 }
@@ -168,7 +173,7 @@ impl Audio {
 		playback: mpsc::Receiver<Frame>,
 		emit: impl Fn(Result<(), &'static str>) + Send + 'static,
 	) -> Result<Self, &'static str> {
-		Self::start_inner(settings, capture, playback, emit, false)
+		Self::start_inner(settings, capture, playback, emit, Gate::default())
 	}
 	/// Local loopback only: never creates a transport or retains a recording.
 	pub fn preview(
@@ -177,7 +182,11 @@ impl Audio {
 	) -> Result<Self, &'static str> {
 		let (capture, _) = mpsc::sync_channel(1);
 		let (_, playback) = mpsc::sync_channel(1);
-		Self::start_inner(settings, capture, playback, emit, true)
+		let gate = Gate {
+			testing: AtomicBool::new(true),
+			..Gate::default()
+		};
+		Self::start_inner(settings, capture, playback, emit, gate)
 	}
 	pub fn preview_level_db(&self) -> f32 {
 		if !self.gate.capture() {
@@ -190,9 +199,9 @@ impl Audio {
 		capture: mpsc::SyncSender<Frame>,
 		playback: mpsc::Receiver<Frame>,
 		emit: impl Fn(Result<(), &'static str>) + Send + 'static,
-		preview: bool,
+		gate: Gate,
 	) -> Result<Self, &'static str> {
-		let gate = Arc::new(Gate::default());
+		let gate = Arc::new(gate);
 		let worker_gate = gate.clone();
 		let (settings, mut selected) = tokio::sync::watch::channel(settings);
 		let (processing, mut selected_processing) =
@@ -204,6 +213,7 @@ impl Audio {
 				let mut metrics = Metrics::new(Scope::Audio);
 				let mut streams: Option<(u64, Streams)> = None;
 				let mut echo = echo::Echo::new();
+				let (mut spoken, mut played) = (Limiter::default(), Limiter::default());
 				let mut opened_at: Option<Instant> = None;
 				let mut last_selection: Option<Devices> = None;
 				let mut opened_once = false;
@@ -318,7 +328,8 @@ impl Audio {
 					silence_armed |= heard != active.input_heard;
 					// Silence counts only while an open call microphone is unmuted.
 					if heard != active.input_heard
-						|| preview || active._input.is_none()
+						|| worker_gate.testing.load(Ordering::Acquire)
+						|| active._input.is_none()
 						|| !worker_gate.capture()
 					{
 						active.input_heard = heard;
@@ -379,7 +390,11 @@ impl Audio {
 							emit(Ok(()));
 						}
 					}
-					let reset = worker_gate.echo_reset.swap(false, Ordering::AcqRel);
+					// Read once: a frame recorded for the test must never reach the call, so what
+					// is buffered goes when the test starts or ends, before the first new frame.
+					let testing = worker_gate.testing.load(Ordering::Acquire);
+					let reset = worker_gate.echo_reset.swap(false, Ordering::AcqRel)
+						| (std::mem::replace(&mut active.testing, testing) != testing);
 					let mut drops = 0;
 					let mut noise_frames = 0;
 					if reset {
@@ -434,29 +449,31 @@ impl Audio {
 							let result = echo.capture(&mut frame, start.is_some());
 							metrics.finish(Stage::EchoCapture, start);
 							noise_frames += u64::from(noise);
-							match result {
-								Ok(noise_time) => metrics.add(Stage::Noise, noise_time),
+							let mut heard = match result {
+								Ok(heard) => heard,
 								Err(error) => {
 									emit(Err(error));
 									break 'audio;
 								}
-							}
-							let gain =
-								f32::from(worker_gate.input_gain.load(Ordering::Relaxed)) / 100.0;
-							for sample in &mut frame {
-								*sample = amplify(*sample, gain);
-							}
+							};
+							metrics.add(Stage::Noise, heard.noise_time);
+							let percent = worker_gate.input_gain.load(Ordering::Relaxed);
+							heard.level_db = (heard.level_db
+								+ 20.0 * (f32::from(percent) / 100.0).log10())
+							.clamp(-100.0, 0.0);
+							louder(&mut frame, percent, &mut spoken);
 							if worker_gate.capture()
 								&& !worker_gate.echo_reset.load(Ordering::Acquire)
 							{
-								worker_gate.preview_level.store(
-									(crate::activity::level_db(&frame) + 100.0) as u16,
-									Ordering::Relaxed,
+								worker_gate
+									.preview_level
+									.store((heard.level_db + 100.0) as u16, Ordering::Relaxed);
+								let audible = active.input_gate.apply(
+									&mut frame,
+									heard.gate_level(processing.is_automatic()),
+									processing.sensitivity_db,
 								);
-								let audible = active
-									.input_gate
-									.apply(&mut frame, processing.sensitivity_db);
-								if preview {
+								if testing {
 									drops += u64::from(active.output.push(frame).is_err());
 								} else if audible {
 									drops += u64::from(capture.try_send(frame).is_err());
@@ -465,10 +482,13 @@ impl Audio {
 						}
 					}
 					for _ in 0..8 {
-						let Ok(frame) = playback.try_recv() else {
+						let Ok(mut frame) = playback.try_recv() else {
 							break;
 						};
-						if worker_gate.playback() {
+						if worker_gate.playback() && !testing {
+							// Only what goes past full volume; the callback turns down at once.
+							let percent = worker_gate.output_gain.load(Ordering::Relaxed).max(100);
+							louder(&mut frame, percent, &mut played);
 							drops += u64::from(active.output.push(frame).is_err());
 						}
 					}
@@ -553,9 +573,19 @@ impl Audio {
 			self.gate.playback_generation.fetch_add(1, Ordering::AcqRel);
 		}
 	}
+	/// Starts or ends the microphone test inside a call. Mute and deafen keep their state, and
+	/// the test ignores both; nobody else is heard while it runs, and nobody hears it.
+	pub fn set_testing(&self, testing: bool) {
+		if self.gate.testing.swap(testing, Ordering::AcqRel) != testing {
+			self.gate.capture_generation.fetch_add(1, Ordering::AcqRel);
+			self.gate.playback_generation.fetch_add(1, Ordering::AcqRel);
+			self.thread.unpark();
+		}
+	}
 	/// Changes are coalesced and applied on the worker, never in device callbacks.
 	pub fn set_processing(&self, mut settings: Processing) {
 		settings.suppression_level = settings.suppression_level.min(3);
+		settings.noise_reduction_db = settings.noise_reduction_db.min(MAX_NOISE_REDUCTION);
 		settings.sensitivity_db = settings.sensitivity_db.map(|db| db.clamp(-80, 0));
 		self.processing.send_if_modified(|current| {
 			if *current == settings {
@@ -595,6 +625,7 @@ struct Streams {
 	host: cpal::Host,
 	processing: Processing,
 	input_gate: crate::activity::InputGate,
+	testing: bool,
 	input_callbacks: u64,
 	input_activity: Instant,
 	input_heard: u64,
@@ -733,6 +764,7 @@ impl Streams {
 			reference: reference_read,
 			processing: VoiceProcessing::from_legacy(false).effective(),
 			input_gate: crate::activity::InputGate::default(),
+			testing: gate.testing.load(Ordering::Acquire),
 			output_id,
 			input_id,
 		})
@@ -972,6 +1004,19 @@ where
 			_ => "Could not open speaker device: audio driver failed; check system sound settings",
 		})
 }
+/// Scales by `percent`. Past 100% the limiter keeps loud parts from being cut off, which crackles.
+fn louder(frame: &mut Frame, percent: u16, limiter: &mut Limiter) {
+	let gain = f32::from(percent) / 100.0;
+	if percent > 100 {
+		frame.iter_mut().for_each(|sample| *sample *= gain);
+		limiter.apply(frame);
+	} else {
+		limiter.reset();
+		for sample in frame {
+			*sample = amplify(*sample, gain);
+		}
+	}
+}
 fn amplify(sample: f32, gain: f32) -> f32 {
 	if sample.is_finite() {
 		(sample * gain).clamp(-1.0, 1.0)
@@ -1083,7 +1128,8 @@ impl Playback {
 				self.reference.sample(0.0);
 			}
 		} else {
-			let gain = f32::from(gate.output_gain.load(Ordering::Relaxed)) / 100.0;
+			// Anything above was added before, where the limiter could look ahead.
+			let gain = f32::from(gate.output_gain.load(Ordering::Relaxed).min(100)) / 100.0;
 			for frame in data.chunks_mut(channels) {
 				let sample = amplify(self.sample(), gain);
 				frame.fill(T::from_sample(sample));
@@ -1164,7 +1210,7 @@ pub fn debug_processing_check() {
 	);
 	for legacy in [false, true] {
 		let migrated = VoiceProcessing::from_legacy(legacy).effective();
-		assert_eq!(migrated.suppression == NoiseSuppression::RnNoise, legacy);
+		assert_eq!(migrated.suppression == NoiseSuppression::DeepFilter, legacy);
 		assert!(
 			migrated.echo_cancellation
 				&& !migrated.automatic_gain
@@ -1173,28 +1219,33 @@ pub fn debug_processing_check() {
 	}
 	let mut gate = crate::activity::InputGate::default();
 	let mut quiet = [0.0001; 960];
-	assert!(!gate.apply(&mut quiet, Some(-55)) && quiet == [0.0; 960]);
+	assert!(!gate.apply(&mut quiet, -80.0, Some(-55)) && quiet == [0.0; 960]);
 	let mut speech = [0.1; 960];
-	assert!(gate.apply(&mut speech, Some(-55)));
+	assert!(gate.apply(&mut speech, -20.0, Some(-55)));
 	assert!(speech[0] < speech[959]);
-	for _ in 0..11 {
-		gate.apply(&mut [0.0; 960], Some(-55));
+	for _ in 0..16 {
+		gate.apply(&mut [0.0; 960], -100.0, Some(-55));
 	}
-	assert!(!gate.apply(&mut [0.0; 960], Some(-55)));
+	assert!(!gate.apply(&mut [0.0; 960], -100.0, Some(-55)));
 	let mut quiet = [0.0001; 960];
-	assert!(gate.apply(&mut quiet, None) && quiet == [0.0001; 960]);
+	assert!(gate.apply(&mut quiet, -80.0, None) && quiet == [0.0001; 960]);
 	let mut dsp = echo::Echo::new();
 	dsp.configure(Processing::studio()).unwrap();
 	let original = std::array::from_fn(|i| (i as f32 * 0.04).sin() * 0.2);
 	let mut frame = original;
 	dsp.capture(&mut frame, false).unwrap();
 	assert_eq!(frame, original, "Studio must bypass DSP");
-	for suppression in [NoiseSuppression::RnNoise, NoiseSuppression::WebRtc] {
+	for suppression in [
+		NoiseSuppression::DeepFilter,
+		NoiseSuppression::RnNoise,
+		NoiseSuppression::WebRtc,
+	] {
 		dsp.configure(Processing {
 			suppression,
 			..Processing::default()
 		})
 		.unwrap();
+		dsp.finish_loading();
 		for _ in 0..40 {
 			let mut frame = original;
 			dsp.render(&[0.0; 960]).unwrap();
@@ -1217,7 +1268,7 @@ pub fn debug_processing_check() {
 		"Live switch back to Studio must bypass DSP"
 	);
 	println!(
-		"Offline voice processing passed: profiles, legacy mapping, sensitivity/release, Studio bypass, RNNoise/WebRTC inference and history reset. No devices opened."
+		"Offline voice processing passed: profiles, legacy mapping, sensitivity/release, Studio bypass, DeepFilterNet/RNNoise/WebRTC inference and history reset. No devices opened."
 	);
 }
 
@@ -1235,6 +1286,28 @@ mod tests {
 			thread: std::thread::current(),
 			done: None,
 		}
+	}
+
+	#[test]
+	fn a_microphone_test_runs_through_mute_and_deafen_and_leaves_both_alone() {
+		let audio = audio_without_devices();
+		let gate = &audio.gate;
+		audio.set_ready(true);
+		assert!(gate.acknowledge(gate.revision.load(Ordering::Acquire)));
+		audio.set_controls(true, true);
+		assert!(!gate.capture() && !gate.playback());
+		let recorded = gate.capture_generation.load(Ordering::Acquire);
+		audio.set_testing(true);
+		assert!(gate.capture() && gate.playback());
+		audio.set_testing(true);
+		audio.set_testing(false);
+		assert!(!gate.capture() && !gate.playback());
+		assert!(gate.muted.load(Ordering::Acquire) && gate.deafened.load(Ordering::Acquire));
+		// Half-recorded frames go at both ends, so none of the test reaches the call.
+		assert_eq!(
+			gate.capture_generation.load(Ordering::Acquire),
+			recorded + 2
+		);
 	}
 
 	#[test]
@@ -1397,18 +1470,25 @@ mod tests {
 				.gate
 				.acknowledge(audio.gate.revision.load(Ordering::Acquire))
 		);
-		for (percent, expected) in [(0, 0.0), (100, 0.75), (200, 1.0), (u16::MAX, 1.0)] {
+		for (percent, expected) in [(0, 0.0), (100, 0.75), (200, 0.75), (u16::MAX, 0.75)] {
 			audio.set_gain(percent, percent);
+			let percent = audio.gate.output_gain.load(Ordering::Relaxed);
+			for (sample, boosted) in [(0.25, 0.5), (0.75, 0.98), (f32::NAN, 0.0)] {
+				let mut frame = [sample; 960];
+				louder(&mut frame, percent, &mut Limiter::default());
+				let wanted = if percent > 100 {
+					boosted
+				} else {
+					amplify(sample, f32::from(percent) / 100.0)
+				};
+				assert!(frame[48..].iter().all(|s| (s - wanted).abs() < 1e-4));
+			}
 			for sample in [0.75_f32, -0.75] {
 				let expected = expected * sample.signum();
 				let (send, mut receive) = rtrb::RingBuffer::new(8);
 				let mut capture = Capture::new(48_000, send);
 				capture.process(&[sample; 961], 1, &audio.gate);
 				assert!(receive.pop().unwrap().iter().all(|s| *s == sample));
-				assert_eq!(
-					amplify(sample, f32::from(percent.min(200)) / 100.0),
-					expected
-				);
 				let (mut send, receive) = rtrb::RingBuffer::new(8);
 				send.push([sample; 960]).unwrap();
 				let mut playback = Playback::new(48_000, receive, rtrb::RingBuffer::new(8).0);
@@ -1469,14 +1549,14 @@ mod tests {
 		let frame = captured.pop().unwrap();
 		assert_eq!(frame, [0.25; 960]); // Microphone gain now follows AEC on the worker.
 		playback.render(&mut rendered, 1, &audio.gate);
-		assert_eq!(rendered, [0.5; 2]);
+		assert_eq!(rendered, [0.25; 2]); // Past 100%, the worker made it louder already.
 
 		audio.set_controls(true, false);
 		capture.process(&[0.75; 961], 1, &audio.gate);
 		assert!(captured.pop().is_err());
 		playback.render(&mut rendered, 1, &audio.gate);
 		// Muting the microphone never drops what you are hearing.
-		assert_eq!(rendered, [0.5; 2]);
+		assert_eq!(rendered, [0.25; 2]);
 		audio.set_controls(false, true);
 		playback_send.push([0.75; 960]).unwrap();
 		capture.process(&[0.75; 961], 1, &audio.gate);

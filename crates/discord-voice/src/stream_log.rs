@@ -157,11 +157,22 @@ impl Session {
 			env!("CARGO_PKG_VERSION"),
 			system(),
 		));
+		client_core::journal::note(
+			"stream",
+			format!(
+				"sharing {}x{} at {} fps, up to {:.1} Mbps",
+				settings.width,
+				settings.height,
+				settings.fps,
+				f64::from(settings.bit_rate()) / 1e6,
+			),
+		);
 		session
 	}
 
 	pub(crate) fn watching() -> Self {
 		let session = Self::start(true);
+		client_core::journal::note("stream", "watching a stream");
 		event(format_args!(
 			"=== watching a stream · Leech {} · {} ===",
 			env!("CARGO_PKG_VERSION"),
@@ -201,6 +212,14 @@ impl Drop for Session {
 		} else {
 			"=== stopped sharing ==="
 		});
+		client_core::journal::note(
+			"stream",
+			if self.watching {
+				"stopped watching"
+			} else {
+				"stopped sharing"
+			},
+		);
 		if if self.watching { &WATCHING } else { &SHARING }.fetch_sub(1, Ordering::AcqRel) == 1
 			&& let Some(summary) = RUNNING
 				.lock()

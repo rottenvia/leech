@@ -64,6 +64,17 @@ impl ChannelMenu {
 		self.dialog.is_some()
 	}
 
+	/// Drops what an earlier session left. Called before the frame's widgets, so that a request
+	/// made while painting always belongs to this session and is never dropped with the rest.
+	pub fn begin(&mut self, generation: u64) {
+		if self.generation != generation {
+			*self = Self {
+				generation,
+				..Self::default()
+			};
+		}
+	}
+
 	/// Fixture-only: open the settings dialog for `channel`, as its context menu would.
 	#[cfg(feature = "demo")]
 	pub fn preview_settings(&mut self, channel: Id, generation: u64) {
@@ -403,10 +414,7 @@ impl ChannelMenu {
 		avatars: &mut crate::avatars::Avatars,
 		commands: &mut Vec<Command>,
 	) {
-		if self.generation != state.generation {
-			*self = Self::default();
-			return;
-		}
+		self.begin(state.generation);
 		self.posts.show(ctx, state, active, commands);
 		if let Some((id, intent)) = self.requested.take()
 			&& let Some(channel) = state.channel(id)

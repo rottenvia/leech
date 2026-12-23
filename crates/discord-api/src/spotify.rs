@@ -14,10 +14,20 @@ use zeroize::Zeroizing;
 
 const MAX_CONNECTION_BYTES: usize = 64 * 1024;
 const MAX_TOKEN_BYTES: usize = 16 * 1024;
+/// How long the linked account is kept before Discord is asked again. The gateway reports a
+/// change at once ([`Playback::reread`]); this only covers a change missed while offline.
+const LINKED: Duration = Duration::from_secs(10 * 60);
+const UNLINKED: Duration = Duration::from_secs(60 * 60);
+/// Wait after a failed read of the linked accounts, and after a refused token: a lasting
+/// refusal must not be asked again every poll.
+const RETRY: Duration = Duration::from_secs(60);
+const REFUSED: Duration = Duration::from_secs(5 * 60);
 
 pub struct Playback {
 	client: Client,
-	account: Option<(Id, String)>,
+	/// This user's linked Spotify account that shares its activity, as last read.
+	account: Option<String>,
+	reread_at: Instant,
 	token: Option<Zeroizing<String>>,
 	token_until: Instant,
 	retry_at: Option<Instant>,
@@ -27,6 +37,11 @@ impl Playback {
 	/// Invisible drops credentials without resetting the service's Retry-After deadline.
 	pub fn clear_token(&mut self) {
 		self.token = None;
+	}
+
+	/// Asks Discord for the linked accounts at the next poll: they changed.
+	pub fn reread(&mut self) {
+		self.reread_at = Instant::now();
 	}
 
 	/// The last poll found a Spotify connection that shares its activity.
@@ -46,6 +61,7 @@ impl Playback {
 				.build()
 				.map_err(|_| Failure::Network)?,
 			account: None,
+			reread_at: Instant::now(),
 			token: None,
 			token_until: Instant::now(),
 			retry_at: Some(Instant::now()),
@@ -53,7 +69,7 @@ impl Playback {
 	}
 
 	/// Caller polls on track changes and at least every 15 seconds without a local player.
-	/// The connection preference is re-read each time so disabling sharing stops publication.
+	/// Only Spotify is asked each time, and nobody while no account is linked.
 	pub async fn poll(&mut self, api: &DiscordApi, user: Id) -> Result<Option<Activity>, Failure> {
 		if api.stopped() || user.0 == 0 {
 			self.token = None;
@@ -63,29 +79,33 @@ impl Playback {
 				Failure::Protocol
 			});
 		}
-		let bytes = Zeroizing::new(
-			api.request_limited(
-				Method::GET,
-				"/users/@me/connections",
-				None,
-				MAX_CONNECTION_BYTES,
-			)
-			.await?,
-		);
-		let connection = sharing_connection(&bytes)?;
-		let Some(connection) = connection else {
-			self.token = None;
-			self.account = None;
+		if Instant::now() >= self.reread_at {
+			// Set first: a failed or cancelled read waits too.
+			self.reread_at = Instant::now() + RETRY;
+			let bytes = Zeroizing::new(
+				api.request_limited(
+					Method::GET,
+					"/users/@me/connections",
+					None,
+					MAX_CONNECTION_BYTES,
+				)
+				.await?,
+			);
+			let connection = sharing_connection(&bytes)?;
+			self.reread_at = Instant::now()
+				+ if connection.is_some() {
+					LINKED
+				} else {
+					UNLINKED
+				};
+			if self.account != connection {
+				self.token = None;
+				self.account = connection;
+			}
+		}
+		let Some(connection) = &self.account else {
 			return Ok(None);
 		};
-		if self
-			.account
-			.as_ref()
-			.is_none_or(|(owner, id)| *owner != user || id != &connection)
-		{
-			self.token = None;
-			self.account = Some((user, connection));
-		}
 		if self.retry_at.is_none_or(|at| Instant::now() < at) {
 			return Err(Failure::RateLimited);
 		}
@@ -93,16 +113,21 @@ impl Playback {
 			self.token = None;
 		}
 		if self.token.is_none() {
-			let connection = &self.account.as_ref().ok_or(Failure::Protocol)?.1;
-			let bytes = Zeroizing::new(
-				api.request_limited(
-					Method::GET,
-					&format!("/users/@me/connections/spotify/{connection}/access-token"),
-					None,
-					MAX_TOKEN_BYTES,
-				)
-				.await?,
-			);
+			let route = format!("/users/@me/connections/spotify/{connection}/access-token");
+			// Set first and cleared by the answer: a failed or cancelled request waits too. After a
+			// refusal the account may be gone, so it is read again.
+			self.retry_at = Some(Instant::now() + RETRY);
+			let answer = api
+				.request_limited(Method::GET, &route, None, MAX_TOKEN_BYTES)
+				.await;
+			if answer
+				.as_ref()
+				.is_err_and(|failure| *failure != Failure::Network)
+			{
+				self.reread_at = Instant::now();
+				self.retry_at = Some(Instant::now() + REFUSED);
+			}
+			let bytes = Zeroizing::new(answer?);
 			#[derive(Deserialize)]
 			struct Token<'a> {
 				access_token: &'a str,
@@ -114,6 +139,7 @@ impl Playback {
 			{
 				return Err(Failure::Protocol);
 			}
+			self.retry_at = Some(Instant::now());
 			self.token = Some(Zeroizing::new(token.access_token.to_owned()));
 			self.token_until = Instant::now() + Duration::from_secs(50 * 60);
 		}
@@ -134,13 +160,14 @@ impl Playback {
 			StatusCode::NO_CONTENT => return Ok(None),
 			StatusCode::UNAUTHORIZED => {
 				self.token = None;
+				self.retry_at = Some(Instant::now() + REFUSED);
 				return Err(Failure::ProtocolAt(
 					"Spotify access expired; retrying shortly",
 				));
 			}
 			StatusCode::FORBIDDEN => {
 				self.token = None;
-				self.retry_at = Some(Instant::now() + Duration::from_secs(300));
+				self.retry_at = Some(Instant::now() + REFUSED);
 				return Err(Failure::ProtocolAt(
 					"Spotify playback access is unavailable for this connection",
 				));

@@ -9,9 +9,9 @@ Each later line holds frame-time buckets of the UI callback, the slowest frame, 
 working set and its peak in MB, and the launch-to-ready time once. Nothing names a person,
 server, channel or message. The file is cut at 512 KiB and kept once as
 `performance.previous.jsonl`. Settings → Updates → Performance statistics turns it off, which
-also drops the interval in progress and stops sending. Copied issue diagnostics add this
-session's frame count, frames over 16 ms and memory. `AppPreferences` gains
-`performance_stats` (default on).
+also drops the interval in progress, deletes both files and stops sending. Copied issue
+diagnostics add this session's frame count, frames over 16 ms and memory. `AppPreferences`
+gains `performance_stats` (default on).
 
 The same lines are sent to the owner's receiver (`tools/stats-worker`, a Cloudflare Worker
 with D1 that only the owner's account can read), at launch and then at most hourly, with a
@@ -23,22 +23,37 @@ seconds or more is summed up instead, in one `{"at", "stream"}` line of `perform
 (its size, frame rate and Mbps asked for, the encoder, average and slow-second frame rates,
 encode and send times, bitrate, loss, round trip, repairs and GPU and CPU use), written with
 the next summary or at close, even if Leech drew no frame meanwhile, and sent about ten seconds
-later instead of with the hourly send. Nothing is sent before everyone
-has been told once, in a notice listing what is kept and what is sent; it counts as shown once
-it is on screen, answered or not, recorded in `logs/performance.notice`. While the
-receiver address in `perf_stats.rs` is empty, nothing is sent and no notice is due.
+later instead of with the hourly send. Nothing is sent before a notice saying what is sent has
+been answered with **Keep on** or **Turn off**. Nothing else closes it, and it returns at the
+next launch until one of the two is pressed and the choice is saved, which
+`logs/performance.notice` records. Someone who has statistics off is not asked, and the switch in
+settings is an answer too. Nor is anything sent while the saved settings, which may
+hold a "Turn off", cannot be read. While the receiver address in `perf_stats.rs` is empty,
+nothing is sent and no notice is due.
 
 From 0.1.17 the same file and sends also carry the connection journal (`client_core::journal`,
 on the owner's request, to trace sign-outs): every Discord REST request as method, route with
 every ID and query removed, status, time and Discord's error code; gateway connects, HELLO,
 identify or resume, READY, RESUMED, op 7 and op 9, close codes and reasons, socket errors and
-heartbeat timeouts; voice and stream socket losses and close codes; and why a session ended,
+heartbeat timeouts; voice and stream socket losses and close codes; which noise suppressor the
+microphone runs; and why a session ended,
 with the `connection.rs` line that ended it. Entries are fixed labels and numbers, never a
 token, message, name or ID, and at most 300 bytes each. At most 4,000 wait in memory and they
 go into `{"at", "version", "log"}` lines of at most 200 entries with the next write. A session
 that ends is written and sent within seconds. The notice gained a line for it, and
 `logs/performance.notice` now holds `2`, so everyone who saw the shorter notice sees it once
-more before anything new is sent. Turning statistics off drops the journal too. Copied
+more before anything new is sent. Turning statistics off drops the journal too.
+
+The journal also notes what went wrong on the device, on the owner's request: the start (Leech
+version, OS build, graphics adapters, size, refresh rate and scale of each display), panics
+(source file and line, thread, and the message only when it is a fixed text or plain numbers;
+written at once), frames that froze the window for over 250 ms (how long, on which kind of
+screen, at most one line in 30 seconds), shares and watched streams starting and stopping with
+their settings, audio devices found, changed, lost and failed (counts, never a device's name),
+clicks that were refused (which kind of button and the app's own reason), update steps, and
+Leech's overlay windows opening. The same entry again in a row only counts up. The receiver
+accepts the shape unchanged. `logs/performance.notice` now holds `3`, so everyone with statistics
+on sees the notice once more before any of this is sent. Copied
 sign-in failure details include the installation name and the latest 60 entries.
 
 ## Sign-in identity (November 5, 2026)
@@ -696,9 +711,10 @@ SQLite singleton (16 KiB maximum), using the existing background worker. The Lin
 hide-window-decorations boolean is stored in this same record and defaults to false. These survive
 restart/logout; demo controls never read or write them. Save failures remain visible.
 The optional voice profile preserves older records: an absent profile migrates the legacy
-suppression boolean to Custom with RNNoise/Off, AEC on, and no AGC/sensitivity gate.
+suppression boolean to Custom with DeepFilterNet/Off, AEC on, and no AGC/sensitivity gate.
 The selected profile and retained Custom settings are saved together; suppression strength
-is bounded to 0–3 and sensitivity to −80..=0 dBFS or disabled. Active processing settings
+is bounded to 0–3, noise reduction to 0–40 dB and sensitivity to automatic, −80..=0 dBFS or
+disabled. Active processing settings
 replace one fixed-size watch snapshot. Existing eight-frame PCM queue limits are unchanged;
 processing has no downloaded model, recording, or persistent audio data.
 
@@ -1174,7 +1190,8 @@ cache or recording is added. Feedback holds at most 128 NACK numbers per authent
 ### Own game activity (September 11, 2026)
 
 Linked Spotify playback is independent of this local game toggle. One cancellable worker
-reads the linked connection preference and playback on a 15-second interval while visible.
+reads playback on a 15-second interval while visible and an account is linked. Which account
+that is stays in session RAM and is read again every 10 minutes, or hourly while none is linked.
 Connection and playback responses are capped at 64 KiB, token responses at 16 KiB;
 at most 64 connections, 64 artists and eight album images are accepted. Only five artists
 contribute to the bounded display string. One track is retained in replaceable watch/Gateway
@@ -1183,7 +1200,7 @@ slots, with title/artist/album text capped at 128 characters each, a 22-characte
 The Spotify bearer is private, zeroizing session RAM (8 KiB maximum), never serialized to disk
 or diagnostics, and sent only to fixed `https://api.spotify.com/v1/me/player` with a sensitive
 header. Redirects, proxies and automatic HTTP retries are disabled. Invisible/session teardown
-drops the bearer; unlinking clears it on the next poll. The existing album-image cache applies.
+drops the bearer; unlinking clears it with the next read of the linked accounts. The existing album-image cache applies.
 
 Sharing is off by default. The application-wide `game_activity` SQLite singleton stores
 one constrained boolean; disabling deletes the override. The independent additive table

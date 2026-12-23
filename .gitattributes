@@ -1,2 +1,4 @@
 # Release packages are hash-addressed artifacts; never rewrite their line endings.
 *.serein-extension -text
+# The noise suppressor's weights are read as raw numbers.
+*.f16 -text

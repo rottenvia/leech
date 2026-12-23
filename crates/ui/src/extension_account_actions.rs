@@ -35,6 +35,7 @@ impl MessagingUi {
 			.into(),
 			suppression: match effective.suppression {
 				NoiseSuppression::Off => "off",
+				NoiseSuppression::DeepFilter => "deepfilter",
 				NoiseSuppression::RnNoise => "rnnoise",
 				NoiseSuppression::WebRtc => "webrtc",
 			}
@@ -197,6 +198,7 @@ impl MessagingUi {
 					if let Some(suppression) = settings.suppression.as_deref() {
 						custom.suppression = match suppression {
 							"off" => NoiseSuppression::Off,
+							"deepfilter" => NoiseSuppression::DeepFilter,
 							"rnnoise" => NoiseSuppression::RnNoise,
 							"webrtc" => NoiseSuppression::WebRtc,
 							_ => return Err("Invalid suppression mode".into()),
@@ -214,6 +216,7 @@ impl MessagingUi {
 						custom.sensitivity_db = None;
 					} else if let Some(db) = settings.sensitivity_db {
 						custom.sensitivity_db = Some(db);
+						custom.automatic_sensitivity = Some(false);
 					}
 				}
 				if !processing.custom.is_valid() {

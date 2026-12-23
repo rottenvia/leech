@@ -2,8 +2,8 @@
 //! memory use, with the version, system and graphics card they came from, and the connection
 //! journal (`client_core::journal`: requests, disconnects, close codes, why a session ended).
 //! The lines are also sent to Leech's own receiver (`tools/stats-worker`), which only its
-//! developer can read, once everyone has been told so. Stream and call quality stay in
-//! `stream.log`. Nothing names a person, server, channel or message, and the file is bounded
+//! developer can read, once the notice about them has been answered. Stream and call quality
+//! stay in `stream.log`. Nothing names a person, server, channel or message, and the file is bounded
 //! like the stream log.
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,10 +20,10 @@ const RECEIVER: &str = "https://leech-stats.leech-stats.workers.dev/v1/performan
 const SENT: &str = "performance.sent";
 /// A random name for this installation, so its lines can be told apart from others'.
 const INSTALL: &str = "performance.id";
-/// Holds `NOTICE_VERSION` once the notice that statistics are kept and sent was shown. An
-/// older notice said less, so it is shown again when what is sent grows.
+/// Holds `NOTICE_VERSION` once the notice asking whether statistics may be kept and sent was
+/// answered. An older notice said less, so it asks again when what is sent grows.
 const NOTICE: &str = "performance.notice";
-const NOTICE_VERSION: &str = "2";
+const NOTICE_VERSION: &str = "3";
 /// Journal entries per line, so one line stays far below the receiver's request limit.
 const LOG_LINE: usize = 200;
 /// Lines go at launch and then at most this often; each request carries at most `BATCH`.
@@ -34,6 +34,89 @@ const INTERVAL: Duration = Duration::from_secs(5 * 60);
 const MEMORY_INTERVAL: Duration = Duration::from_secs(30);
 /// Upper bounds of the frame-time buckets, in microseconds; the last bucket is open.
 const LIMITS: [u64; 6] = [4_000, 8_000, 16_000, 33_000, 66_000, 132_000];
+/// A frame this long is felt as a freeze and noted, at most once per `STALL_EVERY`.
+const STALL: Duration = Duration::from_millis(250);
+const STALL_EVERY: Duration = Duration::from_secs(30);
+/// Whether statistics are on, for a panic on any thread.
+static KEPT: AtomicBool = AtomicBool::new(false);
+
+/// Notes every panic and writes the journal at once, as the process may not live to the next
+/// write.
+pub fn watch_panics(directory: Option<PathBuf>, enabled: bool) {
+	KEPT.store(enabled, Ordering::Release);
+	let previous = std::panic::take_hook();
+	std::panic::set_hook(Box::new(move |info| {
+		let payload = info.payload();
+		let message = payload.downcast_ref::<&'static str>().map_or_else(
+			|| {
+				payload
+					.downcast_ref::<String>()
+					.map_or("not text", |text| known_panic(text))
+			},
+			|text| *text,
+		);
+		client_core::journal::note(
+			"panic",
+			format!(
+				"{} on the {} thread: {message}",
+				info.location().map_or_else(
+					|| "unknown place".to_owned(),
+					|at| format!("{}:{}", short_path(at.file()), at.line())
+				),
+				std::thread::current().name().unwrap_or("unnamed"),
+			),
+		);
+		if let Some(directory) = directory.as_ref().filter(|_| KEPT.load(Ordering::Acquire)) {
+			let text: String = journal_lines(unix_seconds(), &client_core::journal::take())
+				.map(|line| format!("{line}\n"))
+				.collect();
+			append(directory, &text);
+		}
+		previous(info);
+	}));
+}
+
+/// A formatted panic may quote what it failed on, a message for one. Only what the standard
+/// library says with nothing but numbers in it is kept whole.
+fn known_panic(text: &str) -> &str {
+	const FAILED: &str = "called `Result::unwrap()` on an `Err` value";
+	if text.starts_with(FAILED) {
+		FAILED
+	} else if [
+		"index out of bounds: ",
+		"range ",
+		"slice index ",
+		"copy_from_slice: ",
+	]
+	.iter()
+	.any(|start| text.starts_with(start))
+		&& !text.contains(['`', '\'', '"'])
+	{
+		text
+	} else {
+		"message left out"
+	}
+}
+
+/// The end of a source path: its start may name whoever built it.
+fn short_path(path: &str) -> &str {
+	path.rmatch_indices(['/', '\\'])
+		.nth(3)
+		.map_or(path, |(at, _)| &path[at + 1..])
+}
+
+fn journal_lines(
+	at: u64,
+	entries: &[client_core::journal::Entry],
+) -> impl Iterator<Item = serde_json::Value> {
+	entries.chunks(LOG_LINE).map(move |entries| {
+		serde_json::json!({
+			"at": at,
+			"version": env!("CARGO_PKG_VERSION"),
+			"log": entries,
+		})
+	})
+}
 
 #[derive(Default)]
 pub struct Stats {
@@ -50,9 +133,14 @@ pub struct Stats {
 	startup_ms: Option<u32>,
 	session_frames: u64,
 	session_slow: u64,
+	/// When the last frozen frame was noted, and how many went unnoted since.
+	stalled: Option<Instant>,
+	stalls: u32,
 	next_send: Option<Instant>,
 	sending: Arc<AtomicBool>,
 	notice_recorded: bool,
+	/// The lines kept earlier were deleted when statistics were turned off.
+	forgotten: bool,
 }
 
 impl Stats {
@@ -85,8 +173,8 @@ impl Stats {
 		self.next_send = Some(self.next_send.map_or(soon, |next| next.min(soon)));
 	}
 
-	/// Records that the notice was shown, so no launch shows it again, answered or not.
-	pub fn notice_shown(&mut self) {
+	/// Records that the notice was answered, so no launch shows it again.
+	pub fn notice_answered(&mut self) {
 		if std::mem::replace(&mut self.notice_recorded, true) {
 			return;
 		}
@@ -127,31 +215,45 @@ impl Stats {
 
 	/// Ends the frame begun last and, while statistics are on, counts it and writes a
 	/// summary once an interval has passed. The session summary, when memory was sampled.
+	/// `screen` is a fixed name of what Leech showed.
 	pub fn finish(
 		&mut self,
 		enabled: bool,
+		screen: &'static str,
 		gpu: &str,
 		refresh: Option<Duration>,
 	) -> Option<String> {
 		let started = self.started.take()?;
+		KEPT.store(enabled, Ordering::Release);
 		if !enabled {
 			// Streams summed up and the journal kept while statistics are off are dropped too.
 			discord_voice::stream_log::take_summaries();
 			client_core::journal::take();
+			// So are the lines not sent yet, or turning statistics on again would send them.
+			if let Some(directory) = self.directory.as_ref().filter(|_| !self.forgotten) {
+				for file in [FILE, PREVIOUS, SENT] {
+					let _ = std::fs::remove_file(directory.join(file));
+				}
+			}
 			*self = Self {
 				next_send: self.next_send,
 				sending: self.sending.clone(),
 				notice_recorded: self.notice_recorded,
+				forgotten: true,
 				..Self::new(self.directory.take())
 			};
 			return None;
 		}
+		self.forgotten = false;
 		let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
 		self.buckets[LIMITS.partition_point(|limit| *limit < micros)] += 1;
 		self.max_micros = self.max_micros.max(micros);
 		self.session_frames += 1;
 		self.session_slow += u64::from(micros > 16_000);
 		let now = Instant::now();
+		if let Some(stall) = self.stall(now - started, screen, now) {
+			client_core::journal::note("ui", stall);
+		}
 		let next = *self.next_write.get_or_insert(now + INTERVAL);
 		if now >= next {
 			self.next_write = Some(now + INTERVAL);
@@ -166,6 +268,22 @@ impl Stats {
 			self.memory_peak = self.memory_peak.max(bytes);
 		}
 		Some(self.summary())
+	}
+
+	fn stall(&mut self, took: Duration, screen: &str, now: Instant) -> Option<String> {
+		if took < STALL {
+			return None;
+		}
+		if self.stalled.is_some_and(|last| now - last < STALL_EVERY) {
+			self.stalls += 1;
+			return None;
+		}
+		self.stalled = Some(now);
+		let more = match std::mem::take(&mut self.stalls) {
+			0 => String::new(),
+			more => format!("; {more} more since the last one noted"),
+		};
+		Some(format!("froze {} ms on {screen}{more}", took.as_millis()))
 	}
 
 	/// The launch-to-ready time of this session.
@@ -213,13 +331,7 @@ impl Stats {
 		let streams: Vec<_> = streams
 			.into_iter()
 			.map(|stream| serde_json::json!({ "at": at, "stream": stream }))
-			.chain(journal.chunks(LOG_LINE).map(|entries| {
-				serde_json::json!({
-					"at": at,
-					"version": env!("CARGO_PKG_VERSION"),
-					"log": entries,
-				})
-			}))
+			.chain(journal_lines(at, &journal))
 			.collect();
 		if streams.iter().any(|line| line.get("stream").is_some()) {
 			// A finished stream goes out soon instead of with the hourly send, once the
@@ -399,6 +511,7 @@ mod tests {
 		stats.begin();
 		let summary = stats.finish(
 			true,
+			"a test",
 			"Test GPU (Dx12)",
 			Some(Duration::from_secs_f64(1.0 / 144.0)),
 		);
@@ -434,10 +547,18 @@ mod tests {
 		);
 		assert!(stats.summary().starts_with("frames 1"));
 
-		// Turning statistics off forgets the interval.
+		// The notice asks until it is answered.
+		assert!(stats.notice_due());
+		stats.notice_answered();
+		assert!(!stats.notice_due());
+
+		// Turning statistics off forgets the interval and the lines kept, sent or not.
+		assert!(!unsent(&directory).0.is_empty());
 		stats.begin();
-		stats.finish(false, "", None);
+		stats.finish(false, "a test", "", None);
 		assert_eq!(stats.session_frames, 0);
+		assert!(!path.exists() && unsent(&directory).0.is_empty());
+		assert!(!stats.notice_due(), "the answer stays");
 
 		// A full file rolls over once.
 		std::fs::write(&path, vec![b'x'; MAX_BYTES as usize]).unwrap();
@@ -445,6 +566,45 @@ mod tests {
 		assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}\n");
 		assert!(directory.join(PREVIOUS).exists());
 		let _ = std::fs::remove_dir_all(&directory);
+	}
+
+	#[test]
+	fn freezes_are_noted_sparingly_and_panics_without_their_quotes() {
+		let mut stats = Stats::new(None);
+		let now = Instant::now();
+		let at = |seconds| now + Duration::from_secs(seconds);
+		let (short, long) = (Duration::from_millis(249), Duration::from_millis(900));
+		assert_eq!(stats.stall(short, "settings", now), None);
+		assert_eq!(
+			stats.stall(long, "settings", now).as_deref(),
+			Some("froze 900 ms on settings")
+		);
+		assert_eq!(stats.stall(long, "settings", at(29)), None);
+		assert_eq!(
+			stats.stall(long, "a call", at(31)).as_deref(),
+			Some("froze 900 ms on a call; 1 more since the last one noted")
+		);
+
+		assert_eq!(
+			known_panic("index out of bounds: the len is 3 but the index is 5"),
+			"index out of bounds: the len is 3 but the index is 5"
+		);
+		assert_eq!(
+			known_panic("called `Result::unwrap()` on an `Err` value: Error(\"private\")"),
+			"called `Result::unwrap()` on an `Err` value"
+		);
+		for quoted in [
+			"byte index 1 is not a char boundary; it is inside 'é' of `private`",
+			"range end index 9 out of range for `private`",
+			"private",
+		] {
+			assert_eq!(known_panic(quoted), "message left out");
+		}
+		assert_eq!(
+			short_path("C:\\Users\\Someone\\.cargo\\registry\\egui-0.36\\src\\a\\b.rs"),
+			"egui-0.36\\src\\a\\b.rs"
+		);
+		assert_eq!(short_path("crates/ui/src/lib.rs"), "crates/ui/src/lib.rs");
 	}
 
 	#[test]

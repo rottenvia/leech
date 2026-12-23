@@ -148,6 +148,41 @@ impl World {
 }
 
 #[test]
+fn a_full_roster_drops_rows_and_keeps_the_call() {
+	let row = |user: u64, channel| RosterEntry {
+		guild: GUILD,
+		channel,
+		participant: Participant {
+			user: Id(user),
+			muted: false,
+			deafened: false,
+			server_muted: false,
+			server_deafened: false,
+			video: false,
+			streaming: false,
+		},
+		member: None,
+	};
+	let mut state = fixture();
+	for user in 0..MAX_ROSTER as u64 + 5 {
+		state.update_roster(row(1000 + user, OTHER_ROOM));
+	}
+	assert_eq!(state.voice.roster.len(), MAX_ROSTER);
+	// Someone joining the call this device is in still shows up.
+	assert!(state.start_call_with_mute(ROOM, false, false, false));
+	state.update_roster(row(7, ROOM));
+	assert_eq!(state.voice.roster.len(), MAX_ROSTER);
+	assert!(
+		state
+			.voice
+			.roster
+			.iter()
+			.any(|r| r.participant.user == Id(7))
+	);
+	assert!(state.voice.active.is_some());
+}
+
+#[test]
 fn deafen_implies_mute_and_undeafen_restores_the_previous_microphone() {
 	use super::toggle_self_voice as toggle;
 	assert_eq!(toggle(false, false, true), (false, true));
@@ -510,6 +545,32 @@ fn new_private_calls_ring_once_and_hanging_up_stops_the_ringing() {
 	world.state.start_call(DM, true);
 	world.settle();
 	assert_eq!(rings(&world, false), 0);
+}
+
+/// So remote control and a request to share outlive a reconnect.
+#[test]
+fn people_stay_in_the_call_while_it_reconnects() {
+	let mut world = World::quiet();
+	world.state.start_call(ROOM, false);
+	world.settle();
+	world
+		.discord
+		.other_state(&world.state, world.now, PEER, Some(ROOM), false);
+	world.settle();
+	assert_eq!(world.state.remote_peers(), [PEER]);
+	world.discord.media_drop(world.now);
+	let mut apart = false;
+	for _ in 0..2_000 {
+		world.run(Duration::from_millis(10));
+		apart |= !world.connected_to(ROOM);
+		assert!(world.state.in_call(PEER));
+	}
+	assert!(apart && world.connected_to(ROOM));
+	world
+		.discord
+		.other_state(&world.state, world.now, PEER, None, false);
+	world.settle();
+	assert!(!world.state.in_call(PEER));
 }
 
 #[test]

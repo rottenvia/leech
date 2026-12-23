@@ -14,6 +14,9 @@ use windows::Win32::Foundation::{COLORREF, HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
 	CreateSolidBrush, DeleteObject, FillRect, GdiFlush, GetDC, ReleaseDC,
 };
+use windows::Win32::System::Threading::{
+	GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
 	CreateWindowExW, DestroyWindow, SW_SHOWNOACTIVATE, ShowWindow, WS_EX_NOACTIVATE,
 	WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
@@ -69,6 +72,9 @@ fn fill(window: HWND, bright: bool) {
 #[test]
 #[ignore = "blinks a small window on the primary display; run by hand on Windows"]
 fn picture_latency_on_this_pc() {
+	// On a busy PC the clock must not wait for a processor itself.
+	// SAFETY: plain values; the pseudo handle needs no closing.
+	let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
 	for moving in [false, true] {
 		measure(moving);
 	}
@@ -107,6 +113,7 @@ fn measure(moving: bool) {
 	.unwrap();
 	let host = Host::start(
 		host_link,
+		"Test",
 		HostConfig {
 			permission: Some(Permission::Keyboard),
 			paused: true,

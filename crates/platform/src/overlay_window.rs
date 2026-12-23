@@ -1,6 +1,32 @@
 //! What the window toolkit cannot do for Leech's own see-through windows, found by their title.
 #![allow(unsafe_code)]
 
+/// The overlay that takes clicks right now, as its handle; see [`crate::overlay_keeper`]. Every
+/// other one that lets them through keeps doing so.
+#[cfg(target_os = "windows")]
+pub(crate) static TAKING: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// This program's window `title`. A second Leech may have one of the same name.
+#[cfg(target_os = "windows")]
+pub(crate) fn find(title: &str) -> Option<windows::Win32::Foundation::HWND> {
+	use windows::Win32::Foundation::HWND;
+	use windows::Win32::System::Threading::GetCurrentProcessId;
+	use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId};
+	let title = windows::core::HSTRING::from(title);
+	let mut window = HWND::default();
+	loop {
+		// SAFETY: queries only; a handle that went away in between is refused.
+		unsafe {
+			window = FindWindowExW(None, Some(window), None, &title).ok()?;
+			let mut process = 0;
+			GetWindowThreadProcessId(window, Some(&mut process));
+			if process == GetCurrentProcessId() {
+				return Some(window);
+			}
+		}
+	}
+}
+
 /// Finishes this program's window `title`, made hidden, and shows it: a bare overlay that never
 /// takes the keyboard and that Alt+Tab does not list. Clicks go `through` it when asked: the
 /// toolkit can do that too, but keeps the styles of a framed window, around which Windows then
@@ -11,46 +37,36 @@
 /// its own white in it.
 #[cfg(target_os = "windows")]
 pub fn prepare(title: &str, place: Option<[i32; 4]>, through: bool, private: bool) {
-	use windows::Win32::Foundation::{HWND, RECT};
+	use windows::Win32::Foundation::RECT;
 	use windows::Win32::Graphics::Dwm::{
 		DWM_CLOAKED_APP, DWMWA_CLOAK, DWMWA_CLOAKED, DwmGetWindowAttribute, DwmSetWindowAttribute,
 	};
 	use windows::Win32::Graphics::Gdi::{
 		BLACKNESS, CLR_INVALID, GdiFlush, GetPixel, GetWindowDC, PatBlt, ReleaseDC,
 	};
-	use windows::Win32::System::Threading::GetCurrentProcessId;
 	use windows::Win32::UI::WindowsAndMessaging::{
-		FindWindowExW, GWL_EXSTYLE, GWL_STYLE, GetWindowDisplayAffinity, GetWindowLongW,
-		GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, SW_SHOWNOACTIVATE,
-		SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-		SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE,
-		WS_CAPTION, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-		WS_EX_TRANSPARENT, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
-		WS_THICKFRAME,
+		GWL_EXSTYLE, GWL_STYLE, GetWindowDisplayAffinity, GetWindowLongW, GetWindowRect,
+		IsWindowVisible, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+		SWP_NOSIZE, SWP_NOZORDER, SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos,
+		ShowWindow, WDA_EXCLUDEFROMCAPTURE, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_LAYERED,
+		WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX,
+		WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 	};
 	let frame = WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+	let Some(window) = find(title) else {
+		return;
+	};
 	let mut overlay = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
 	if through {
-		overlay |= WS_EX_LAYERED | WS_EX_TRANSPARENT;
+		overlay |= WS_EX_LAYERED;
+		if TAKING.load(std::sync::atomic::Ordering::Acquire) != window.0 as isize {
+			overlay |= WS_EX_TRANSPARENT;
+		}
 	}
 	let listed = WS_EX_APPWINDOW | WS_EX_WINDOWEDGE;
-	let title = windows::core::HSTRING::from(title);
-	let mut window = HWND::default();
 	// SAFETY: queries and changes to a window of this process only, by a handle that is either
 	// valid or refused by each call.
 	unsafe {
-		loop {
-			// A second Leech may have a window of the same name.
-			match FindWindowExW(None, Some(window), None, &title) {
-				Ok(next) => window = next,
-				Err(_) => return,
-			}
-			let mut process = 0;
-			GetWindowThreadProcessId(window, Some(&mut process));
-			if process == GetCurrentProcessId() {
-				break;
-			}
-		}
 		let mut changed = false;
 		for (which, without, with) in [
 			(GWL_STYLE, frame.0, WS_POPUP.0),
@@ -91,6 +107,7 @@ pub fn prepare(title: &str, place: Option<[i32; 4]>, through: bool, private: boo
 		if opening {
 			cloak(1);
 			let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+			client_core::journal::note("overlay", format!("{title} shown"));
 		}
 		// What Windows painted into it along the way would shine through the toolkit's own
 		// picture. Nothing else paints there: anything but black is left of that.

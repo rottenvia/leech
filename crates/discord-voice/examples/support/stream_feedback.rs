@@ -204,6 +204,7 @@ pub(super) fn run() {
 	pacer.queue(
 		video::packetize(&frame, &mut sequence, 93_000, 42).unwrap(),
 		now,
+		false,
 	);
 	let (mut sent, mut repairs) = (0, 0);
 	for tick in 0..=500 {

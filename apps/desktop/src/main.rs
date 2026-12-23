@@ -2,6 +2,7 @@
 #[cfg(feature = "demo")]
 mod access_marks_demo;
 mod app_settings;
+mod attention;
 mod audio;
 mod avatars;
 mod cache;
@@ -58,6 +59,7 @@ mod splash;
 mod spotify;
 mod startup;
 mod sticker_upload;
+mod stream_ask;
 mod toggle_setting;
 mod tray_window;
 mod updater;
@@ -651,6 +653,37 @@ fn main() -> eframe::Result {
 		}),
 	)
 }
+/// Notes what Leech started on: its version, the system, the graphics cards and the displays.
+fn note_start(window: &winit::window::Window) {
+	let displays: Vec<String> = window
+		.available_monitors()
+		.map(|monitor| {
+			let size = monitor.size();
+			format!(
+				"{}x{} at {} Hz, {}%",
+				size.width,
+				size.height,
+				monitor
+					.refresh_rate_millihertz()
+					.unwrap_or(0)
+					.div_ceil(1000),
+				(monitor.scale_factor() * 100.0).round()
+			)
+		})
+		.collect();
+	// Asking for the graphics cards takes a while.
+	std::thread::spawn(move || {
+		client_core::journal::note(
+			"app",
+			format!(
+				"Leech {} started on {}; displays: {}",
+				env!("CARGO_PKG_VERSION"),
+				discord_voice::stream_log::system(),
+				displays.join(", ")
+			),
+		);
+	});
+}
 /// Offline updater flow and settings rendering; never opens an account or installs a package.
 #[cfg(feature = "demo")]
 fn demo_check_updates() {
@@ -1062,6 +1095,11 @@ struct Desktop {
 	/// Stream to yourself: captures and decoders behind the windows only this device shows.
 	self_views: self_view::SelfViews,
 	remote: remote::Remote,
+	stream_ask: stream_ask::StreamAsk,
+	/// Keeps the overlays over the desktop above games, while there are any.
+	overlay_keeper: Option<platform::overlay_keeper::Keeper>,
+	/// The journal already says that this share's game may hide them.
+	exclusive_noted: bool,
 	/// Synthetic stream/camera textures the demo view borrows by id.
 	_demo_textures: Vec<egui::TextureHandle>,
 	/// The synthetic screen share, decoded-video shaped (`--demo-call-stream`).
@@ -1880,12 +1918,20 @@ impl Desktop {
 				.filter(|_| !demo)
 				.map(|root| root.join("logs")),
 		);
+		if !demo {
+			perf_stats::watch_panics(
+				local_store::data_dir().ok().map(|root| root.join("logs")),
+				messaging.performance_stats,
+			);
+		}
 		// Present the client the last webview sign-in came from, before any connection.
 		if !demo && let Ok(root) = local_store::data_dir() {
 			identity::load(&root);
 		}
-		// Everyone is told once that statistics are kept and sent, before any line goes.
-		messaging.performance_notice_pending = perf_stats.notice_due();
+		// Asked once whether statistics may be kept and sent, before any line goes. Whoever has
+		// them off has answered: "Keep on" would turn them on.
+		messaging.performance_notice_pending =
+			messaging.performance_stats && perf_stats.notice_due();
 		#[cfg(feature = "demo")]
 		{
 			messaging.performance_notice_pending |=
@@ -2459,6 +2505,7 @@ impl Desktop {
 			.winit_window()
 			.ok_or("Native window unavailable")?
 			.clone();
+		note_start(&window);
 		messaging.hide_window_decorations = cfg!(target_os = "linux") && !window.is_decorated();
 		app_settings.current.hide_window_decorations = messaging.hide_window_decorations;
 		#[cfg(target_os = "windows")]
@@ -2473,6 +2520,12 @@ impl Desktop {
 		let tray_window = {
 			let _runtime = runtime.enter();
 			tray_window::State::default()
+		};
+		#[cfg(feature = "demo")]
+		let tray_window = {
+			let mut window = tray_window;
+			window.parked = demo_offscreen();
+			window
 		};
 		#[cfg(target_os = "macos")]
 		let app_menu = {
@@ -2503,6 +2556,9 @@ impl Desktop {
 			video: video::Video::default(),
 			self_views: self_view::SelfViews::default(),
 			remote: remote::Remote::default(),
+			stream_ask: stream_ask::StreamAsk::default(),
+			overlay_keeper: None,
+			exclusive_noted: false,
 			_demo_textures: demo_textures,
 			_demo_stream: demo_stream,
 			demo_video_autoplay: if std::env::args().any(|arg| arg == "--demo-video-paused") {
@@ -3777,6 +3833,7 @@ impl Desktop {
 					tokio::sync::watch::channel(discord_api::upload::Status::Preparing);
 				let (cancel, _) = tokio::sync::watch::channel(false);
 				if self.uploads.begin_upload(receive, cancel.clone()).is_ok() {
+					self.uploads.sends_message();
 					let request = uploads::UploadRequest {
 						command,
 						source,
@@ -6790,13 +6847,91 @@ impl Desktop {
 			window_blur.set_enabled(transparent && effects.2 > 0);
 		}
 	}
-	/// Windows of Leech's own over the desktop: the remote control request, the other screen
-	/// growing to fullscreen and who watches the stream.
+	/// Keeps what is up over the desktop above everything, games that went fullscreen since
+	/// included, and tells a streamer by sound who comes and goes where nothing can show it.
+	fn keep_overlays(&mut self, viewers: bool, ask: bool) {
+		let sharing = self.messaging.screen.live && self.messaging.screen.show_viewers;
+		let mut above = Vec::new();
+		if viewers || sharing {
+			above.extend(ui::overlay::PRIVATE);
+		}
+		if ask {
+			above.push(ui::overlay::STREAM_REQUEST);
+		}
+		if self.messaging.remote.shows_windows() {
+			above.push(ui::overlay::REQUEST);
+		}
+		if above.is_empty() {
+			self.overlay_keeper = None;
+			self.exclusive_noted = false;
+			return;
+		}
+		if self.overlay_keeper.is_none() {
+			self.overlay_keeper = platform::overlay_keeper::Keeper::start();
+		}
+		let Some(keeper) = &self.overlay_keeper else {
+			return;
+		};
+		let parts = &self.messaging.stream_viewers.parts;
+		keeper.want(platform::overlay_keeper::Wanted {
+			above,
+			parts: viewers.then(|| (ui::overlay::FACES, parts.clone())),
+		});
+		let news = self.messaging.stream_viewers.news_for_sound.take();
+		if !sharing || !keeper.exclusive() {
+			return;
+		}
+		if !std::mem::replace(&mut self.exclusive_noted, true) {
+			client_core::journal::note(
+				"voice",
+				"sharing while a game has the screen in Direct3D fullscreen: who watches may not show over it, sounds tell instead",
+			);
+		}
+		// The ticks of a share starting and ending: short, quiet and under the same switch.
+		let cue = news.map(|joined| {
+			if joined {
+				model::notification_preferences::Sound::Sharing
+			} else {
+				model::notification_preferences::Sound::ShareStopped
+			}
+		});
+		if let Some(cue) = cue.filter(|cue| self.messaging.notification_options.allows(*cue)) {
+			self.messaging.notification_preview = Some(cue);
+		}
+	}
+	/// Tells the one whose stream is watched whether it is on this screen: where the main
+	/// window put it, or its own window.
+	fn stream_place(&self, ctx: &egui::Context) {
+		self.voice.stream_place(|| attention::Place {
+			main: self
+				.messaging
+				.stream_shown
+				.zip(self.window_id())
+				.map(|(shown, window)| {
+					let shown = shown * ctx.pixels_per_point();
+					let sides = [shown.left(), shown.top(), shown.right(), shown.bottom()];
+					(window, sides.map(|side| side.round() as i32))
+				}),
+			popped_out: self.messaging.voice_pip_title(&self.state),
+		});
+	}
+	/// The main window's handle on Windows.
+	fn window_id(&self) -> Option<isize> {
+		use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+		match self.window.window_handle().ok()?.as_raw() {
+			RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+			_ => None,
+		}
+	}
+	/// Windows of Leech's own over the desktop: the remote control request, the one to share
+	/// this screen, the other screen growing to fullscreen and who watches the stream.
 	fn place_overlays(&mut self, ctx: &egui::Context) {
 		let remote = self.messaging.remote.active() || self.messaging.remote.shows_windows();
 		let viewers =
 			self.messaging.screen.show_viewers && self.messaging.stream_viewers.shows_windows();
-		if !remote && !viewers {
+		let ask = self.messaging.stream_ask.shows_windows();
+		self.keep_overlays(viewers, ask);
+		if !remote && !viewers && !ask {
 			return;
 		}
 		let current = self.window.current_monitor();
@@ -6829,6 +6964,9 @@ impl Desktop {
 			platform::overlay_window::prepare(ui::overlay::OPENING, place, false, false);
 			platform::overlay_window::prepare(ui::overlay::REQUEST, None, false, false);
 		}
+		if ask {
+			platform::overlay_window::prepare(ui::overlay::STREAM_REQUEST, None, false, false);
+		}
 		if viewers {
 			for title in ui::overlay::PRIVATE {
 				// The offline preview's show up in its screenshots.
@@ -6837,7 +6975,7 @@ impl Desktop {
 		}
 		// They show while Leech is minimized or in the tray, where nothing is drawn otherwise.
 		if (self.tray_window.hidden || self.window.is_minimized() == Some(true))
-			&& (viewers || self.messaging.remote.shows_windows())
+			&& (viewers || ask || self.messaging.remote.shows_windows())
 		{
 			ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
 		}
@@ -7219,8 +7357,18 @@ impl eframe::App for Desktop {
 		for command in remote.commands {
 			self.command(command);
 		}
-		if remote.focus {
+		let ask = self
+			.stream_ask
+			.poll(&mut self.messaging, &mut self.state, ctx);
+		for command in ask.commands {
+			self.command(command);
+		}
+		if remote.focus || ask.focus {
 			self.tray_window.show(ctx);
+		}
+		if remote.aside {
+			let window = egui::ViewportId::ROOT;
+			ctx.send_viewport_cmd_to(window, egui::ViewportCommand::Minimized(true));
 		}
 		self.place_overlays(ctx);
 		let audio = self.audio.poll();
@@ -7310,7 +7458,9 @@ impl eframe::App for Desktop {
 			self.messaging.show_voice_pip(&ctx, &mut self.state);
 			self.messaging.self_views.show(&ctx);
 			self.messaging.show_remote(&ctx, &self.state);
+			self.messaging.show_stream_ask(&ctx, &self.state);
 			self.messaging.show_stream_viewers(&ctx, &self.state);
+			self.stream_place(&ctx);
 			return;
 		}
 		let title_bar_height = if self.login.is_some() || self.login_preview {
@@ -7396,7 +7546,7 @@ impl eframe::App for Desktop {
 			self.clipboard = None;
 		}
 		if !can_attach {
-			self.uploads.cancel();
+			self.uploads.attach_denied();
 		}
 		self.uploads.poll(
 			self.state.generation,
@@ -7467,7 +7617,8 @@ impl eframe::App for Desktop {
 		if let Some(result) = self.uploads.take_public_result() {
 			self.messaging.external_upload.complete(result);
 		}
-		self.messaging.upload_busy = self.uploads.busy() || self.clipboard.is_some();
+		self.messaging.upload_busy = self.clipboard.is_some()
+			|| (self.uploads).holds(self.state.generation, self.state.selected);
 		self.messaging.attach_busy = !self.uploads.accepting();
 		self.messaging.attachment_loading = self.uploads.loading();
 		if let Some(notice) = self.uploads.take_notice() {
@@ -7700,9 +7851,12 @@ impl eframe::App for Desktop {
 			if self.app_settings.state.failed {
 				self.messaging.notification_sound_status = "Could not save device notification settings. Changes apply only until restart.";
 			}
+			self.messaging.stream_shown = None;
 			let mut commands = self.messaging.show(ui, &mut self.state);
 			self.messaging.show_remote(&ctx, &self.state);
+			self.messaging.show_stream_ask(&ctx, &self.state);
 			self.messaging.show_stream_viewers(&ctx, &self.state);
+			self.stream_place(&ctx);
 			self.extensions.cancel_stale_message_events(&self.state);
 			self.choose_interaction_files(&ctx);
 			if let Some(command) = self.captcha.sync(
@@ -7808,7 +7962,7 @@ impl eframe::App for Desktop {
 			if !self.state.selected.is_some_and(|channel| {
 				self.state.can_attach(channel) || self.state.can_attach_post(channel)
 			}) {
-				self.uploads.cancel();
+				self.uploads.attach_denied();
 			}
 			if let Some(index) = self.messaging.host_attachment_requested.take()
 				&& let Some(channel) = self.state.selected
@@ -7870,7 +8024,7 @@ impl eframe::App for Desktop {
 				}
 			}
 			if std::mem::take(&mut self.messaging.remove_attachment_requested) {
-				self.uploads.remove();
+				self.uploads.drop_staged();
 				self.messaging.attachment = None;
 				self.messaging.attachment_files.clear();
 				self.messaging.attachment_previews.clear();
@@ -7894,6 +8048,7 @@ impl eframe::App for Desktop {
 					self.state.demo,
 				) {
 				self.state.status = error;
+				self.messaging.refuse("image", error);
 			}
 			if let Some(request) = self.messaging.attachment_paste_requested.take()
 				&& let Some(channel) = self.state.selected
@@ -7924,6 +8079,7 @@ impl eframe::App for Desktop {
 					self.window.clone(),
 				) {
 				self.state.status = error;
+				self.messaging.refuse("attach", error);
 			}
 			if std::mem::take(&mut self.messaging.downloads().dismiss_requested) {
 				self.downloads.dismiss();
@@ -7942,6 +8098,7 @@ impl eframe::App for Desktop {
 					self.window.clone(),
 				) {
 				self.state.status = error;
+				self.messaging.refuse("download", error);
 			}
 			if let Some(attachment) = self.messaging.downloads().copy_request.take()
 				&& !self.state.demo
@@ -7951,6 +8108,7 @@ impl eframe::App for Desktop {
 						.start_copy(attachment, self.runtime.handle(), &ctx)
 			{
 				self.state.status = error;
+				self.messaging.refuse("copy file", error);
 			}
 			if let Some(attachment) = self.messaging.downloads().request.take()
 				&& !self.state.demo
@@ -7962,6 +8120,7 @@ impl eframe::App for Desktop {
 					self.window.clone(),
 				) {
 				self.state.status = error;
+				self.messaging.refuse("download", error);
 			}
 
 			if let Some(scope) = self.messaging.take_profile_picture_request() {
@@ -8378,17 +8537,23 @@ impl eframe::App for Desktop {
 		self.frame_metrics.finish();
 		if let Some(summary) = self.perf_stats.finish(
 			self.messaging.performance_stats,
+			self.messaging.screen_name(&self.state),
 			&self.messaging.gpu_adapter,
 			self.monitor_period,
 		) {
 			self.messaging.updates.performance = summary;
 		}
-		if self.messaging.performance_notice_shown {
-			self.perf_stats.notice_shown();
+		// Only once the choice itself is saved: otherwise the next launch asks again.
+		if self.messaging.performance_notice_answered && !self.app_settings.state.needs_attention()
+		{
+			self.perf_stats.notice_answered();
 		}
+		// Unreadable settings may hold a "Turn off", so nothing goes until they load.
 		self.perf_stats.send(
 			&self.runtime,
-			self.messaging.performance_stats && !self.messaging.performance_notice_pending,
+			self.messaging.performance_stats
+				&& !self.messaging.performance_notice_pending
+				&& self.app_settings.loaded,
 		);
 	}
 }

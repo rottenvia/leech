@@ -29,6 +29,8 @@ mod channel_menu;
 mod channel_permissions;
 #[cfg(test)]
 mod channel_welcome_tests;
+#[cfg(test)]
+mod click_through;
 mod components;
 mod composer_text;
 #[cfg(any(test, all(debug_assertions, feature = "demo")))]
@@ -82,6 +84,7 @@ mod profiles;
 mod slash_builtin;
 mod slash_commands;
 mod stickers;
+pub mod stream_ask;
 pub mod stream_viewers;
 /// Synthetic global profile used exclusively by the desktop's offline command adapter.
 #[cfg(any(test, feature = "demo"))]
@@ -428,6 +431,10 @@ pub struct MessagingUi {
 	pub remote: remote::Remote,
 	/// Who watches this device's share, over the desktop.
 	pub stream_viewers: stream_viewers::StreamViewers,
+	/// Asking someone in the call to share their screen, or being asked.
+	pub stream_ask: stream_ask::StreamAsk,
+	/// Where the main window showed the watched stream in its last frame, in points.
+	pub stream_shown: Option<egui::Rect>,
 	/// The monitors those windows of Leech's own go on; the desktop keeps them current.
 	pub monitors: overlay::Monitors,
 	/// The main window is minimized, hidden to the tray or closing: nothing in it shows.
@@ -502,10 +509,10 @@ pub struct MessagingUi {
 	pub restore_ms: u32,
 	/// Keep performance statistics and send them to Leech's developer.
 	pub performance_stats: bool,
-	/// The one-time performance statistics notice is still to be shown or answered.
+	/// The one-time performance statistics notice still waits for an answer.
 	pub performance_notice_pending: bool,
-	/// The notice was on screen this session, so it counts as shown.
-	pub performance_notice_shown: bool,
+	/// One of the notice's buttons was pressed this session.
+	pub performance_notice_answered: bool,
 	/// The conversation shown and when the switch to it began, for the content fade.
 	conversation_fade: Option<(Option<Id>, f64)>,
 	/// Session-only visibility of the selected guild voice channel's chat.
@@ -544,6 +551,8 @@ pub struct MessagingUi {
 	pub voice_processing: model::voice_settings::VoiceProcessing,
 	pub voice_preview_requested: bool,
 	pub voice_preview_level: Option<f32>,
+	/// A level meter was drawn since the desktop last looked, so it wants a fresh reading.
+	pub voice_level_wanted: bool,
 	pub voice_preview_status: &'static str,
 	/// Device-local application shortcuts; the desktop host mirrors the global binding.
 	pub keybinds: model::Keybinds,
@@ -839,6 +848,49 @@ impl MessagingUi {
 		if let Err(error) = self.settings.editor.accept_avatar(ctx, request, result) {
 			self.toasts.push(design::Level::Error, error);
 		}
+	}
+	/// What Leech shows now, as a fixed name for the journal.
+	pub fn screen_name(&self, state: &State) -> &'static str {
+		if state.user.is_none() {
+			"the sign-in"
+		} else if self.settings.open {
+			"settings"
+		} else if self.server_settings.is_open() {
+			"server settings"
+		} else if self.search.results_visible(state) {
+			"search results"
+		} else {
+			match state.selected.and_then(|id| state.channel(id)) {
+				None => "the friends page",
+				Some(channel) if matches!(channel.kind, 2 | 13) => "a voice channel",
+				Some(channel) if matches!(channel.kind, 15 | 16) => "a forum",
+				Some(_) if state.voice.active.is_some() => "a conversation, in a call",
+				Some(_) => "a conversation",
+			}
+		}
+	}
+	/// Says over the window why a click did nothing: `state.status` is only drawn at sign-in.
+	/// `reason` is one of the app's own texts, never a name or a message.
+	pub fn refuse(&mut self, button: &'static str, reason: &str) {
+		client_core::journal::note("click", format!("{button} refused: {reason}"));
+		self.toasts
+			.push(design::Level::Warning, i18n::translate_if_key(reason));
+	}
+	/// Runs an action the client may refuse, which it explains in `state.status`.
+	fn attempt<T>(
+		&mut self,
+		state: &mut State,
+		button: &'static str,
+		action: impl FnOnce(&mut State) -> Option<T>,
+	) -> Option<T> {
+		let before = std::mem::take(&mut state.status);
+		let done = action(state);
+		if state.status.is_empty() {
+			state.status = before;
+		} else if done.is_none() {
+			self.refuse(button, state.status);
+		}
+		done
 	}
 	pub fn take_group_icon_request(&mut self) -> Option<(u64, Id, u64)> {
 		self.group_menu.icon_request.take()
@@ -2649,21 +2701,28 @@ impl MessagingUi {
 						}
 					}
 					ui.add_space(4.0);
+					// A voice channel shows who is in it on its stage; no list opens beside that.
 					if !dm
-						&& icons::toggle(
-							ui,
-							icons::Icon::People,
-							32.0,
-							show_members,
-							&language.text("show-member-list"),
-						)
-						.clicked()
+						&& !selected_voice && icons::toggle(
+						ui,
+						icons::Icon::People,
+						32.0,
+						show_members,
+						&language.text("show-member-list"),
+					)
+					.clicked()
 					{
+						// Search results take the members' place, so asking for the members
+						// closes them.
+						let searching = self.search.results_visible(state);
+						if searching {
+							self.search.open = false;
+						}
 						if wide_members {
 							let shown = self.members_preference(state);
-							*shown = !*shown;
+							*shown = searching || !*shown;
 						} else {
-							self.members_narrow_open = !self.members_narrow_open;
+							self.members_narrow_open = searching || !self.members_narrow_open;
 						}
 					}
 					let pins_open = self.search.open && self.search.pins();
@@ -2864,15 +2923,18 @@ impl MessagingUi {
 			} else if !state.drafts.contains_key(&channel) && state.drafts.len() >= 64 {
 				state.status =
 					"Draft budget full. Clear an existing draft before restoring pending text";
+				self.refuse("restore message", state.status);
 			} else if state.drafts.get(&channel).is_none_or(String::is_empty) {
 				let pending = state.pending.remove(index);
 				if !pending.attachments.is_empty() {
 					state.status = "Text restored; reselect the attachment before sending again";
+					self.refuse("restore message", state.status);
 				}
 				state.drafts.insert(channel, pending.content);
 				self.draft_changes.push(channel);
 			} else {
 				state.status = "Keep or clear the existing draft before restoring pending text";
+				self.refuse("restore message", state.status);
 			}
 		}
 	}
@@ -2889,12 +2951,16 @@ impl MessagingUi {
 			return;
 		}
 		let draft = state.drafts.get(&channel).map_or("", String::as_str);
+		if self.selected_files().is_empty() && draft.trim().is_empty() {
+			return;
+		}
 		if self.selected_files().is_empty()
 			&& let Some(assets) = model::ImageShare::markdown_only(draft)
 		{
 			if !state.can_attach(channel) {
 				state.status =
 					"Attaching images is unavailable here; add text to send a named link.";
+				self.refuse("send", state.status);
 				return;
 			}
 			self.image_share_requested =
@@ -2909,13 +2975,11 @@ impl MessagingUi {
 		} else {
 			None
 		};
-		if let Some(command) = state.prepare_send_with_attachments(
-			&self
-				.selected_files()
-				.iter()
-				.map(|(name, _)| name.as_str())
-				.collect::<Vec<_>>(),
-		) {
+		let files = self.selected_files();
+		let names: Vec<_> = files.iter().map(|(name, _)| name.as_str()).collect();
+		if let Some(command) = self.attempt(state, "send", |state| {
+			state.prepare_send_with_attachments(&names)
+		}) {
 			// Consume this selection once, before desktop dispatch.
 			self.stage_pending_upload(ctx, &command);
 			self.timeline.follow_latest(state);
@@ -3076,6 +3140,7 @@ impl MessagingUi {
 		if !editing_here && !state.can_compose(channel) {
 			if self.pending_mention.take().is_some() {
 				state.status = "You don't have permission to mention anyone in this channel.";
+				self.refuse("mention", state.status);
 			}
 			// Returning to an edit must restore its focus after visiting a read-only channel.
 			self.composer_edit = None;
@@ -3411,6 +3476,7 @@ impl MessagingUi {
 				self.pasted_text_frame = Some(ctx.cumulative_frame_nr());
 			} else {
 				state.status = "Paste cancelled; focus the message and paste again";
+				self.refuse("paste", state.status);
 			}
 		} else if paste_enabled && self.pasted_text_frame != Some(ctx.cumulative_frame_nr()) {
 			let mut request = AttachmentPaste {
@@ -3459,12 +3525,14 @@ impl MessagingUi {
 					.is_some_and(|text| text.len() > MAX_DRAFT_BYTES)
 				{
 					state.status = "Pasted text exceeds the draft limit";
+					self.refuse("paste", state.status);
 				} else if request
 					.image
 					.as_ref()
 					.is_some_and(|image| image.pixels.len() > 4 * 1024 * 1024)
 				{
 					state.status = "Paste an image with at most 4 million pixels";
+					self.refuse("paste", state.status);
 				} else {
 					self.attachment_paste_requested = Some(request);
 					self.upload_busy = true;
@@ -3747,19 +3815,19 @@ impl MessagingUi {
                             },
                             Some(emoji_picker::Pick::React(_, _) | emoji_picker::Pick::Choose(_)) => None,
                             Some(emoji_picker::Pick::Sticker(sticker)) => {
-                                if editing_here { state.status = "Finish or cancel the edit before sending a sticker."; }
-                                else if self.upload_busy { state.status = "Wait for the upload before sending a sticker."; }
-                                else if let Some(command) = state.prepare_sticker_send(&sticker) { self.timeline.follow_latest(state); commands.push(command); }
+                                if editing_here { state.status = "Finish or cancel the edit before sending a sticker."; self.refuse("sticker", state.status); }
+                                else if self.upload_busy { state.status = "Wait for the upload before sending a sticker."; self.refuse("sticker", state.status); }
+                                else if let Some(command) = self.attempt(state, "sticker", |state| state.prepare_sticker_send(&sticker)) { self.timeline.follow_latest(state); commands.push(command); }
                                 None
                             },
                             Some(emoji_picker::Pick::Send(url)) => {
                                 if editing_here {
-                                    state.status = "Finish or cancel the edit before sending a GIF.";
+                                    state.status = "Finish or cancel the edit before sending a GIF."; self.refuse("gif", state.status);
                                 } else if self.upload_busy || !state.can_send(channel) {
-                                    state.status = "Sending is unavailable with the current connection or permissions";
+                                    state.status = "Sending is unavailable with the current connection or permissions"; self.refuse("gif", state.status);
                                 } else {
                                     let saved = state.drafts.insert(channel, url);
-                                    let command = state.prepare_send();
+                                    let command = self.attempt(state, "gif", State::prepare_send);
                                     match saved {
                                         Some(saved) => {
                                             state.drafts.insert(channel, saved);
@@ -3832,7 +3900,7 @@ impl MessagingUi {
 							None => {}
 							Some(MentionWrite::Inserted) => mention_changed = true,
 							Some(MentionWrite::DidNotFit) => {
-								state.status = "Mention will not fit. Shorten this message or free draft space.";
+								state.status = "Mention will not fit. Shorten this message or free draft space."; self.refuse("mention", state.status);
 							}
 						}
 						if let Some(pick) = pick {
@@ -3849,7 +3917,7 @@ impl MessagingUi {
                                 mention_changed = true;
                             } else {
                                 state.status =
-                                    "Emoji will not fit. Shorten this message or free draft space.";
+                                    "Emoji will not fit. Shorten this message or free draft space."; self.refuse("emoji", state.status);
                             }
                         }
                         if let Some(pick) = slash_pick
@@ -3899,7 +3967,7 @@ impl MessagingUi {
                                 edit_state.store(ctx, composer_id);
                                 mention_changed = true;
                             } else {
-                                state.status = "Formatting will not fit. Shorten this message or free draft space.";
+                                state.status = "Formatting will not fit. Shorten this message or free draft space."; self.refuse("formatting", state.status);
                             }
                         }
                         let rich_layout = &mut self.composer_layout;
@@ -4072,7 +4140,7 @@ impl MessagingUi {
                                     }
                                     commands.push(command);
                                 } else {
-                                    state.status = "Edit kept. Wait for your current message and connection, and enter nonempty text.";
+                                    state.status = "Edit kept. Wait for your current message and connection, and enter nonempty text."; self.refuse("edit", state.status);
                                 }
                             } else if self.send_application_command(state, channel, commands)
                                 || self.handle_builtin_slash(state, channel, ctx, commands) {
@@ -4371,6 +4439,7 @@ impl MessagingUi {
 		if mention_waiting && !composer_open {
 			self.pending_mention = None;
 			state.status = "This view has no message box, so the mention was not added.";
+			self.refuse("mention", state.status);
 		}
 		if self.editing.is_none()
 			&& let Some(index) = state
@@ -4400,7 +4469,8 @@ impl MessagingUi {
 		// A server joined from an invite opens as soon as the Gateway delivers it.
 		commands.extend(state.navigate_after_join());
 		if let Some(action) = self.poll_creator.show(ui.ctx(), state, &mut self.avatars)
-			&& let Some(command) = state.prepare_poll(None, action)
+			&& let Some(command) =
+				self.attempt(state, "poll", |state| state.prepare_poll(None, action))
 		{
 			commands.push(command);
 		}
@@ -4513,7 +4583,10 @@ impl MessagingUi {
 			match state.open_chat_link(link.guild, link.channel, link.message) {
 				Ok(Some(command)) => commands.push(command),
 				Ok(None) => {}
-				Err(message) => state.status = message,
+				Err(message) => {
+					state.status = message;
+					self.refuse("message link", message);
+				}
 			}
 		}
 		markdown::confirm_external_link(
@@ -4604,6 +4677,7 @@ impl MessagingUi {
 			ui.painter()
 				.rect_filled(ui.available_rect_before_wrap(), 0, background.base);
 		}
+		self.channel_menu.begin(state.generation);
 		let navigation = egui::Panel::left("navigation")
 			.resizable(true)
 			.show_separator_line(!design::has_window_background(ui) && !floating)
@@ -5183,8 +5257,9 @@ impl MessagingUi {
 							&mut self.scroll,
 						);
 						if let Some((id, action)) = self.timeline.poll_action.take()
-							&& let Some(command) = state.prepare_poll(Some(id), action)
-						{
+							&& let Some(command) = self.attempt(state, "poll", |state| {
+								state.prepare_poll(Some(id), action)
+							}) {
 							commands.push(command);
 						}
 						if let Some(id) = self.timeline.sticker_request.take() {
@@ -5234,8 +5309,9 @@ impl MessagingUi {
 							&mut commands,
 						);
 						if let Some((channel, message)) = self.timeline.quick_delete.take()
-							&& let Some(command) = state.prepare_delete(channel, message)
-						{
+							&& let Some(command) = self.attempt(state, "delete", |state| {
+								state.prepare_delete(channel, message)
+							}) {
 							commands.push(command);
 						}
 						if let Some(id) = self.timeline.remove_preserved.take() {
@@ -5336,8 +5412,9 @@ impl MessagingUi {
 			commands.push(state.clear_archives());
 		}
 		if let Some((channel, message, pinned)) = self.timeline.pin_request.take()
-			&& let Some(command) = state.prepare_pin(channel, message, pinned)
-		{
+			&& let Some(command) = self.attempt(state, "pin", |state| {
+				state.prepare_pin(channel, message, pinned)
+			}) {
 			commands.push(command);
 		}
 		if let Some(channel) = state.pins_changed.take()
@@ -5492,6 +5569,9 @@ impl MessagingUi {
 			}
 		}
 
+		if let Some(reason) = self.timeline.missing.take() {
+			self.refuse("message link", reason);
+		}
 		if let Some(message) = self.timeline.forward_request.take() {
 			self.forwarding.open(state, message);
 		}
@@ -5538,7 +5618,9 @@ impl MessagingUi {
 		}
 		if let Some((message, emoji)) = self.timeline.reaction.take() {
 			if let Some(emoji) = emoji {
-				if let Some(command) = state.prepare_reaction(message, emoji) {
+				if let Some(command) = self.attempt(state, "reaction", |state| {
+					state.prepare_reaction(message, emoji)
+				}) {
 					commands.push(command);
 				}
 			} else {
@@ -5786,7 +5868,9 @@ impl MessagingUi {
 			}
 			match confirm.show(&ctx) {
 				Some(dialog::Choice::Confirmed) => {
-					if let Some(command) = state.prepare_delete(channel, message) {
+					if let Some(command) = self.attempt(state, "delete", |state| {
+						state.prepare_delete(channel, message)
+					}) {
 						commands.push(command);
 					}
 					self.deleting = None;

@@ -80,6 +80,9 @@ pub(crate) struct Avatars {
 	attempts: HashMap<String, (Instant, bool)>,
 	requests: Vec<String>,
 	media: media::MediaLibrary,
+	/// Colourless copies of the avatars in the stream viewers' column, made as their pictures
+	/// load; `None` while one is asked for.
+	greys: HashMap<String, Option<TextureHandle>>,
 }
 
 impl Animation {
@@ -434,6 +437,18 @@ impl Avatars {
 			return;
 		};
 		self.attempts.remove(&key);
+		if let Some(grey) = self.greys.get_mut(&key) {
+			let mut image = image.clone();
+			for pixel in &mut image.pixels {
+				let light = (u32::from(pixel.r()) * 54
+					+ u32::from(pixel.g()) * 183
+					+ u32::from(pixel.b()) * 19)
+					/ 256;
+				let light = light as u8;
+				*pixel = egui::Color32::from_rgba_premultiplied(light, light, light, pixel.a());
+			}
+			*grey = Some(ctx.load_texture("grey-avatar", image, egui::TextureOptions::LINEAR));
+		}
 		let (textures, bytes, limit, byte_limit) = if key.starts_with("emoji-") {
 			(
 				&mut self.emoji_textures,
@@ -1458,6 +1473,46 @@ impl Avatars {
 			}
 			self.paint_decoration(ui, user, size, rect, demo);
 		}
+	}
+	/// Paints a colourless copy of `user`'s avatar over it. The first call only asks for it,
+	/// so call this from the start, at no `opacity`, to have it at hand.
+	pub(crate) fn paint_grey(
+		&mut self,
+		ui: &egui::Ui,
+		user: &User,
+		rect: egui::Rect,
+		demo: bool,
+		opacity: f32,
+	) {
+		let key = if demo {
+			format!("preview-{}", user.id)
+		} else {
+			user.avatar_key()
+		};
+		if let Some(grey) = self.greys.get(&key) {
+			if let Some(grey) = grey
+				&& opacity > 0.0
+			{
+				let tint = egui::Color32::WHITE.gamma_multiply(opacity);
+				let radius = (rect.width() * 0.5) as u8;
+				paint_texture(ui, grey, rect, radius, false, tint);
+			}
+			return;
+		}
+		// As many as one column can ever hold.
+		if self.greys.len() < 64 {
+			self.greys.insert(key.clone(), None);
+			if !demo {
+				// Its picture loads once more, from the disk, and stays up meanwhile.
+				self.request(key);
+			} else if let Some((_, texture)) = self.textures.remove(&key) {
+				// The preview draws its own again.
+				self.bytes -= texture.byte_size();
+			}
+		}
+	}
+	pub(crate) fn forget_greys(&mut self) {
+		self.greys.clear();
 	}
 	pub fn show(
 		&mut self,

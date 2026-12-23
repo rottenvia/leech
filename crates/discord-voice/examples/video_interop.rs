@@ -115,7 +115,7 @@ fn main() {
 		let now = tokio::time::Instant::now();
 		let packets = video::packetize(&noisy, &mut sequence, 90_000, 42).unwrap();
 		let total = packets.len();
-		pacer.queue(packets, now);
+		pacer.queue(packets, now, false);
 		let mut sent = 0;
 		let mut receiver = stream_playback::video_receive::Receivers::default();
 		receiver.announce(1, 42).unwrap();
@@ -153,6 +153,7 @@ fn main() {
 		pacer.queue(
 			video::packetize(&encrypted, &mut sequence, 93_000, 42).unwrap(),
 			now,
+			false,
 		);
 		pacer.clear(); // Rekey/cancellation must discard every pending encrypted fragment.
 		assert!(pacer.is_empty());

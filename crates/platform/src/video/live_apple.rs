@@ -298,7 +298,7 @@ unsafe extern "C-unwind" fn output_frame(
 	}
 	// SAFETY: VideoToolbox keeps the image buffer alive for the duration of the callback.
 	match unsafe { apple::copy_nv12(&*image) } {
-		Ok(picture) => (output.sink)(picture),
+		Ok(picture) => (output.sink)(&picture),
 		Err(error) => output.error = Some(error),
 	}
 }

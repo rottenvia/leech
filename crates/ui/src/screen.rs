@@ -48,7 +48,7 @@ pub struct ScreenUi {
 	/// Who watches the share shows over the desktop while it runs.
 	pub show_viewers: bool,
 	pub tab: Tab,
-	/// Opened by a right click while live: Stream to yourself alone, without tabs.
+	/// Opened from the share button's menu: Stream to yourself alone, without tabs.
 	local_only: bool,
 	/// The screen or window chosen on the Stream to yourself page.
 	local_selected: Option<SourceId>,
@@ -91,11 +91,14 @@ impl ScreenUi {
 			self.open_picker(state, false);
 		}
 	}
-	/// The share button's right click: while a share is starting or live, Stream to yourself
-	/// alone. Otherwise the left click covers both pages.
+	/// Stream to yourself alone, from the share button's menu. It never touches a running share.
 	pub(crate) fn launch_local(&mut self, state: &State) {
-		if self.busy {
-			self.open_picker(state, true);
+		self.open_picker(state, true);
+	}
+	/// Someone asked for a stream and this device's user said yes: they choose what, if anything.
+	pub fn answer_ask(&mut self, state: &State) {
+		if !self.busy {
+			self.open_picker(state, false);
 		}
 	}
 	fn open_picker(&mut self, state: &State, local_only: bool) {
@@ -799,12 +802,13 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn left_click_stops_a_live_share_and_right_click_opens_only_stream_to_yourself() {
+	fn left_click_stops_a_live_share_and_the_menu_opens_only_stream_to_yourself() {
 		let state = test_support::call_demo_state();
 		let mut screen = ScreenUi::default();
-		// Not live: right click does nothing, left click opens both pages on Go Live.
+		// Not live: the menu opens one page, a left click both, on Go Live.
 		screen.launch_local(&state);
-		assert!(!screen.open);
+		assert!(screen.open && screen.local_only && screen.tab == Tab::OnlyMe);
+		screen.open = false;
 		screen.launch(&state);
 		assert!(screen.open && !screen.local_only && screen.tab == Tab::GoLive);
 		screen.open = false;

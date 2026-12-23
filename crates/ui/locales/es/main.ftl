@@ -3510,7 +3510,7 @@ settings-storage-page-messages-and-drafts-are-cached-on-this-device-inside-bound
 # Context: storage_page
 settings-storage-page-removes-cached-messages-and-media-drafts-and-your-login-stay = Elimina mensajes y medios almacenados en caché. Los borradores y su inicio de sesión permanecen.
 # Context: storage_page
-settings-storage-page-leech-does-not-collect-telemetry-or-upload-diagnostics-discord-retains = Leech no recopila telemetría ni carga diagnósticos. Discord retiene datos del lado del servicio de acuerdo con sus propias políticas.
+settings-storage-page-statistics-and-discord-data = Leech envía estadísticas de rendimiento y lo que falló a su desarrollador; puedes desactivarlo en Ajustes → Actualizaciones. Nunca envía mensajes, nombres, servidores ni canales. Discord retiene datos del lado del servicio de acuerdo con sus propias políticas.
 # Context: storage_page
 settings-storage-page-your-privacy = Tu privacidad
 # Context: cosmetic_settings
@@ -3963,23 +3963,19 @@ updates-update-settings-download-updates-in-the-background-restart-when-you-are-
 # Context: performance_statistics
 updates-performance-statistics = Estadísticas de rendimiento
 # Context: performance_statistics
-updates-performance-statistics-description = Guardar el tiempo de inicio, los tiempos de fotograma, el uso de memoria y la calidad de la transmisión, y enviarlos al desarrollador de Leech. Los diagnósticos copiados los incluyen. También se envían los eventos de conexión, para rastrear cierres de sesión y llamadas caídas.
+updates-performance-statistics-description = Guardar el tiempo de inicio, los tiempos de fotograma, el uso de memoria y la calidad de la transmisión, y enviarlos al desarrollador de Leech. Los diagnósticos copiados los incluyen. También se envían eventos de conexión, cierres inesperados, bloqueos, problemas de audio y clics rechazados, para rastrear qué falló.
 # Context: performance_statistics
 updates-performance-notice-title = Estadísticas de rendimiento
 # Context: performance_statistics
-updates-performance-notice-body = Leech guarda estadísticas de rendimiento y las envía a su desarrollador para descubrir y corregir lo que lo hace lento:
+updates-performance-notice-body = Leech envía a su desarrollador cómo funciona: su velocidad, uso de memoria y calidad de las transmisiones, su versión, y tu sistema, tarjetas gráficas y pantallas.
 # Context: performance_statistics
-updates-performance-notice-speed = Tiempo de inicio, tiempos de fotograma y uso de memoria
+updates-performance-notice-events = También anota conexiones, cierres inesperados, bloqueos, clics rechazados, cambios de dispositivos de audio y actualizaciones, para encontrar y corregir problemas.
 # Context: performance_statistics
-updates-performance-notice-streams = Calidad de la transmisión, resumida por transmisión: fotogramas por segundo, tiempo de codificación, tasa de bits, pérdida de paquetes y latencia
+updates-performance-notice-never = Nunca mensajes, nombres, tokens, ID de Discord, audio ni vídeo.
 # Context: performance_statistics
-updates-performance-notice-system = La versión de Leech, el sistema, la tarjeta gráfica y la frecuencia de la pantalla
+updates-performance-notice-later = Puedes cambiarlo más tarde en Ajustes → Actualizaciones.
 # Context: performance_statistics
-updates-performance-notice-connection = Eventos de conexión: inicios de sesión, desconexiones, códigos de error de Discord y por qué terminó una sesión o llamada
-# Context: performance_statistics
-updates-performance-notice-never = Nunca mensajes, nombres, servidores, canales, datos de la cuenta, audio ni vídeo. Desactívalo cuando quieras en Ajustes → Actualizaciones.
-# Context: performance_statistics
-updates-performance-notice-got-it = Entendido
+updates-performance-notice-keep = Dejar activado
 # Context: performance_statistics
 updates-performance-notice-turn-off = Desactivar
 # Context: updater_status
@@ -4173,7 +4169,7 @@ voice-device-default = Valor predeterminado del sistema
 # Context: frame
 voice-frame-open-voice = voz abierta
 # Context: gain_controls
-voice-gain-controls-100-is-the-original-level-higher-levels-may-distort = 100% es el nivel original. Los niveles más altos pueden distorsionar.
+voice-gain-controls-100-is-the-original-level = 100% es el nivel original.
 # Context: labels
 voice-labels-choose-camera = Elige cámara
 # Context: live_badge
@@ -4186,8 +4182,6 @@ voice-live-badge-streaming = Transmisión
 voice-microphone-preview-controls-hear-yourself-through-your-selected-speakers-use-headphones-to-avoid = Escúchate a ti mismo a través de los oradores seleccionados. Utilice auriculares para evitar comentarios.
 # Context: microphone_preview_controls
 voice-microphone-preview-controls-input-level = Nivel de entrada
-# Context: microphone_preview_controls
-voice-microphone-preview-controls-leave-the-call-to-test-your-microphone-locally = Deje la llamada para probar su micrófono localmente.
 # Context: microphone_preview_controls
 voice-microphone-preview-controls-microphone-test = Prueba de micrófono
 # Context: microphone_preview_controls

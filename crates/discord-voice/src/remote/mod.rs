@@ -1215,6 +1215,7 @@ mod tests {
 			let viewer = Viewer::start(viewer_link, &handle, || {}).unwrap();
 			let host = Host::start(
 				host_link,
+				"Test",
 				HostConfig {
 					permission: Some(Permission::Keyboard),
 					paused: true,
@@ -1275,6 +1276,7 @@ mod tests {
 			let viewer = Viewer::start(viewer_link, &handle, || {}).unwrap();
 			let host = Host::start(
 				host_link,
+				"Test",
 				HostConfig {
 					permission: Some(Permission::Full),
 					paused: false,

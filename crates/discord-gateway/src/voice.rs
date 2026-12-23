@@ -97,7 +97,13 @@ impl Calls {
 			clients: model::ClientPlatforms::default(),
 		})
 	}
-	pub(super) fn snapshot(&self, guild: &mut GuildDto, partial: bool) -> Result<Event, Failure> {
+	/// Who is in voice in one server. Rows past a bound are dropped, never the session: the
+	/// roster only shows who is where and is read again on reconnect.
+	///
+	/// A guild payload after sign-in may leave its voice states out (unofficial). That says
+	/// nothing about who is in voice, so it must not clear the people already listed.
+	pub(super) fn snapshot(&self, guild: &mut GuildDto, partial: bool) -> Event {
+		let partial = partial || guild.voice_states.is_empty();
 		let members = self.members(std::mem::take(&mut guild.members));
 		let mut participants = Vec::new();
 		let mut bytes = 0;
@@ -110,9 +116,7 @@ impl Calls {
 				continue;
 			}
 			if participants.len() == voice::MAX_ROSTER {
-				return Err(Failure::CapacityAt(
-					"Voice roster participant limit exceeded",
-				));
+				break;
 			}
 			let participant = participant(&state);
 			let member = state
@@ -125,17 +129,17 @@ impl Calls {
 				participant,
 				member,
 			};
-			bytes += entry.bytes();
-			if bytes > voice::MAX_ROSTER_BYTES {
-				return Err(Failure::CapacityAt("Voice roster byte limit exceeded"));
+			if bytes + entry.bytes() > voice::MAX_ROSTER_BYTES {
+				continue;
 			}
+			bytes += entry.bytes();
 			participants.push(entry);
 		}
-		Ok(Event::Voice(voice::Event::Snapshot {
+		Event::Voice(voice::Event::Snapshot {
 			partial,
 			guild: Some(guild.id),
 			participants,
-		}))
+		})
 	}
 	pub(super) fn passive(
 		&mut self,
@@ -802,12 +806,18 @@ mod tests {
 				.voice_states
 				.push(decode(br#"{"channel_id":"20","user_id":"5000"}"#).unwrap());
 			let Event::Voice(voice::Event::Snapshot { participants, .. }) =
-				calls.snapshot(&mut guild, true).unwrap()
+				calls.snapshot(&mut guild, true)
 			else {
 				panic!()
 			};
 			assert_eq!(participants.len(), 1);
 			assert!(participants[0].member.is_none());
+			// A later guild payload without voice states keeps the people already listed.
+			let mut refresh: GuildDto = decode(br#"{"id":"10"}"#).unwrap();
+			assert!(matches!(
+				calls.snapshot(&mut refresh, false),
+				Event::Voice(voice::Event::Snapshot { partial: true, .. })
+			));
 			let long = "\u{754c}".repeat(128);
 			let retained = calls.members((1..=3000u64).map(|id| member(id, &long)).collect());
 			assert!(!retained.is_empty());

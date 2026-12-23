@@ -3539,7 +3539,7 @@ settings-storage-page-messages-and-drafts-are-cached-on-this-device-inside-bound
 # Context: storage_page
 settings-storage-page-removes-cached-messages-and-media-drafts-and-your-login-stay = Удаляет кэшированные сообщения и медиа. Черновики и ваш логин остаются.
 # Context: storage_page
-settings-storage-page-leech-does-not-collect-telemetry-or-upload-diagnostics-discord-retains = Leech не собирает телеметрию и не загружает диагностические данные. Discord сохраняет данные на стороне сервиса в соответствии со своей собственной политикой.
+settings-storage-page-statistics-and-discord-data = Leech отправляет разработчику статистику производительности и сведения о неполадках; отключить это можно в Настройки → Обновления. Сообщения, имена, серверы и каналы никогда не отправляются. Discord сохраняет данные на стороне сервиса в соответствии со своей собственной политикой.
 # Context: storage_page
 settings-storage-page-your-privacy = Ваша конфиденциальность
 # Context: cosmetic_settings
@@ -4109,23 +4109,19 @@ updates-update-settings-download-updates-in-the-background-restart-when-you-are-
 # Context: performance_statistics
 updates-performance-statistics = Статистика производительности
 # Context: performance_statistics
-updates-performance-statistics-description = Хранить время запуска, время кадров, расход памяти и качество трансляции и отправлять их разработчику Leech. Скопированная диагностика включает их. Также отправляются события подключения, чтобы найти причину выходов из аккаунта и обрывов звонков.
+updates-performance-statistics-description = Хранить время запуска, время кадров, расход памяти и качество трансляции и отправлять их разработчику Leech. Скопированная диагностика включает их. Также отправляются события подключения, сбои, зависания, проблемы со звуком и отклонённые нажатия, чтобы найти причину неполадок.
 # Context: performance_statistics
 updates-performance-notice-title = Статистика производительности
 # Context: performance_statistics
-updates-performance-notice-body = Leech собирает статистику производительности и отправляет её разработчику, чтобы находить и исправлять причины тормозов:
+updates-performance-notice-body = Leech отправляет разработчику, как он работает: скорость, расход памяти и качество трансляций, свою версию, а также вашу систему, видеокарты и мониторы.
 # Context: performance_statistics
-updates-performance-notice-speed = Время запуска, время кадров и расход памяти
+updates-performance-notice-events = Ещё он отмечает подключения, сбои, зависания, отклонённые нажатия, смену аудиоустройств и обновления, чтобы находить и исправлять проблемы.
 # Context: performance_statistics
-updates-performance-notice-streams = Качество трансляции, сводка по каждой трансляции: частота кадров, время кодирования, битрейт, потери пакетов и задержка
+updates-performance-notice-never = Никогда не отправляются сообщения, имена, токены, ID из Discord, звук и видео.
 # Context: performance_statistics
-updates-performance-notice-system = Версия Leech, система, видеокарта и частота обновления экрана
+updates-performance-notice-later = Изменить это можно позже: Настройки → Обновления.
 # Context: performance_statistics
-updates-performance-notice-connection = События подключения: входы, отключения, коды ошибок Discord и причина завершения сеанса или звонка
-# Context: performance_statistics
-updates-performance-notice-never = Никогда не сообщения, имена, серверы, каналы, данные аккаунта, звук или видео. Отключить можно в любой момент в Настройки → Обновления.
-# Context: performance_statistics
-updates-performance-notice-got-it = Понятно
+updates-performance-notice-keep = Оставить
 # Context: performance_statistics
 updates-performance-notice-turn-off = Отключить
 # Context: updater_status
@@ -4319,7 +4315,7 @@ voice-device-default = Система по умолчанию
 # Context: frame
 voice-frame-open-voice = Открытый голос
 # Context: gain_controls
-voice-gain-controls-100-is-the-original-level-higher-levels-may-distort = 100% — это исходный уровень. Более высокие уровни могут искажать.
+voice-gain-controls-100-is-the-original-level = 100% — это исходный уровень.
 # Context: labels
 voice-labels-choose-camera = Выберите камеру
 # Context: live_badge
@@ -4333,13 +4329,45 @@ voice-microphone-preview-controls-hear-yourself-through-your-selected-speakers-u
 # Context: microphone_preview_controls
 voice-microphone-preview-controls-input-level = Входной уровень
 # Context: microphone_preview_controls
-voice-microphone-preview-controls-leave-the-call-to-test-your-microphone-locally = Выйдите из звонка, чтобы локально проверить микрофон.
-# Context: microphone_preview_controls
 voice-microphone-preview-controls-microphone-test = Тест микрофона
 # Context: microphone_preview_controls
 voice-microphone-preview-controls-start-testing = Начать тестирование
 # Context: microphone_preview_controls
 voice-microphone-preview-controls-stop-testing = Остановить тестирование
+# Context: voice settings
+voice-microphone-preview-controls-in-call = Услышьте себя так, как вас слышат в звонке. Используйте наушники, чтобы избежать эха.
+# Context: voice settings
+voice-microphone-preview-controls-others-cannot-hear-you = Во время проверки другие вас не слышат, а вы не слышите их.
+# Context: voice settings
+voice-mic-test-playing = Ваш микрофон звучит через выбранные динамики.
+# Context: voice settings
+voice-mic-test-opening = Включаем микрофон и динамики…
+# Context: voice settings
+voice-mic-test-unavailable = Микрофон недоступен. Проверьте разрешение или выберите другой вход. Пробуем снова…
+# Context: voice settings
+voice-mic-test-waits-for-call = Проверка начнётся, как только звонок подключится.
+# Context: voice settings
+voice-mic-test-stopped = Проверка микрофона остановилась. Попробуйте ещё раз.
+# Context: voice settings
+voice-mic-test-did-not-open = Аудиоустройства не открылись. Проверьте выбранные устройства и доступ к микрофону.
+# Context: voice settings
+voice-mic-test-demo = В демо микрофон не включается.
+# Context: voice settings
+voice-profile-isolation-detail = Убирает шум и эхо и выравнивает громкость. Лучший выбор для разговора.
+# Context: voice settings
+voice-noise-strength = Снижение шума
+# Context: voice settings
+voice-noise-strength-detail = На сколько самое большее приглушается шум. Меньше — естественнее голос, 0 — звук не меняется.
+# Context: voice settings
+voice-noise-filter-deepfilter = Бережёт голос, даже тихие слова. Лучший выбор для большинства комнат.
+# Context: voice settings
+voice-noise-filter-rnnoise = Старее и легче, но грубее с тихой речью.
+# Context: voice settings
+voice-noise-filter-webrtc = Простой фильтр для ровного шума, например вентилятора.
+# Context: voice settings
+voice-sensitivity-automatic = Определять автоматически
+# Context: voice settings
+voice-sensitivity-automatic-detail = Включается, когда вы говорите, даже тихо.
 # Context: mute_toggle
 voice-mute-toggle-applies-to-your-next-call = относится к вашему следующему звонку.
 # Context: mute_toggle

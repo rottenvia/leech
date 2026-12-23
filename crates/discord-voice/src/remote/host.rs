@@ -3,7 +3,7 @@
 use super::{End, Input, Link, MouseButton, Permission, Shared, stopped, wire};
 use crate::screen::{AudioChunk, EncodedFrame, Settings, SourceId, Worker};
 use opus2::{Application, Bitrate, Channels, Encoder};
-use platform::peer_cursor::{PeerCursor, Shape};
+use platform::peer_cursor::{self, PeerCursor, Shape};
 use platform::remote_input::{Helper, Injector, ScreenRect, cursor_hidden};
 use std::sync::{
 	Arc,
@@ -32,6 +32,9 @@ pub struct HostStatus {
 	pub away: bool,
 	/// The administrator helper replays the input (from the moment it is handed over).
 	pub admin: bool,
+	/// How often the viewer clicked or typed into Leech here, which ignores it, while the host's
+	/// own hand rested.
+	pub in_the_way: u32,
 }
 
 const START_BITRATE: u32 = 8_000_000;
@@ -59,6 +62,12 @@ const BURST: usize = 32;
 /// Cursor-capture checks; state also goes out every fifth tick.
 const TICK: Duration = Duration::from_millis(100);
 const STATE_TICKS: u32 = 5;
+/// The host's own pointer goes out this often while it moves, and otherwise as often as
+/// [`PLACE_AGAIN`] in case one got lost.
+const PLACE_EVERY: Duration = Duration::from_millis(8);
+const PLACE_AGAIN: Duration = Duration::from_millis(250);
+/// Its picture again this often.
+const POINTER_EVERY: Duration = Duration::from_secs(2);
 /// Keyframe requests honoured at most this often (the viewer asks at most every 300 ms).
 const KEYFRAME_SPACING: Duration = Duration::from_millis(200);
 /// Queued injector commands; inputs leave room for releases.
@@ -86,6 +95,7 @@ pub struct Host {
 	/// The administrator helper runs; the input thread clears it when it is gone.
 	admin: Arc<AtomicBool>,
 	away: Arc<AtomicBool>,
+	in_the_way: Arc<AtomicU32>,
 }
 
 /// The host taking its PC back while a key is held: the controller's input is ignored and
@@ -113,10 +123,12 @@ const REFUSED_OWN: u8 = 1;
 const REFUSED_ELEVATED: u8 = 2;
 
 impl Host {
-	/// Starts capture and the session on `link`. `wake` runs when the session ends. Tasks run
-	/// on the link's own media thread, so `runtime` is unused.
+	/// Starts capture and the session on `link`; `name` goes beside the viewer's pointer here.
+	/// `wake` runs when the session ends. Tasks run on the link's own media thread, so `runtime`
+	/// is unused.
 	pub fn start(
 		mut link: Link,
+		name: &str,
 		config: HostConfig,
 		_runtime: &tokio::runtime::Handle,
 		wake: impl Fn() + Send + Sync + 'static,
@@ -134,13 +146,15 @@ impl Host {
 		let hand = Hand(Arc::new(watch::channel(false).0));
 		let admin = Arc::new(AtomicBool::new(false));
 		let away = Arc::new(AtomicBool::new(false));
+		let in_the_way = Arc::new(AtomicU32::new(0));
 		match launch(
 			&mut link,
+			name.to_owned(),
 			config,
 			kbps.clone(),
 			&hand,
 			admin.clone(),
-			away.clone(),
+			(away.clone(), in_the_way.clone()),
 		) {
 			Ok((config, inject)) => Ok(Self {
 				link,
@@ -150,6 +164,7 @@ impl Host {
 				inject,
 				admin,
 				away,
+				in_the_way,
 			}),
 			Err(error) => {
 				shared.finish(End::Failed(error), Some(wire::BYE_FAILED));
@@ -175,6 +190,7 @@ impl Host {
 			kbps: self.kbps.load(Ordering::Relaxed),
 			away: self.away.load(Ordering::Relaxed),
 			admin: self.admin.load(Ordering::Relaxed),
+			in_the_way: self.in_the_way.load(Ordering::Relaxed),
 		}
 	}
 
@@ -214,11 +230,12 @@ impl Host {
 
 fn launch(
 	link: &mut Link,
+	name: String,
 	config: HostConfig,
 	kbps: Arc<AtomicU32>,
 	hand: &Hand,
 	admin: Arc<AtomicBool>,
-	away: Arc<AtomicBool>,
+	(away, in_the_way): (Arc<AtomicBool>, Arc<AtomicU32>),
 ) -> Result<(watch::Sender<HostConfig>, mpsc::WeakSender<Command>), &'static str> {
 	let shared = link.shared.clone();
 	let mut inbox = link
@@ -237,8 +254,9 @@ fn launch(
 		width: stream.0,
 		height: stream.1,
 		fps: FAST_PACE,
-		// The controller sees this PC's own cursor beside theirs.
-		cursor: true,
+		// The viewer draws both pointers itself: they keep up with the hand that moves them, and
+		// a pointer that moves alone costs no picture.
+		cursor: false,
 		audio: true,
 	};
 	let (worker, mut video) = Worker::start(settings, || {})?;
@@ -255,12 +273,12 @@ fn launch(
 	let refused = Arc::new(AtomicU8::new(0));
 	let (taken, noted) = (hand.0.subscribe(), refused.clone());
 	let (pointer, moved) = watch::channel(Pointer {
-		hidden: game_is_theirs(),
+		hidden: cursor_hidden(),
 		pinned: false,
 	});
 	std::thread::Builder::new()
 		.name("remote-input".into())
-		.spawn(move || inject_loop(rect, commands, &taken, &noted, &admin, &pointer))
+		.spawn(move || inject_loop(&name, rect, commands, &taken, &noted, &admin, &pointer))
 		.map_err(|_| "Remote control input could not start")?;
 
 	let audio = Arc::new(AtomicBool::new(config.audio));
@@ -286,6 +304,7 @@ fn launch(
 			.is_some_and(|hertz| hertz >= FAST_DISPLAY)
 			.then(|| ceiling(stream, FAST_PACE)),
 		away,
+		in_the_way,
 		audio,
 		display,
 		screen,
@@ -300,6 +319,10 @@ fn launch(
 		refused,
 		report: 0,
 		pieces: wire::PointerPieces::default(),
+		place: None,
+		own: peer_cursor::own_pointer()
+			.map(|shape| wire::pointer_pieces(&shape))
+			.unwrap_or_default(),
 	};
 	runtime.spawn(control.run(inbox, configs, worker));
 	Ok((config_send, weak))
@@ -315,17 +338,11 @@ fn rect(screen: (u32, u32)) -> ScreenRect {
 	}
 }
 
-/// A game hides this PC's cursor and this PC's own hand is not playing it: the controller's
-/// mouse goes there as motion. While this PC's own hand plays, the controller's mouse stays
-/// free on their PC.
-fn game_is_theirs() -> bool {
-	cursor_hidden() && !platform::peer_cursor::host_hand(true)
-}
-
 /// Owns the injector on its own MMCSS thread, so a game's load cannot delay input; dropping
 /// it at the end releases everything still held and closes the administrator helper. Input
 /// still queued when the host takes its PC back is dropped.
 fn inject_loop(
+	name: &str,
 	rect: ScreenRect,
 	mut commands: mpsc::Receiver<Command>,
 	taken: &watch::Receiver<bool>,
@@ -337,7 +354,7 @@ fn inject_loop(
 	let mut injector = Injector::new(rect);
 	// The controller's own pointer, beside this PC's, and the hook that keeps this PC's own
 	// mouse apart from it; gone with the session.
-	let mut peer = PeerCursor::start();
+	let mut peer = PeerCursor::start(name);
 	loop {
 		let command = if injector.restoring() {
 			// This PC's cursor goes back soon after the controller's click.
@@ -388,7 +405,7 @@ fn inject_loop(
 			peer.place(injector.peer().filter(|_| !*taken.borrow()));
 		}
 		let now = Pointer {
-			hidden: game_is_theirs(),
+			hidden: cursor_hidden(),
 			pinned: injector.pointer_pinned(),
 		};
 		pointer.send_if_modified(|before| std::mem::replace(before, now) != now);
@@ -404,11 +421,11 @@ fn inject_loop(
 		}
 	}
 	admin.store(false, Ordering::Relaxed);
-	let (seen, missed) = platform::peer_cursor::own_presses();
-	if peer.is_some() && seen + missed > 0 {
+	let (presses, took) = peer_cursor::own_presses();
+	if peer.is_some() && presses + took > 0 {
 		client_core::journal::note(
 			"remote",
-			format!("this PC's own mouse: {seen} presses seen by the hook, {missed} it missed"),
+			format!("this PC's own mouse: {presses} presses, took the cursor back {took} times"),
 		);
 	}
 }
@@ -425,6 +442,7 @@ struct Control {
 	/// The bit rate for [`FAST_PACE`], until it was tried.
 	fast: Option<u32>,
 	away: Arc<AtomicBool>,
+	in_the_way: Arc<AtomicU32>,
 	audio: Arc<AtomicBool>,
 	display: Display,
 	screen: (u32, u32),
@@ -445,6 +463,10 @@ struct Control {
 	report: u8,
 	/// The controller's pointer picture, coming in.
 	pieces: wire::PointerPieces,
+	/// Where this PC's own pointer was last said to be, and when.
+	place: Option<(wire::Place, Instant)>,
+	/// Its picture, for the viewer to draw it with.
+	own: Vec<Vec<u8>>,
 }
 
 impl Control {
@@ -458,6 +480,9 @@ impl Control {
 		let mut tick = tokio::time::interval(TICK);
 		tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 		let mut ticks = 0u32;
+		let mut place = tokio::time::interval(PLACE_EVERY);
+		place.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+		let mut picture = tokio::time::interval(POINTER_EVERY);
 		self.send_state().await;
 		loop {
 			tokio::select! {
@@ -492,11 +517,22 @@ impl Control {
 					self.send_state().await;
 					self.send_state().await;
 				}
+				_ = place.tick() => self.send_place().await,
+				_ = picture.tick() => {
+					for piece in &self.own {
+						self.shared.send(wire::POINTER, piece).await;
+					}
+				}
 				_ = tick.tick() => {
 					ticks = ticks.wrapping_add(1);
 					// The input thread looks only while there is input.
-					let hidden = game_is_theirs();
-					self.report |= self.refused.swap(0, Ordering::Relaxed);
+					let hidden = cursor_hidden();
+					let refused = self.refused.swap(0, Ordering::Relaxed);
+					self.report |= refused;
+					if refused & REFUSED_OWN != 0 && peer_cursor::hand_rests() {
+						self.in_the_way.fetch_add(1, Ordering::Relaxed);
+						self.shared.wake();
+					}
 					let mut changed = hidden != self.pointer.hidden || self.report != 0;
 					self.pointer.hidden = hidden;
 					if ticks.is_multiple_of(STATE_TICKS) {
@@ -630,6 +666,28 @@ impl Control {
 			Ordering::Relaxed,
 		);
 		self.measured = (Instant::now(), sent);
+	}
+
+	/// Tells the viewer where this PC's own pointer is, when that changed or some time passed.
+	async fn send_place(&mut self) {
+		let hidden = self.pointer.hidden && !peer_cursor::apart();
+		let (width, height) = (self.screen.0 as f32, self.screen.1 as f32);
+		let at = peer_cursor::own_place()
+			.filter(|_| !hidden)
+			.map(|(x, y)| ((x as f32 + 0.5) / width, (y as f32 + 0.5) / height))
+			.filter(|(x, y)| (0.0..=1.0).contains(x) && (0.0..=1.0).contains(y));
+		let look = peer_cursor::look();
+		if self.place.is_some_and(|(last, sent)| {
+			(last.at, last.look) == (at, look) && sent.elapsed() < PLACE_AGAIN
+		}) {
+			return;
+		}
+		let sequence = self
+			.place
+			.map_or(0, |(last, _)| last.sequence.wrapping_add(1));
+		let place = wire::Place { sequence, at, look };
+		self.place = Some((place, Instant::now()));
+		self.shared.send(wire::PLACE, &place.encode()).await;
 	}
 
 	async fn send_state(&mut self) {

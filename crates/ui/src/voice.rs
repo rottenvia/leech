@@ -10,7 +10,7 @@ use egui::RichText;
 use model::{
 	Id,
 	server_admin::VoiceChange,
-	voice_settings::{InputProfile, NoiseSuppression},
+	voice_settings::{DEFAULT_SENSITIVITY, InputProfile, MAX_NOISE_REDUCTION, NoiseSuppression},
 };
 
 /// Local mutes share the 64 per-user volume slots sent to the mixer.
@@ -161,12 +161,11 @@ impl MessagingUi {
 			self.voice_pip = None;
 			return;
 		};
-		let name = participant_user(state, channel, user)
-			.map_or_else(|| "Participant".to_owned(), |user| user.name.clone());
+		let title = pip_title(state, channel, user);
 		// Only creation reads position, size, taskbar and focus; later frames repeat the same
 		// values, so the user's moves and resizes stand.
 		let builder = egui::ViewportBuilder::default()
-			.with_title(format!("{name}'s screen"))
+			.with_title(title)
 			.with_position(placement.min)
 			.with_inner_size(placement.size())
 			.with_min_inner_size([240.0, 135.0])
@@ -435,6 +434,13 @@ impl MessagingUi {
 	/// The watched share plays in its own picture-in-picture window.
 	pub fn voice_pip_open(&self) -> bool {
 		self.voice_pip.is_some()
+	}
+
+	/// The picture-in-picture window's title while it is open.
+	pub fn voice_pip_title(&self, state: &State) -> Option<String> {
+		let (user, _) = self.voice_pip?;
+		let channel = state.voice.active.as_ref()?.channel;
+		Some(pip_title(state, channel, user))
 	}
 
 	/// Effective screen-share audio level, independent of participant voice levels.
@@ -1233,6 +1239,7 @@ impl MessagingUi {
 		if !live {
 			self.stream_preview_watch = None;
 			state.status = "This stream is no longer live";
+			self.refuse("watch", state.status);
 			return;
 		}
 		// Watching a stream elsewhere joins its channel first and watches once connected. An
@@ -1247,6 +1254,7 @@ impl MessagingUi {
 					} else {
 						state.status =
 							"This stream is not available in the connected voice channel";
+						self.refuse("watch", state.status);
 					}
 				}
 			}
@@ -1257,6 +1265,7 @@ impl MessagingUi {
 				{
 					self.stream_preview_watch = None;
 					state.status = "Could not join this stream's voice channel";
+					self.refuse("watch", state.status);
 				} else if active.is_some() {
 					self.stream_preview_watch = None;
 				}
@@ -1886,6 +1895,8 @@ impl MessagingUi {
 			Some(texture) => {
 				let texture = *texture;
 				let content = fit_rect(rect, texture.size);
+				let shown = content.intersect(ui.clip_rect());
+				self.stream_shown = shown.is_positive().then_some(shown);
 				let response = tile.cloned().unwrap_or_else(|| {
 					ui.interact(
 						content,
@@ -2203,6 +2214,8 @@ impl MessagingUi {
 			Some(Some(user)) => {
 				if state.watch_stream(user) {
 					self.voice_focus = Some(StageFocus::Stream(user));
+				} else {
+					self.refuse("watch", "This stream is not available right now");
 				}
 			}
 			Some(None) => state.stop_watching(),
@@ -2628,7 +2641,9 @@ impl MessagingUi {
 		ring: bool,
 		commands: &mut Vec<Command>,
 	) {
-		let _ = self.request_call_audio(state, channel, ring, None, commands);
+		if let Err(reason) = self.request_call_audio(state, channel, ring, None, commands) {
+			self.refuse("join", &reason);
+		}
 	}
 
 	pub(crate) fn request_call_with_audio(
@@ -2697,6 +2712,7 @@ impl MessagingUi {
 			.is_err()
 		{
 			state.status = "Joining this call is no longer available";
+			self.refuse("join", state.status);
 		}
 	}
 
@@ -2967,11 +2983,12 @@ impl MessagingUi {
 				{
 					self.voice_refresh_devices = true;
 				}
-				if ui
-					.small_button(crate::i18n::translate(
-						"voice-voice-popup-content-reset-levels",
-					))
-					.clicked()
+				if self.voice_gain != crate::VoiceGain::default()
+					&& ui
+						.small_button(crate::i18n::translate(
+							"voice-voice-popup-content-reset-levels",
+						))
+						.clicked()
 				{
 					self.voice_gain = crate::VoiceGain::default();
 				}
@@ -3044,6 +3061,8 @@ impl MessagingUi {
 		}
 	}
 
+	/// Hear yourself as others would. In a call the call's own microphone is used, and the call
+	/// hears nothing of it.
 	fn microphone_preview_controls(&mut self, ui: &mut egui::Ui, active: bool) {
 		let colors = design::palette(ui);
 		ui.label(design::medium(
@@ -3052,8 +3071,8 @@ impl MessagingUi {
 			15.0,
 		));
 		ui.label(
-			RichText::new(crate::i18n::translate_if_key(if active {
-				"voice-microphone-preview-controls-leave-the-call-to-test-your-microphone-locally"
+			RichText::new(crate::i18n::translate(if active {
+				"voice-microphone-preview-controls-in-call"
 			} else {
 				"voice-microphone-preview-controls-hear-yourself-through-your-selected-speakers-use-headphones-to-avoid"
 			}))
@@ -3062,30 +3081,27 @@ impl MessagingUi {
 		);
 		ui.horizontal(|ui| {
 			ui.spacing_mut().item_spacing.x = 12.0;
-			ui.add_enabled_ui(!active, |ui| {
-				if design::button(
-					ui,
-					&crate::i18n::translate_if_key(if self.voice_preview_requested {
-						"voice-microphone-preview-controls-stop-testing"
-					} else {
-						"voice-microphone-preview-controls-start-testing"
-					}),
-					if self.voice_preview_requested {
-						design::ButtonKind::Outline
-					} else {
-						design::ButtonKind::Primary
-					},
-				)
-				.clicked()
-				{
-					self.voice_preview_requested = !self.voice_preview_requested;
-					self.voice_preview_status = "";
-					self.voice_preview_level = None;
-					ui.ctx().request_repaint();
-				}
-			});
-			if self.voice_preview_requested || active {
-				let db = self.voice_preview_level.unwrap_or(-100.0);
+			if design::button(
+				ui,
+				&crate::i18n::translate(if self.voice_preview_requested {
+					"voice-microphone-preview-controls-stop-testing"
+				} else {
+					"voice-microphone-preview-controls-start-testing"
+				}),
+				if self.voice_preview_requested {
+					design::ButtonKind::Outline
+				} else {
+					design::ButtonKind::Primary
+				},
+			)
+			.clicked()
+			{
+				self.voice_preview_requested = !self.voice_preview_requested;
+				self.voice_preview_status = "";
+				self.voice_preview_level = None;
+				ui.ctx().request_repaint();
+			}
+			if let Some(db) = self.voice_preview_level {
 				ui.label(
 					RichText::new(format!(
 						"{} {db:.0} dBFS",
@@ -3096,12 +3112,42 @@ impl MessagingUi {
 				);
 			}
 		});
-		level_meter(ui, self.voice_preview_level, 18.0);
+		self.level_meter(ui, 18.0);
+		if active && self.voice_preview_requested {
+			design::notice(
+				ui,
+				design::Level::Warning,
+				"voice-microphone-preview-controls-others-cannot-hear-you",
+			);
+		}
 		if !self.voice_preview_status.is_empty() {
 			ui.label(
 				RichText::new(crate::i18n::translate_if_key(self.voice_preview_status))
 					.size(13.0)
 					.color(colors.muted),
+			);
+		}
+	}
+
+	/// The live microphone level. Drawing it asks the desktop for the next reading.
+	fn level_meter(&mut self, ui: &mut egui::Ui, height: f32) {
+		self.voice_level_wanted = true;
+		level_meter(ui, self.voice_preview_level, height);
+	}
+
+	/// How far noise goes down, for the suppressors that leave a chosen part of the original.
+	fn noise_strength(&mut self, ui: &mut egui::Ui, detail: Option<&str>) {
+		if matches!(
+			self.voice_processing.effective().suppression,
+			NoiseSuppression::DeepFilter | NoiseSuppression::RnNoise
+		) {
+			design::slider_row(
+				ui,
+				"voice-noise-strength",
+				detail,
+				&mut self.voice_processing.custom.noise_reduction_db,
+				0..=MAX_NOISE_REDUCTION,
+				" dB",
 			);
 		}
 	}
@@ -3121,65 +3167,67 @@ impl MessagingUi {
 			.show(|ui| {
 				let colors = design::palette(ui);
 				ui.set_width(268.0);
-				ui.spacing_mut().item_spacing.y = 8.0;
-				let current = self.voice_processing.effective();
-				let mut on = current.suppression != NoiseSuppression::Off;
-				if design::switch(
-					ui,
-					"Noise suppression",
-					Some(
-						"Filters keyboard, fan and room noise out of your microphone, so people hear your voice.",
-					),
-					&mut on,
-				)
-				.changed()
-				{
-					self.voice_processing.edit().suppression = if on {
-						NoiseSuppression::default()
-					} else {
-						NoiseSuppression::Off
-					};
-				}
-				let current = self.voice_processing.effective();
-				if current.suppression != NoiseSuppression::Off {
-					design::card_divider(ui);
-					for (value, label, detail) in [
-						(
-							NoiseSuppression::RnNoise,
-							"RNNoise",
-							"Neural filter that keeps speech clear. Best for most rooms.",
-						),
-						(
-							NoiseSuppression::WebRtc,
-							"WebRTC",
-							"Lighter filter with a strength you choose.",
-						),
-					] {
-						if design::radio_row(ui, current.suppression == value, label, Some(detail))
+				// Taller than the smallest window, so it scrolls there.
+				egui::ScrollArea::vertical()
+					.max_height(ui.ctx().content_rect().height() - 48.0)
+					.show(ui, |ui| {
+						ui.spacing_mut().item_spacing.y = 8.0;
+						let current = self.voice_processing.effective();
+						let mut on = current.suppression != NoiseSuppression::Off;
+						if design::switch(
+							ui,
+							"Noise suppression",
+							Some(
+								"Filters keyboard, fan and room noise out of your microphone, so people hear your voice.",
+							),
+							&mut on,
+						)
+						.changed()
+						{
+							self.voice_processing.edit().suppression = if on {
+								NoiseSuppression::default()
+							} else {
+								NoiseSuppression::Off
+							};
+						}
+						let current = self.voice_processing.effective();
+						if current.suppression != NoiseSuppression::Off {
+							design::card_divider(ui);
+							for (value, label, detail) in NOISE_FILTERS {
+								if design::radio_row(
+									ui,
+									current.suppression == value,
+									label,
+									Some(detail),
+								)
+								.clicked()
+								{
+									self.voice_processing.edit().suppression = value;
+								}
+							}
+							if current.suppression == NoiseSuppression::WebRtc
+								&& let Some(level) = design::segmented(
+									ui,
+									&["Low", "Moderate", "High", "Very high"],
+									usize::from(current.suppression_level.min(3)),
+								) {
+								self.voice_processing.edit().suppression_level = level as u8;
+							}
+							self.noise_strength(ui, None);
+						}
+						design::card_divider(ui);
+						ui.label(
+							design::medium(ui, "Microphone level", 13.0).color(colors.text_strong),
+						);
+						self.level_meter(ui, 10.0);
+						design::card_divider(ui);
+						if design::text_action(ui, "voice-voice-settings-popup-all-voice-settings")
 							.clicked()
 						{
-							self.voice_processing.edit().suppression = value;
+							self.open_voice_settings();
+							ui.close();
 						}
-					}
-					if current.suppression == NoiseSuppression::WebRtc
-						&& let Some(level) = design::segmented(
-							ui,
-							&["Low", "Moderate", "High", "Very high"],
-							usize::from(current.suppression_level.min(3)),
-						) {
-						self.voice_processing.edit().suppression_level = level as u8;
-					}
-				}
-				design::card_divider(ui);
-				ui.label(design::medium(ui, "Microphone level", 13.0).color(colors.text_strong));
-				level_meter(ui, self.voice_preview_level, 10.0);
-				design::card_divider(ui);
-				if design::text_action(ui, "voice-voice-settings-popup-all-voice-settings")
-					.clicked()
-				{
-					self.open_voice_settings();
-					ui.close();
-				}
+					});
 			});
 	}
 
@@ -3202,30 +3250,34 @@ impl MessagingUi {
 				),
 			);
 		}
-		ui.add_enabled_ui(!demo && self.voice_available, |ui| {
-			if compact {
+		let enabled = !demo && self.voice_available;
+		if compact {
+			ui.add_enabled_ui(enabled, |ui| {
 				self.voice_audio_controls(ui);
 				egui::CollapsingHeader::new(crate::i18n::translate(
 					"voice-voice-settings-content-voice-processing-input-mode",
 				))
 				.show(ui, |ui| self.voice_processing_controls(ui));
-			} else {
-				design::group(
-					ui,
-					&crate::i18n::translate("voice-voice-settings-content-devices-levels"),
-					|ui| {
-						self.voice_audio_controls(ui);
-						design::card_divider(ui);
-						self.microphone_preview_controls(ui, active);
-					},
-				);
-				design::group(
-					ui,
-					&crate::i18n::translate("voice-voice-settings-content-voice-processing"),
-					|ui| self.voice_processing_controls(ui),
-				);
-			}
-		});
+			});
+		} else {
+			design::group(
+				ui,
+				&crate::i18n::translate("voice-voice-settings-content-devices-levels"),
+				|ui| {
+					ui.add_enabled_ui(enabled, |ui| self.voice_audio_controls(ui));
+					design::card_divider(ui);
+					// Always clickable: a test that cannot run says why.
+					self.microphone_preview_controls(ui, active);
+				},
+			);
+			design::group(
+				ui,
+				&crate::i18n::translate("voice-voice-settings-content-voice-processing"),
+				|ui| {
+					ui.add_enabled_ui(enabled, |ui| self.voice_processing_controls(ui));
+				},
+			);
+		}
 		if !compact {
 			crate::keybinds::show_voice(
 				ui,
@@ -3535,7 +3587,7 @@ impl MessagingUi {
 			(
 				InputProfile::VoiceIsolation,
 				"Voice Isolation",
-				"RNNoise suppression, echo cancellation and automatic gain for speech.",
+				"voice-profile-isolation-detail",
 			),
 			(
 				InputProfile::Studio,
@@ -3559,6 +3611,10 @@ impl MessagingUi {
 				self.voice_processing.profile = profile;
 			}
 		}
+		if self.voice_processing.profile == InputProfile::VoiceIsolation {
+			design::card_divider(ui);
+			self.noise_strength(ui, Some("voice-noise-strength-detail"));
+		}
 		if self.voice_processing.profile == InputProfile::Custom {
 			design::card_divider(ui);
 			let processing = &mut self.voice_processing.custom;
@@ -3575,12 +3631,27 @@ impl MessagingUi {
 			)
 			.changed()
 			{
-				processing.sensitivity_db = sensitivity.then_some(-55);
+				processing.sensitivity_db = sensitivity.then_some(DEFAULT_SENSITIVITY);
+				processing.automatic_sensitivity = Some(true);
 			}
+			let mut automatic = processing.is_automatic();
 			if let Some(db) = &mut processing.sensitivity_db {
 				ui.add_space(4.0);
-				design::slider(ui, db, -80..=0, " dBFS");
+				if design::switch(
+					ui,
+					"voice-sensitivity-automatic",
+					Some("voice-sensitivity-automatic-detail"),
+					&mut automatic,
+				)
+				.changed()
+				{
+					processing.automatic_sensitivity = Some(automatic);
+				}
+				if !automatic {
+					design::slider(ui, db, -80..=0, " dBFS");
+				}
 			}
+			self.voice_level_wanted = true;
 			if let Some(level) = self.voice_preview_level {
 				ui.add(
 					egui::ProgressBar::new(((level + 80.0) / 80.0).clamp(0.0, 1.0))
@@ -3588,7 +3659,7 @@ impl MessagingUi {
 						.fill(
 							if processing
 								.sensitivity_db
-								.is_none_or(|threshold| level >= f32::from(threshold))
+								.is_none_or(|threshold| automatic || level >= f32::from(threshold))
 							{
 								colors.positive
 							} else {
@@ -3605,11 +3676,8 @@ impl MessagingUi {
 				);
 			}
 			design::card_divider(ui);
-			let choices = [
-				(NoiseSuppression::Off, "Off"),
-				(NoiseSuppression::RnNoise, "RNNoise"),
-				(NoiseSuppression::WebRtc, "WebRTC"),
-			];
+			let choices = std::iter::once((NoiseSuppression::Off, "Off"))
+				.chain(NOISE_FILTERS.map(|(value, label, _)| (value, label)));
 			design::row(
 				ui,
 				"voice-voice-processing-controls-noise-suppression",
@@ -3620,11 +3688,11 @@ impl MessagingUi {
 					crate::design::combo("voice-noise-suppression")
 						.selected_text(crate::i18n::translate_if_key(
 							choices
-								.iter()
+								.clone()
 								.find(|(value, _)| *value == processing.suppression)
-								.map_or("voice-voice-processing-controls-off", |(_, label)| *label),
+								.map_or("voice-voice-processing-controls-off", |(_, label)| label),
 						))
-						.width(ui.available_width().min(160.0))
+						.width(ui.available_width().min(180.0))
 						.show_ui(ui, |ui| {
 							for (value, label) in choices {
 								ui.selectable_value(
@@ -3661,6 +3729,9 @@ impl MessagingUi {
 					},
 				);
 			}
+			ui.add_space(6.0);
+			self.noise_strength(ui, Some("voice-noise-strength-detail"));
+			let processing = &mut self.voice_processing.custom;
 			design::card_divider(ui);
 			design::switch(
 				ui,
@@ -4384,9 +4455,9 @@ impl MessagingUi {
 			label,
 			if enabled {
 				self.screen.capture_status.unwrap_or(if self.screen.busy {
-					"Stop sharing · right-click to show something only you see"
+					"Stop sharing · right-click for more"
 				} else if self.screen.status.is_empty() {
-					label
+					"Share your screen · right-click to ask for theirs"
 				} else {
 					self.screen.status
 				})
@@ -4443,9 +4514,8 @@ impl MessagingUi {
 		}
 		if response.clicked() {
 			self.screen.launch(state);
-		} else if response.secondary_clicked() {
-			self.screen.launch_local(state);
 		}
+		self.share_menu(&response, state);
 	}
 
 	/// How much of the LIVE badge shows for `entry` (0 to 1). This device's own share shows it
@@ -5167,7 +5237,7 @@ impl MessagingUi {
 							}
 							Some(dm) if dm.kind == 1 && !dm.recipients.is_empty() => {
 								let user = &dm.recipients[0];
-								self.avatars.show(ui, user, 40.0, state.demo);
+								self.avatars.show_plain(ui, user, 40.0, state.demo);
 							}
 							_ => {
 								design::avatar(ui, &name, 40.0);
@@ -5451,7 +5521,6 @@ impl MessagingUi {
 					&& state.can_stream(channel_id));
 				let mut camera_clicked = false;
 				let mut share_clicked = false;
-				let mut share_local = false;
 				ui.horizontal(|ui| {
 					ui.spacing_mut().item_spacing.x = 8.0;
 					// Two equal halves. Camera and its settings chevron form one split cell
@@ -5520,24 +5589,22 @@ impl MessagingUi {
 							if let Some(status) = self.screen.capture_status {
 								status
 							} else if self.screen.busy {
-								"Stop sharing · right-click to show something only you see"
+								"Stop sharing · right-click for more"
 							} else {
-								"Share a screen or window"
+								"Share a screen or window · right-click for more"
 							}
 						} else {
 							"Screen sharing requires a connected call and video permission on a supported desktop."
 						},
 					);
 					share_clicked = share.clicked();
-					share_local = share.secondary_clicked();
+					self.share_menu(&share, state);
 				});
 				if camera_clicked && state.set_call_camera(!camera) {
 					self.voice_camera_status = "";
 				}
 				if share_clicked {
 					self.screen.launch(state);
-				} else if share_local {
-					self.screen.launch_local(state);
 				}
 			});
 		if connected && ui.is_rect_visible(ui.max_rect()) {
@@ -7609,6 +7676,11 @@ fn resolve_member<'a>(
 }
 
 /// Find a call participant's user from self, DM recipients or the roster.
+fn pip_title(state: &State, channel: Id, user: Id) -> String {
+	let name = participant_user(state, channel, user).map_or("Participant", |user| &user.name);
+	format!("{name}'s screen")
+}
+
 pub(super) fn participant_user(state: &State, channel: Id, user: Id) -> Option<&model::User> {
 	state
 		.user
@@ -7661,9 +7733,7 @@ fn gain_controls(ui: &mut egui::Ui, gain: &mut crate::VoiceGain) -> [egui::Respo
 	};
 	design::hint(
 		ui,
-		&crate::i18n::translate(
-			"voice-gain-controls-100-is-the-original-level-higher-levels-may-distort",
-		),
+		&crate::i18n::translate("voice-gain-controls-100-is-the-original-level"),
 	);
 	responses
 }
@@ -7684,6 +7754,25 @@ fn elapsed_label(call: &client_core::voice::Call) -> Option<String> {
 		seconds % 60
 	))
 }
+
+/// The noise filters on offer: name, and what it does.
+const NOISE_FILTERS: [(NoiseSuppression, &str, &str); 3] = [
+	(
+		NoiseSuppression::DeepFilter,
+		"DeepFilterNet",
+		"voice-noise-filter-deepfilter",
+	),
+	(
+		NoiseSuppression::RnNoise,
+		"RNNoise",
+		"voice-noise-filter-rnnoise",
+	),
+	(
+		NoiseSuppression::WebRtc,
+		"WebRTC",
+		"voice-noise-filter-webrtc",
+	),
+];
 
 /// Segmented input meter: green while speaking, amber when loud, red when clipping. `level`
 /// is in dBFS; None draws the empty track.
@@ -8875,6 +8964,72 @@ mod tests {
 					);
 				}
 			}
+		}
+	}
+
+	#[test]
+	fn the_microphone_test_can_be_clicked_in_a_call_and_says_others_wait() {
+		for (demo, active) in [(false, false), (false, true), (true, false)] {
+			let ctx = egui::Context::default();
+			crate::design::apply(&ctx);
+			let mut view = MessagingUi {
+				voice_available: true,
+				..Default::default()
+			};
+			let frame = |view: &mut MessagingUi, events: Vec<egui::Event>| {
+				let output = ctx.run_ui(
+					egui::RawInput {
+						screen_rect: Some(egui::Rect::from_min_size(
+							egui::Pos2::ZERO,
+							egui::vec2(700.0, 1600.0),
+						)),
+						focused: true,
+						events,
+						..Default::default()
+					},
+					|ui| view.voice_settings_content(ui, demo, active, false),
+				);
+				let text: Vec<(String, egui::Rect)> = output
+					.shapes
+					.iter()
+					.filter_map(|shape| match &shape.shape {
+						egui::Shape::Text(text) => Some((
+							text.galley.job.text.clone(),
+							egui::Rect::from_min_size(text.pos, text.galley.size()),
+						)),
+						_ => None,
+					})
+					.collect();
+				output.drop_without_applying_deltas();
+				text
+			};
+			let text = frame(&mut view, vec![]);
+			let button = text
+				.iter()
+				.find(|(text, _)| text == "Start testing")
+				.expect("test button")
+				.1
+				.center();
+			for pressed in [true, false] {
+				frame(
+					&mut view,
+					vec![
+						egui::Event::PointerMoved(button),
+						egui::Event::PointerButton {
+							pos: button,
+							button: egui::PointerButton::Primary,
+							pressed,
+							modifiers: egui::Modifiers::NONE,
+						},
+					],
+				);
+			}
+			assert!(view.voice_preview_requested, "demo {demo}, call {active}");
+			assert!(view.voice_level_wanted);
+			let told = frame(&mut view, vec![])
+				.iter()
+				.any(|(text, _)| text.starts_with("Others can't hear you"));
+			assert_eq!(told, active);
 		}
 	}
 

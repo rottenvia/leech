@@ -3511,7 +3511,7 @@ settings-storage-page-messages-and-drafts-are-cached-on-this-device-inside-bound
 # Context: storage_page
 settings-storage-page-removes-cached-messages-and-media-drafts-and-your-login-stay = Önbelleğe alınmış mesajları ve medyayı kaldırır. Taslaklar ve giriş bilgileriniz.
 # Context: storage_page
-settings-storage-page-leech-does-not-collect-telemetry-or-upload-diagnostics-discord-retains = Leech telemetri toplamaz veya tanılamayı yüklemez. Discord, hizmet tarafındaki verileri kendi politikalarına göre saklar.
+settings-storage-page-statistics-and-discord-data = Leech, performans istatistiklerini ve neyin ters gittiğini geliştiricisine gönderir; bunu Ayarlar → Güncellemeler bölümünden kapatabilirsin. Mesajları, adları, sunucuları veya kanalları asla göndermez. Discord, hizmet tarafındaki verileri kendi politikalarına göre saklar.
 # Context: storage_page
 settings-storage-page-your-privacy = Gizliliğiniz
 # Context: cosmetic_settings
@@ -3957,23 +3957,19 @@ updates-update-settings-download-updates-in-the-background-restart-when-you-are-
 # Context: performance_statistics
 updates-performance-statistics = Performans istatistikleri
 # Context: performance_statistics
-updates-performance-statistics-description = Başlatma süresini, kare sürelerini, bellek kullanımını ve yayın kalitesini tut ve Leech geliştiricisine gönder. Kopyalanan tanılama bilgileri bunları içerir. Oturum kapanmalarını ve kopan aramaları izlemek için bağlantı olayları da gönderilir.
+updates-performance-statistics-description = Başlatma süresini, kare sürelerini, bellek kullanımını ve yayın kalitesini tut ve Leech geliştiricisine gönder. Kopyalanan tanılama bilgileri bunları içerir. Neyin ters gittiğini bulmak için bağlantı olayları, çökmeler, donmalar, ses sorunları ve reddedilen tıklamalar da gönderilir.
 # Context: performance_statistics
 updates-performance-notice-title = Performans istatistikleri
 # Context: performance_statistics
-updates-performance-notice-body = Leech, onu neyin yavaşlattığını bulup düzeltmek için performans istatistikleri tutar ve bunları geliştiricisine gönderir:
+updates-performance-notice-body = Leech, nasıl çalıştığını geliştiricisine gönderir: hızını, bellek kullanımını, yayın kalitesini, sürümünü ve sisteminizi, ekran kartlarınızı, ekranlarınızı.
 # Context: performance_statistics
-updates-performance-notice-speed = Başlatma süresi, kare süreleri ve bellek kullanımı
+updates-performance-notice-events = Sorunları bulup düzeltmek için bağlantıları, çökmeleri, donmaları, reddedilen tıklamaları, ses aygıtı değişikliklerini ve güncellemeleri de not eder.
 # Context: performance_statistics
-updates-performance-notice-streams = Yayın kalitesi, her yayın için özetlenir: kare hızı, kodlama süresi, bit hızı, paket kaybı ve gecikme
+updates-performance-notice-never = Asla mesajlar, adlar, token’lar, Discord kimlikleri, ses veya görüntü gönderilmez.
 # Context: performance_statistics
-updates-performance-notice-system = Leech sürümü, sistem, ekran kartı ve ekran yenileme hızı
+updates-performance-notice-later = Bunu daha sonra Ayarlar → Güncellemeler bölümünden değiştirebilirsiniz.
 # Context: performance_statistics
-updates-performance-notice-connection = Bağlantı olayları: girişler, bağlantı kopmaları, Discord hata kodları ve bir oturumun veya aramanın neden bittiği
-# Context: performance_statistics
-updates-performance-notice-never = Asla mesajlar, adlar, sunucular, kanallar, hesap bilgileri, ses veya görüntü değil. Ayarlar → Güncellemeler bölümünden istediğin zaman kapatabilirsin.
-# Context: performance_statistics
-updates-performance-notice-got-it = Anladım
+updates-performance-notice-keep = Açık kalsın
 # Context: performance_statistics
 updates-performance-notice-turn-off = Kapat
 # Context: updater_status
@@ -4167,7 +4163,7 @@ voice-device-default = Sistem varsayılanı
 # Context: frame
 voice-frame-open-voice = Sesi aç
 # Context: gain_controls
-voice-gain-controls-100-is-the-original-level-higher-levels-may-distort = %100 orijinal seviyedir. Daha yüksek seviyeler bozulabilir.
+voice-gain-controls-100-is-the-original-level = %100 orijinal seviyedir.
 # Context: labels
 voice-labels-choose-camera = Kamera seç
 # Context: live_badge
@@ -4180,8 +4176,6 @@ voice-live-badge-streaming = Akış
 voice-microphone-preview-controls-hear-yourself-through-your-selected-speakers-use-headphones-to-avoid = Seçtiğiniz konuşmacılar aracılığıyla kendinizi dinleyin. Geri bildirimi önlemek için kulaklık kullanın.
 # Context: microphone_preview_controls
 voice-microphone-preview-controls-input-level = Giriş seviyesi
-# Context: microphone_preview_controls
-voice-microphone-preview-controls-leave-the-call-to-test-your-microphone-locally = Mikrofonunuzu yerel olarak test etmek için aramadan çıkın.
 # Context: microphone_preview_controls
 voice-microphone-preview-controls-microphone-test = Mikrofon testi
 # Context: microphone_preview_controls

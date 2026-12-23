@@ -295,20 +295,24 @@ fn row(
 			},
 		);
 		ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-			if design::text_action(ui, &crate::i18n::translate("keybinds-row-reset")).clicked() {
-				*bindings.chord_mut(action) = Keybinds::default().chord(action).clone();
-				if *capturing == Some(action) {
-					*capturing = None;
-				}
-				ui.data_mut(|data| {
-					data.remove_temp::<ConflictNotice>(egui::Id::unique("keybind_conflict"));
-				});
-			}
 			if shortcut_button(ui, bindings.chord(action), active, blink_factor).clicked() {
 				*capturing = Some(action);
 				ui.data_mut(|data| {
 					data.remove_temp::<ConflictNotice>(egui::Id::unique("keybind_conflict"));
 					data.insert_temp(capture_started_id(), CaptureStarted);
+				});
+			}
+			let original = Keybinds::default().chord(action).clone();
+			// Nothing to reset, no button.
+			if *bindings.chord(action) != original
+				&& design::text_action(ui, &crate::i18n::translate("keybinds-row-reset")).clicked()
+			{
+				*bindings.chord_mut(action) = original;
+				if *capturing == Some(action) {
+					*capturing = None;
+				}
+				ui.data_mut(|data| {
+					data.remove_temp::<ConflictNotice>(egui::Id::unique("keybind_conflict"));
 				});
 			}
 		});
