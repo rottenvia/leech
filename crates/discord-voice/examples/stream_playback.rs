@@ -3,6 +3,8 @@
 #![allow(dead_code)]
 #[path = "../src/stream_playout.rs"]
 mod stream_playout;
+#[path = "../src/timer.rs"]
+mod timer;
 #[path = "../src/video_receive.rs"]
 pub(crate) mod video_receive;
 type Frame = [f32; 960];
