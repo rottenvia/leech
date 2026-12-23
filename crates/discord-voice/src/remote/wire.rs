@@ -47,6 +47,11 @@ pub(super) const POINTER: u8 = 16;
 /// picture leaves out, and what the cursor looks like under the viewer's. The host's pointer
 /// picture comes as [`POINTER`] the other way round. From 0.1.36.
 pub(super) const PLACE: u8 = 17;
+/// Viewer to host: a frame (u32) and the fragments of it (u16 each) that got lost; none named
+/// means that nothing of it came. They come again as [`VIDEO`]. From 0.1.37; older hosts ignore it.
+pub(super) const RESEND: u8 = 18;
+/// Most fragments asked for at once; past that a new picture is cheaper.
+pub(super) const MAX_RESEND: usize = 256;
 
 /// The viewer is in another window: nothing it holds or sends counts.
 pub(super) const VIEW_AWAY: u8 = 1;
@@ -238,6 +243,8 @@ pub(super) struct State {
 	pub(super) refused_own: bool,
 	/// Since the last state, input went to a program running as administrator.
 	pub(super) refused_elevated: bool,
+	/// Since the last state, they tried to turn the PC off.
+	pub(super) refused_power: bool,
 	pub(super) audio: bool,
 	pub(super) relative_mouse: bool,
 	/// Its pointer still shows while the motion is relative: a game holds it in place.
@@ -264,7 +271,8 @@ impl State {
 			| u8::from(self.taken) << 3
 			| u8::from(self.refused_own) << 4
 			| u8::from(self.refused_elevated) << 5
-			| u8::from(self.pointer_shown) << 6;
+			| u8::from(self.pointer_shown) << 6
+			| u8::from(self.refused_power) << 7;
 		let values = [
 			self.screen.0,
 			self.screen.1,
@@ -301,6 +309,7 @@ impl State {
 			refused_own: flags & 16 != 0,
 			refused_elevated: flags & 32 != 0,
 			pointer_shown: flags & 64 != 0,
+			refused_power: flags & 128 != 0,
 			screen: (value()?, value()?),
 			stream: (value()?, value()?),
 			content: [value()?, value()?, value()?, value()?],
@@ -393,6 +402,22 @@ impl<'a> Fragment<'a> {
 		(fragment.index < fragment.count && usize::from(fragment.count) <= MAX_FRAGMENTS && sized)
 			.then_some(fragment)
 	}
+}
+
+/// A [`RESEND`] for the `missing` fragments of `frame`.
+pub(super) fn resend(frame: u32, missing: &[u16]) -> Vec<u8> {
+	let mut out = frame.to_le_bytes().to_vec();
+	out.extend(missing.iter().flat_map(|index| index.to_le_bytes()));
+	out
+}
+
+pub(super) fn read_resend(payload: &[u8]) -> Option<(u32, Vec<u16>)> {
+	let mut reader = Reader(payload);
+	let frame = reader.u32()?;
+	if !reader.0.len().is_multiple_of(2) || reader.0.len() > MAX_RESEND * 2 {
+		return None;
+	}
+	Some((frame, std::iter::from_fn(|| reader.u16()).collect()))
 }
 
 /// Inputs per batch: two batches of the largest inputs fit one datagram.
@@ -975,6 +1000,7 @@ mod tests {
 			taken: true,
 			refused_own: false,
 			refused_elevated: true,
+			refused_power: true,
 			audio: false,
 			relative_mouse: true,
 			pointer_shown: true,
@@ -1100,5 +1126,16 @@ mod tests {
 		assert!(Fragment::read(&out[..len - 1]).is_none());
 		out[4] = 2;
 		assert!(Fragment::read(&out[..len]).is_none());
+	}
+
+	#[test]
+	fn a_resend_names_a_bounded_number_of_fragments() {
+		const { assert!(4 + MAX_RESEND * 2 <= MAX_PAYLOAD) };
+		for missing in [vec![], vec![0, 7, 300], vec![1; MAX_RESEND]] {
+			assert_eq!(read_resend(&resend(9, &missing)), Some((9, missing)));
+		}
+		assert_eq!(read_resend(&resend(9, &[1; MAX_RESEND + 1])), None);
+		assert_eq!(read_resend(&resend(9, &[1])[..5]), None);
+		assert_eq!(read_resend(&[1, 2, 3]), None);
 	}
 }

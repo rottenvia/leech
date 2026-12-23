@@ -2,11 +2,14 @@
 //! the viewer's input while the permission allows it.
 use super::{End, Input, Link, MouseButton, Permission, Shared, stopped, wire};
 use crate::screen::{AudioChunk, EncodedFrame, Settings, SourceId, Worker};
+use crate::video::Rate;
 use opus2::{Application, Bitrate, Channels, Encoder};
 use platform::peer_cursor::{self, PeerCursor, Shape};
-use platform::remote_input::{Helper, Injector, ScreenRect, cursor_hidden};
+use platform::power_guard::PowerGuard;
+use platform::remote_input::{Helper, Injector, ScreenRect, Seen};
+use std::collections::VecDeque;
 use std::sync::{
-	Arc,
+	Arc, Mutex, PoisonError,
 	atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
 };
 use std::time::{Duration, Instant};
@@ -44,8 +47,8 @@ const MIN_BITRATE: u32 = 1_000_000;
 const MAX_STREAM_PIXELS: u64 = 3440 * 1440;
 /// Round trip above the link's quietest one: packets are queuing in a router, so the rate
 /// stops growing, and comes down before the queue turns into delay.
-const QUEUE_HOLD_MS: u32 = 15;
-const QUEUE_CUT_MS: u32 = 40;
+const QUEUE_HOLD: Duration = Duration::from_millis(15);
+const QUEUE_CUT: Duration = Duration::from_millis(40);
 /// Pictures per second at first, and once the viewer says it keeps up, when this display shows
 /// more than [`FAST_DISPLAY`] itself.
 const PACE: u32 = 60;
@@ -56,9 +59,19 @@ const AUDIO_BITRATE: i32 = 96_000;
 const AUDIO_FRAME: usize = 960 * 2;
 /// System audio waiting for a whole Opus frame; more than this is old and dropped.
 const MAX_AUDIO_PENDING: usize = AUDIO_FRAME * 10;
-/// Fragments sent back to back before pacing yields for a millisecond: a 12 Mbps 60 fps
-/// picture goes in one burst, a keyframe spread over a few milliseconds.
+/// Milliseconds a picture's datagrams spread over, and the least and the most that go in one: a
+/// whole picture at line speed overruns a router or Wi-Fi well below the rate they carry. At the
+/// least (77 Mbps) a slower link delivers the last one no later than it would have anyway.
+const SPREAD: usize = 5;
+const MIN_BURST: usize = 8;
 const BURST: usize = 32;
+/// Pictures kept for the viewer to ask lost pieces of again: a quarter second at 120 a second.
+const RECENT_FRAMES: usize = 32;
+const RECENT_BYTES: usize = 2 * crate::screen::MAX_ENCODED_BYTES;
+/// Of the bitrate, what may go again; saved up for this many seconds, and at least so many bytes.
+const AGAIN_SHARE: f64 = 0.25;
+const AGAIN_SAVED: f64 = 0.4;
+const AGAIN_LEAST: f64 = 32_000.0;
 /// Cursor-capture checks; state also goes out every fifth tick.
 const TICK: Duration = Duration::from_millis(100);
 const STATE_TICKS: u32 = 5;
@@ -83,6 +96,8 @@ enum Command {
 	WatchKeys([Option<(u16, bool)>; 2]),
 	/// The picture of the controller's own pointer.
 	Pointer(Shape),
+	/// Looks at the cursor, in case no input came.
+	Look,
 }
 
 pub struct Host {
@@ -110,25 +125,29 @@ impl Hand {
 	}
 }
 
-/// How this PC's pointer stands, which decides how the viewer's moves.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Pointer {
-	hidden: bool,
-	/// A game holds it in place while the viewer drags.
-	pinned: bool,
+/// Where this PC's own pointer is.
+#[cfg(not(all(test, target_os = "windows")))]
+use peer_cursor::own_place;
+
+/// Tests move this one, never the real pointer.
+#[cfg(all(test, target_os = "windows"))]
+pub(super) static TEST_PLACE: std::sync::Mutex<Option<(i32, i32)>> = std::sync::Mutex::new(None);
+#[cfg(all(test, target_os = "windows"))]
+fn own_place() -> Option<(i32, i32)> {
+	TEST_PLACE.lock().unwrap().or_else(peer_cursor::own_place)
 }
 
 /// Refusals the injector noted, reported in the next state.
 const REFUSED_OWN: u8 = 1;
 const REFUSED_ELEVATED: u8 = 2;
+const REFUSED_POWER: u8 = 4;
 
 impl Host {
-	/// Starts capture and the session on `link`; `name` goes beside the viewer's pointer here.
+	/// Starts capture and the session on `link`.
 	/// `wake` runs when the session ends. Tasks run on the link's own media thread, so `runtime`
 	/// is unused.
 	pub fn start(
 		mut link: Link,
-		name: &str,
 		config: HostConfig,
 		_runtime: &tokio::runtime::Handle,
 		wake: impl Fn() + Send + Sync + 'static,
@@ -149,7 +168,6 @@ impl Host {
 		let in_the_way = Arc::new(AtomicU32::new(0));
 		match launch(
 			&mut link,
-			name.to_owned(),
 			config,
 			kbps.clone(),
 			&hand,
@@ -230,7 +248,6 @@ impl Host {
 
 fn launch(
 	link: &mut Link,
-	name: String,
 	config: HostConfig,
 	kbps: Arc<AtomicU32>,
 	hand: &Hand,
@@ -272,19 +289,17 @@ fn launch(
 	let rect = rect(screen);
 	let refused = Arc::new(AtomicU8::new(0));
 	let (taken, noted) = (hand.0.subscribe(), refused.clone());
-	let (pointer, moved) = watch::channel(Pointer {
-		hidden: cursor_hidden(),
-		pinned: false,
-	});
+	let (pointer, moved) = watch::channel(Seen::default());
 	std::thread::Builder::new()
 		.name("remote-input".into())
-		.spawn(move || inject_loop(&name, rect, commands, &taken, &noted, &admin, &pointer))
+		.spawn(move || inject_loop(rect, commands, &taken, &noted, &admin, &pointer))
 		.map_err(|_| "Remote control input could not start")?;
 
 	let audio = Arc::new(AtomicBool::new(config.audio));
 	let (config_send, configs) = watch::channel(config);
 	let runtime = shared.runtime.clone();
-	runtime.spawn(send_video(shared.clone(), video.frames));
+	let recent = Arc::new(Mutex::new(Recent::default()));
+	runtime.spawn(send_video(shared.clone(), video.frames, recent.clone()));
 	if let Some(chunks) = video.audio.take() {
 		runtime.spawn(send_audio(shared.clone(), chunks, audio.clone()));
 	}
@@ -314,7 +329,8 @@ fn launch(
 		keyframe_at: Instant::now(),
 		kbps,
 		measured: (Instant::now(), 0),
-		quietest_rtt: u32::MAX,
+		rate: Steady::new(START_BITRATE.min(max_bitrate)),
+		recent,
 		taken: hand.0.subscribe(),
 		refused,
 		report: 0,
@@ -342,19 +358,21 @@ fn rect(screen: (u32, u32)) -> ScreenRect {
 /// it at the end releases everything still held and closes the administrator helper. Input
 /// still queued when the host takes its PC back is dropped.
 fn inject_loop(
-	name: &str,
 	rect: ScreenRect,
 	mut commands: mpsc::Receiver<Command>,
 	taken: &watch::Receiver<bool>,
 	refused: &AtomicU8,
 	admin: &AtomicBool,
-	pointer: &watch::Sender<Pointer>,
+	pointer: &watch::Sender<Seen>,
 ) {
 	let _resolution = crate::timer::Resolution::acquire();
 	let mut injector = Injector::new(rect);
 	// The controller's own pointer, beside this PC's, and the hook that keeps this PC's own
 	// mouse apart from it; gone with the session.
-	let mut peer = PeerCursor::start(name);
+	let mut peer = PeerCursor::start();
+	let _guard = PowerGuard::start(
+		"The person controlling this PC with Leech tried to turn it off".to_owned(),
+	);
 	loop {
 		let command = if injector.restoring() {
 			// This PC's cursor goes back soon after the controller's click.
@@ -399,19 +417,24 @@ fn inject_loop(
 					peer.reshape(shape);
 				}
 			}
+			Command::Look => {}
 		}
 		injector.settle();
 		if let Some(peer) = &mut peer {
 			peer.place(injector.peer().filter(|_| !*taken.borrow()));
 		}
-		let now = Pointer {
-			hidden: cursor_hidden(),
-			pinned: injector.pointer_pinned(),
-		};
+		let now = injector.seen();
 		pointer.send_if_modified(|before| std::mem::replace(before, now) != now);
 		let noted = injector.take_refused();
-		let bits =
-			(u8::from(noted.own) * REFUSED_OWN) | (u8::from(noted.elevated) * REFUSED_ELEVATED);
+		let bits = (u8::from(noted.own) * REFUSED_OWN)
+			| (u8::from(noted.elevated) * REFUSED_ELEVATED)
+			| (u8::from(noted.power) * REFUSED_POWER);
+		if noted.power {
+			client_core::journal::note(
+				"remote",
+				"the controller may not turn this PC off".to_owned(),
+			);
+		}
 		if bits != 0 {
 			refused.fetch_or(bits, Ordering::Relaxed);
 		}
@@ -447,14 +470,14 @@ struct Control {
 	display: Display,
 	screen: (u32, u32),
 	stream: (u32, u32),
-	pointer: Pointer,
+	pointer: Seen,
 	/// The same as the input thread sees it, at once.
-	moved: watch::Receiver<Pointer>,
+	moved: watch::Receiver<Seen>,
 	keyframe_at: Instant,
 	kbps: Arc<AtomicU32>,
 	measured: (Instant, u64),
-	/// The lowest round trip seen, in milliseconds: the link with nothing queued.
-	quietest_rtt: u32,
+	rate: Steady,
+	recent: Arc<Mutex<Recent>>,
 	/// The host holds its take-over key.
 	taken: watch::Receiver<bool>,
 	/// Refusals noted by the injector since the last look.
@@ -525,16 +548,15 @@ impl Control {
 				}
 				_ = tick.tick() => {
 					ticks = ticks.wrapping_add(1);
-					// The input thread looks only while there is input.
-					let hidden = cursor_hidden();
+					// The input thread looks only when something comes.
+					self.command(Command::Look, false);
 					let refused = self.refused.swap(0, Ordering::Relaxed);
 					self.report |= refused;
 					if refused & REFUSED_OWN != 0 && peer_cursor::hand_rests() {
 						self.in_the_way.fetch_add(1, Ordering::Relaxed);
 						self.shared.wake();
 					}
-					let mut changed = hidden != self.pointer.hidden || self.report != 0;
-					self.pointer.hidden = hidden;
+					let mut changed = self.report != 0;
 					if ticks.is_multiple_of(STATE_TICKS) {
 						if let Some(result) = worker.result() {
 							let reason = result.err().unwrap_or("Screen capture stopped");
@@ -624,16 +646,32 @@ impl Control {
 			}
 			wire::LOSS => {
 				if let Some(permille) = wire::Reader(payload).u16() {
-					let rtt = self.shared.rtt();
-					// Rises a little each report, so a slower route found later becomes the
-					// new quiet level instead of reading as a queue for ever.
-					self.quietest_rtt = self.quietest_rtt.saturating_add(1).min(rtt.max(1));
-					let queue = rtt.saturating_sub(self.quietest_rtt);
-					let rate = self.bitrate.load(Ordering::Acquire);
-					self.bitrate.store(
-						next_rate(rate, permille, queue).clamp(MIN_BITRATE, self.max_bitrate),
-						Ordering::Release,
+					let trips = self.shared.trips.each_ref();
+					let bitrate = self.rate.report(
+						permille,
+						trips.map(|trip| trip.load(Ordering::Relaxed)),
+						self.shared.sent.load(Ordering::Relaxed),
+						self.max_bitrate,
+						Instant::now(),
 					);
+					self.bitrate.store(bitrate, Ordering::Release);
+				}
+			}
+			wire::RESEND => {
+				let again = self
+					.recent
+					.lock()
+					.unwrap_or_else(PoisonError::into_inner)
+					.again(
+						payload,
+						self.bitrate.load(Ordering::Acquire),
+						Instant::now(),
+					);
+				if let Some((id, frame, pieces)) = again {
+					let shared = self.shared.clone();
+					self.shared
+						.runtime
+						.spawn(async move { send_again(&shared, id, &frame, &pieces).await });
 				}
 			}
 			_ => {}
@@ -672,7 +710,7 @@ impl Control {
 	async fn send_place(&mut self) {
 		let hidden = self.pointer.hidden && !peer_cursor::apart();
 		let (width, height) = (self.screen.0 as f32, self.screen.1 as f32);
-		let at = peer_cursor::own_place()
+		let at = own_place()
 			.filter(|_| !hidden)
 			.map(|(x, y)| ((x as f32 + 0.5) / width, (y as f32 + 0.5) / height))
 			.filter(|(x, y)| (0.0..=1.0).contains(x) && (0.0..=1.0).contains(y));
@@ -700,9 +738,10 @@ impl Control {
 			taken,
 			refused_own: self.report & REFUSED_OWN != 0,
 			refused_elevated: self.report & REFUSED_ELEVATED != 0,
+			refused_power: self.report & REFUSED_POWER != 0,
 			audio: self.config.audio,
-			relative_mouse: self.pointer.hidden || self.pointer.pinned,
-			pointer_shown: self.pointer.pinned && !self.pointer.hidden,
+			relative_mouse: self.pointer.locked,
+			pointer_shown: self.pointer.shown,
 			screen: (narrow(self.screen.0), narrow(self.screen.1)),
 			stream: (narrow(self.stream.0), narrow(self.stream.1)),
 			content: content(self.screen, self.stream).map(narrow),
@@ -736,15 +775,48 @@ fn ceiling(stream: (u32, u32), fps: u32) -> u32 {
 	(bits as u32).clamp(6_000_000, crate::screen::MAX_BITRATE)
 }
 
-/// The rate after a loss report: a quarter off for real loss or a growing queue, steady at a
-/// little loss or a short queue, otherwise a tenth more.
-fn next_rate(rate: u32, loss_permille: u16, queue_ms: u32) -> u32 {
-	if loss_permille >= 31 || queue_ms >= QUEUE_CUT_MS {
-		rate / 4 * 3
-	} else if loss_permille >= 10 || queue_ms >= QUEUE_HOLD_MS {
-		rate
-	} else {
-		rate / 10 * 11
+/// Finds the rate the link carries from the viewer's loss reports and the pings, and stays just
+/// below it like a screen share does ([`Rate`]).
+pub(super) struct Steady {
+	rate: Rate,
+	/// Bytes sent up to the last report.
+	sent: u64,
+}
+
+impl Steady {
+	pub(super) fn new(bitrate: u32) -> Self {
+		let mut rate = Rate::new(bitrate, tokio::time::Instant::now());
+		rate.target = bitrate;
+		rate.queue = [QUEUE_HOLD, QUEUE_CUT];
+		Self { rate, sent: 0 }
+	}
+
+	/// The bitrate after a loss report. `trips` are the last two round trips in milliseconds,
+	/// newest first, and `sent` is every byte so far.
+	pub(super) fn report(
+		&mut self,
+		permille: u16,
+		trips: [u32; 2],
+		sent: u64,
+		maximum: u32,
+		now: Instant,
+	) -> u32 {
+		let now = tokio::time::Instant::from_std(now);
+		let rate = &mut self.rate;
+		rate.maximum = maximum;
+		rate.sent(
+			(sent.saturating_sub(self.sent) / wire::MAX_DATAGRAM as u64) as u32,
+			0,
+		);
+		self.sent = sent;
+		for trip in trips.into_iter().rev().filter(|trip| *trip > 0) {
+			rate.round_trip(Duration::from_millis(trip.into()), now);
+		}
+		let lost = u32::from(permille.min(1000)) * 255 / 1000;
+		rate.observe(Some(lost as u8), None, now);
+		rate.tick(now);
+		rate.target = rate.target.max(MIN_BITRATE);
+		rate.target
 	}
 }
 
@@ -767,8 +839,108 @@ fn content(screen: (u32, u32), stream: (u32, u32)) -> [u32; 4] {
 	]
 }
 
-/// Fragments each access unit; big ones are paced so a keyframe never leaves as one burst.
-async fn send_video(shared: Arc<Shared>, mut frames: mpsc::Receiver<EncodedFrame>) {
+/// How many of a picture's `total` datagrams may be out `elapsed` after its first.
+pub(super) fn due(total: usize, elapsed: Duration) -> usize {
+	total.div_ceil(SPREAD).clamp(MIN_BURST, BURST) * (elapsed.as_millis() as usize + 1)
+}
+
+/// Waits until datagram `index` of `total` may go; a late wake lets the ones it held up go too.
+async fn turn(began: Instant, index: usize, total: usize) {
+	while index >= due(total, began.elapsed()) {
+		tokio::time::sleep(Duration::from_millis(1)).await;
+	}
+}
+
+/// Fragment `index` of picture `id`.
+pub(super) fn piece(id: u32, frame: &EncodedFrame, index: usize) -> wire::Fragment<'_> {
+	let start = index * wire::MAX_FRAGMENT;
+	let end = frame.data.len().min(start + wire::MAX_FRAGMENT);
+	wire::Fragment {
+		frame: id,
+		index: index as u16,
+		count: frame.data.len().div_ceil(wire::MAX_FRAGMENT) as u16,
+		keyframe: frame.keyframe,
+		timestamp: frame.timestamp,
+		data: &frame.data[start..end],
+	}
+}
+
+/// The pictures sent last, for the viewer to ask lost pieces of again.
+#[derive(Default)]
+pub(super) struct Recent {
+	frames: VecDeque<(u32, Arc<EncodedFrame>)>,
+	bytes: usize,
+	/// Bytes that may go again, as of then.
+	credit: f64,
+	at: Option<Instant>,
+}
+
+impl Recent {
+	pub(super) fn keep(&mut self, id: u32, frame: Arc<EncodedFrame>) {
+		self.bytes += frame.data.len();
+		self.frames.push_back((id, frame));
+		while self.frames.len() > RECENT_FRAMES || self.bytes > RECENT_BYTES {
+			let Some((_, old)) = self.frames.pop_front() else {
+				break;
+			};
+			self.bytes -= old.data.len();
+		}
+	}
+
+	/// What a [`wire::RESEND`] asks for. All of it or nothing, since a picture is no use in part,
+	/// and only within a share of `bitrate`, whatever the viewer asks.
+	pub(super) fn again(
+		&mut self,
+		request: &[u8],
+		bitrate: u32,
+		now: Instant,
+	) -> Option<(u32, Arc<EncodedFrame>, Vec<u16>)> {
+		let (id, mut pieces) = wire::read_resend(request)?;
+		let frame = self
+			.frames
+			.iter()
+			.find(|(known, _)| *known == id)?
+			.1
+			.clone();
+		let count = frame.data.len().div_ceil(wire::MAX_FRAGMENT) as u16;
+		if pieces.is_empty() {
+			pieces = (0..count).collect();
+		}
+		pieces.retain(|index| *index < count);
+		let share = f64::from(bitrate) / 8.0 * AGAIN_SHARE;
+		let saved = (share * AGAIN_SAVED).max(AGAIN_LEAST);
+		let earned = self.at.map_or(saved, |at| {
+			now.saturating_duration_since(at).as_secs_f64() * share
+		});
+		self.credit = (self.credit + earned).min(saved);
+		self.at = Some(now);
+		let cost = (pieces.len() * wire::MAX_DATAGRAM) as f64;
+		if pieces.is_empty() || cost > self.credit {
+			return None;
+		}
+		self.credit -= cost;
+		Some((id, frame, pieces))
+	}
+}
+
+/// Sends pieces of a picture once more, each sealed anew under its own counter.
+async fn send_again(shared: &Shared, id: u32, frame: &EncodedFrame, pieces: &[u16]) {
+	let mut payload = [0; wire::MAX_PAYLOAD];
+	let began = Instant::now();
+	for (at, &index) in pieces.iter().enumerate() {
+		turn(began, at, pieces.len()).await;
+		let len = piece(id, frame, index.into()).write(&mut payload);
+		shared.send(wire::VIDEO, &payload[..len]).await;
+	}
+}
+
+/// Fragments each access unit, spread over a few milliseconds. Pointers, states and sound go out
+/// from tasks of their own in between.
+async fn send_video(
+	shared: Arc<Shared>,
+	mut frames: mpsc::Receiver<EncodedFrame>,
+	recent: Arc<Mutex<Recent>>,
+) {
 	let mut stop = shared.stop.subscribe();
 	let mut payload = [0; wire::MAX_PAYLOAD];
 	let mut repairs = Vec::new();
@@ -784,32 +956,33 @@ async fn send_video(shared: Arc<Shared>, mut frames: mpsc::Receiver<EncodedFrame
 			continue;
 		}
 		id = id.wrapping_add(1);
+		let frame = Arc::new(frame);
+		recent
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+			.keep(id, frame.clone());
 		let groups = wire::repairs(count);
 		repairs.clear();
 		repairs.resize(groups * wire::MAX_FRAGMENT, 0);
 		let last = frame.data.len() - (count - 1) * wire::MAX_FRAGMENT;
-		for (index, data) in frame.data.chunks(wire::MAX_FRAGMENT).enumerate() {
+		let began = Instant::now();
+		for index in 0..count {
+			let fragment = piece(id, &frame, index);
 			let start = index % groups * wire::MAX_FRAGMENT;
-			wire::combine(&mut repairs[start..start + wire::MAX_FRAGMENT], data);
-			if index > 0 && index.is_multiple_of(BURST) {
-				tokio::time::sleep(Duration::from_millis(1)).await;
-				if *stop.borrow() {
-					return;
-				}
+			wire::combine(
+				&mut repairs[start..start + wire::MAX_FRAGMENT],
+				fragment.data,
+			);
+			turn(began, index, count + groups).await;
+			if *stop.borrow() {
+				return;
 			}
-			let len = wire::Fragment {
-				frame: id,
-				index: index as u16,
-				count: count as u16,
-				keyframe: frame.keyframe,
-				timestamp: frame.timestamp,
-				data,
-			}
-			.write(&mut payload);
+			let len = fragment.write(&mut payload);
 			shared.send(wire::VIDEO, &payload[..len]).await;
 		}
-		// A lost fragment would stop the picture until a whole new one was asked for and came.
+		// A lost fragment would hold the picture up until it was asked for and came again.
 		for (index, data) in repairs.chunks(wire::MAX_FRAGMENT).enumerate() {
+			turn(began, count + index, count + groups).await;
 			let len = wire::Fragment {
 				frame: id,
 				index: index as u16,
@@ -958,16 +1131,65 @@ mod tests {
 	}
 
 	#[test]
-	fn the_rate_backs_off_for_loss_or_a_queue_and_grows_on_a_clear_link() {
+	fn the_most_a_picture_may_use_follows_its_size() {
 		assert_eq!(ceiling((1920, 1080), 60), 19_906_560);
 		assert!(ceiling((2560, 1440), 60) > 35_000_000);
 		assert_eq!(ceiling((3440, 1440), 120), crate::screen::MAX_BITRATE);
 		assert_eq!(ceiling((1280, 720), 60), 8_847_360);
-		assert_eq!(next_rate(10_000_000, 0, 0), 11_000_000);
-		assert_eq!(next_rate(10_000_000, 15, 0), 10_000_000);
-		assert_eq!(next_rate(10_000_000, 0, QUEUE_HOLD_MS), 10_000_000);
-		assert_eq!(next_rate(10_000_000, 40, 0), 7_500_000);
-		assert_eq!(next_rate(10_000_000, 0, QUEUE_CUT_MS), 7_500_000);
+	}
+
+	#[test]
+	fn a_picture_spreads_over_less_than_a_frame() {
+		let ms = Duration::from_millis;
+		// A still screen's few datagrams go at once.
+		assert!(due(8, ms(0)) >= 8);
+		// 27 Mbps at 120 a second, and a picture several times that.
+		for (total, least, most) in [(28, 3, 4), (150, 4, 5)] {
+			assert!(due(total, ms(least - 1)) < total && due(total, ms(most)) >= total);
+		}
+		assert_eq!(due(4000, ms(9)), 10 * BURST);
+	}
+
+	#[test]
+	fn lost_pieces_go_again_within_a_share_of_the_bitrate() {
+		let now = Instant::now();
+		let frame = |fragments: usize| {
+			Arc::new(EncodedFrame {
+				data: (0..fragments * wire::MAX_FRAGMENT - 7)
+					.map(|at| (at % 251) as u8)
+					.collect(),
+				timestamp: 5,
+				keyframe: false,
+			})
+		};
+		let mut recent = Recent::default();
+		for id in 1..=40 {
+			recent.keep(id, frame(4));
+		}
+		assert_eq!(recent.frames.len(), RECENT_FRAMES);
+		assert_eq!(
+			recent.bytes,
+			RECENT_FRAMES * (4 * wire::MAX_FRAGMENT - 7),
+			"what left is not counted"
+		);
+		let mut ask =
+			|id, pieces: &[u16], now| recent.again(&wire::resend(id, pieces), 8_000_000, now);
+		// Named pieces, and only ones there are; all of a picture that never came.
+		let (id, kept, pieces) = ask(40, &[1, 3, 9], now).unwrap();
+		assert_eq!((id, pieces), (40, vec![1, 3]));
+		assert_eq!(piece(id, &kept, 3).data.len(), wire::MAX_FRAGMENT - 7);
+		assert_eq!(ask(39, &[], now).unwrap().2, [0, 1, 2, 3]);
+		// Too long ago, never sent, or nothing real.
+		assert!(ask(2, &[], now).is_none() && ask(41, &[], now).is_none());
+		assert!(ask(40, &[9], now).is_none());
+		// Whatever is asked for over ten seconds, no more than a quarter of the bitrate goes.
+		let mut again = 0;
+		for step in 0..10_000 {
+			if let Some((_, _, pieces)) = ask(40, &[], now + Duration::from_millis(step)) {
+				again += pieces.len() * wire::MAX_DATAGRAM;
+			}
+		}
+		assert!((2_300_000..2_650_000).contains(&again), "{again} bytes");
 	}
 
 	#[test]

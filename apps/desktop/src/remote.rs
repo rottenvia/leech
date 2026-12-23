@@ -86,12 +86,66 @@ struct Session {
 	config: Option<HostConfig>,
 	texture: VideoTexture,
 	held_at: Instant,
-	/// Refusal counts already shown (Leech itself, administrator apps) and when.
-	refusals: [(u32, Option<Instant>); 2],
+	/// Refusal counts already shown (Leech itself, administrator apps, turning it off) and when.
+	refusals: [(u32, Option<Instant>); 3],
 	/// This PC is controlled: the helper for programs running as administrator.
 	elevation: Elevation,
 	/// How often Leech here was in the controller's way, as far as it was moved aside.
 	in_the_way: u32,
+	pace: Pace,
+}
+
+/// How smoothly the other side's pointer moved here, for the journal.
+#[derive(Default)]
+struct Pace {
+	place: Option<(f32, f32)>,
+	last: Option<Instant>,
+	/// While it moved: how long, how often that came in and was drawn, and longer stops.
+	moving: Duration,
+	came: u32,
+	drawn: u32,
+	stops: u32,
+	moves: u32,
+}
+
+impl Pace {
+	/// This frame shows it at `place`, after `moves` changes in all.
+	fn draw(&mut self, place: Option<(f32, f32)>, moves: u32) {
+		if place == self.place {
+			return;
+		}
+		self.place = place;
+		let now = Instant::now();
+		let gap = self.last.replace(now).map(|last| now - last);
+		// After a longer rest it is a new motion.
+		if let Some(gap) = gap.filter(|gap| *gap < Duration::from_millis(200)) {
+			self.moving += gap;
+			self.came += moves.wrapping_sub(self.moves);
+			self.drawn += 1;
+			self.stops += u32::from(gap > Duration::from_millis(40));
+		}
+		self.moves = moves;
+	}
+
+	fn summary(&self) -> Option<String> {
+		let seconds = self.moving.as_secs_f32();
+		(seconds >= 1.0).then(|| {
+			format!(
+				"their pointer moved for {seconds:.0} s: {:.0} places a second came in, {:.0} were drawn, {} stops over 40 ms",
+				self.came as f32 / seconds,
+				self.drawn as f32 / seconds,
+				self.stops
+			)
+		})
+	}
+}
+
+impl Drop for Pace {
+	fn drop(&mut self) {
+		if let Some(summary) = self.summary() {
+			client_core::journal::note("remote", summary);
+		}
+	}
 }
 
 /// The administrator helper on the controlled PC (`platform::remote_input::helper`). It belongs
@@ -231,7 +285,8 @@ struct Steer {
 	area: egui::Rect,
 	/// A game there captured the mouse: the pointer's place means nothing.
 	relative: bool,
-	/// For a while already, so not only because Windows hides a pointer while typing.
+	/// For a while already, so not only because Windows hides a pointer while typing, and not
+	/// only because of a button that is up again.
 	settled: bool,
 	/// Where the pointer was when the last button went down, or is now.
 	anchor: Option<(i32, i32)>,
@@ -495,9 +550,10 @@ impl Remote {
 					config: None,
 					texture: VideoTexture::default(),
 					held_at: Instant::now(),
-					refusals: [(0, None); 2],
+					refusals: [(0, None); 3],
 					elevation: Elevation::default(),
 					in_the_way: 0,
+					pace: Pace::default(),
 				});
 				ui.remote.phase = Phase::Incoming {
 					peer: from,
@@ -586,9 +642,10 @@ impl Remote {
 					config: None,
 					texture: VideoTexture::default(),
 					held_at: Instant::now(),
-					refusals: [(0, None); 2],
+					refusals: [(0, None); 3],
 					elevation: Elevation::default(),
 					in_the_way: 0,
+					pace: Pace::default(),
 				});
 			}
 			Request::Answer(true) => {
@@ -705,7 +762,7 @@ impl Remote {
 					let wake = ctx.clone();
 					let config = config(grant, ui.remote.mouse.counts());
 					let wake = move || wake.request_repaint();
-					match Host::start(link, &session.name, config, runtime, wake) {
+					match Host::start(link, config, runtime, wake) {
 						Ok(host) => {
 							// It is in front after accepting, and it takes no clicks from outside.
 							out.aside = true;
@@ -772,6 +829,7 @@ impl Remote {
 						viewing.their_shape = Some(pointer_texture(ctx, &shape));
 					}
 					viewing.their_pointer = status.their_pointer;
+					session.pace.draw(status.their_pointer, status.their_moves);
 					viewing.look = cursor_icon(status.look);
 					if let Some(picture) = picture {
 						viewing.texture = session.texture.upload(
@@ -1035,6 +1093,10 @@ impl Remote {
 			(
 				status.refused_elevated,
 				"That app runs as administrator, and {name}'s PC did not allow those this time",
+			),
+			(
+				status.refused_power,
+				"You can't turn off {name}'s PC from here. Only {name} can",
 			),
 		]) {
 			if count == *seen {
@@ -1930,6 +1992,27 @@ mod tests {
 			[at(0.0, 0.5, 0, 4)]
 		);
 		assert_eq!(steer.inputs(&button(true), None).len(), 2);
+	}
+
+	#[test]
+	fn the_journal_says_how_smoothly_their_pointer_moved() {
+		let mut pace = Pace::default();
+		// Three places came in for each one drawn, after one that was there before.
+		for step in 0..4_u16 {
+			pace.draw(Some((f32::from(step) / 8.0, 0.5)), 1 + 3 * u32::from(step));
+			// Standing still is no stop.
+			pace.draw(Some((f32::from(step) / 8.0, 0.5)), 1 + 3 * u32::from(step));
+			std::thread::sleep(Duration::from_millis(2));
+		}
+		assert_eq!((pace.came, pace.drawn), (9, 3));
+		assert!(pace.summary().is_none(), "too short to say anything");
+		(pace.moving, pace.stops) = (Duration::from_secs(3), 2);
+		assert_eq!(
+			pace.summary().as_deref(),
+			Some(
+				"their pointer moved for 3 s: 3 places a second came in, 1 were drawn, 2 stops over 40 ms"
+			)
+		);
 	}
 
 	#[test]

@@ -17,6 +17,7 @@ pub mod overlay_keeper;
 pub mod overlay_window;
 pub mod peer_cursor;
 pub mod pointer;
+pub mod power_guard;
 pub mod processes;
 pub mod proxy_credentials;
 pub mod raw_mouse;
