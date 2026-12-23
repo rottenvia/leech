@@ -977,6 +977,15 @@ numbers leave out:
   144 Hz, 17 ms at 60 Hz). While the other screen fills the window, frames now replace each other
   (`PresentMode::Mailbox`, Direct3D 12 only, at most 250 a second) instead of queueing.
 
+**Latency (0.1.36).** Same measurement: about 15 ms while the screen moves and about 20 ms for a
+change on a still one, when the PC has a processor to spare. With every processor busy, as under a
+heavy game, a change took 66 to 91 ms and up to 12 of 160 never arrived. The hardware encoder
+reports its pictures on threads of Windows' own, which MMCSS does not reach, and the decoder
+thread had no priority at all. The decoder now joins MMCSS, and while any media loop runs the
+process goes one step above normal priority (`timer.rs`): 15 to 27 ms under the same load, none
+missed (three runs each way, taking turns, both ends on one PC). The test's own clock runs at the
+highest priority since then, so it does not measure its own waiting.
+
 ## Who watches your stream — December 13, 2026
 
 While this device shares its screen, the avatars of the people watching stand in a column at the

@@ -746,6 +746,8 @@ pub(crate) fn spawn_decoder(sink: VideoSink) -> Result<(DecoderQueue, Lost), &'s
 	let worker = std::thread::Builder::new()
 		.name("remote-video".into())
 		.spawn(move || {
+			// A game on the watching PC must not hold the picture up.
+			let _resolution = crate::timer::Resolution::acquire();
 			decode_loop(receive, sink, report, thread_counters, true);
 			// Signal only after every decoder and native runtime has been released.
 			#[cfg(test)]

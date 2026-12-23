@@ -11,6 +11,8 @@
 //! A game that saturates every core starves normal-priority threads: voice and the stream
 //! freeze together. Media and audio threads therefore join MMCSS, the Windows scheduler
 //! class for audio and video, which runs them ahead of the game but caps their share.
+//! The hardware encoder reports its pictures on threads of Windows' own, which no such call
+//! reaches: the process itself goes one step above normal meanwhile.
 use std::future::Future;
 
 pub(crate) struct Resolution {
@@ -77,12 +79,34 @@ fn exempt_from_power_throttling(exempt: bool) {
 	};
 }
 
+/// Moves the process one step above normal priority, or back. A class someone else chose stays.
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+fn step_ahead(ahead: bool) {
+	use windows::Win32::System::Threading::{
+		ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetPriorityClass, NORMAL_PRIORITY_CLASS,
+		SetPriorityClass,
+	};
+	let (from, to) = if ahead {
+		(NORMAL_PRIORITY_CLASS, ABOVE_NORMAL_PRIORITY_CLASS)
+	} else {
+		(ABOVE_NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS)
+	};
+	// SAFETY: The pseudo-handle needs no closing; plain values otherwise.
+	unsafe {
+		if GetPriorityClass(GetCurrentProcess()) == from.0 {
+			let _ = SetPriorityClass(GetCurrentProcess(), to);
+		}
+	}
+}
+
 impl Resolution {
 	pub(crate) fn acquire() -> Self {
 		#[cfg(target_os = "windows")]
 		if let Ok(mut count) = THROTTLING_OPT_OUTS.lock() {
 			if *count == 0 {
 				exempt_from_power_throttling(true);
+				step_ahead(true);
 			}
 			*count += 1;
 		}
@@ -120,6 +144,7 @@ impl Drop for Resolution {
 			*count = count.saturating_sub(1);
 			if *count == 0 {
 				exempt_from_power_throttling(false);
+				step_ahead(false);
 			}
 		}
 	}
