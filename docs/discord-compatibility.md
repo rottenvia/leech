@@ -2177,7 +2177,8 @@ Invisible stops polling and clears publication. Spotify shares the existing rate
 sender alongside games/custom status. The local profile previews Spotify when no game is active.
 Unlinking or disabling Spotify activity is noticed with the Gateway event, or within 10 minutes
 without it; service cooldowns apply. That Discord sends the event for this preference is
-live-unverified. A refused token is asked for again after five minutes.
+live-unverified. A refused token is asked for again after five minutes, one that failed on the
+network after one. Without an answer, what the account last hid (a private session) stays hidden.
 Track-end polls retain the previous activity while awaiting the next response, with a
 10–30 second request timeout instead of cancelling immediately at the old track deadline.
 The offline debug command is `cargo run --locked -p leech --features demo -- --demo --demo-check-spotify`.

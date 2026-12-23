@@ -114,13 +114,18 @@ impl Playback {
 		}
 		if self.token.is_none() {
 			let route = format!("/users/@me/connections/spotify/{connection}/access-token");
-			// Set first and cleared by the answer. The account may be gone, so it is read again.
-			self.retry_at = Some(Instant::now() + REFUSED);
+			// Set first and cleared by the answer: a failed or cancelled request waits too. After a
+			// refusal the account may be gone, so it is read again.
+			self.retry_at = Some(Instant::now() + RETRY);
 			let answer = api
 				.request_limited(Method::GET, &route, None, MAX_TOKEN_BYTES)
 				.await;
-			if answer.is_err() {
+			if answer
+				.as_ref()
+				.is_err_and(|failure| *failure != Failure::Network)
+			{
 				self.reread_at = Instant::now();
+				self.retry_at = Some(Instant::now() + REFUSED);
 			}
 			let bytes = Zeroizing::new(answer?);
 			#[derive(Deserialize)]

@@ -145,10 +145,19 @@ impl State {
 			.unwrap_or_default()
 	}
 
+	/// Whether `user` is in this device's call, also while it reconnects.
+	pub fn in_call(&self, user: Id) -> bool {
+		self.voice.active.as_ref().is_some_and(|call| {
+			call.participants
+				.iter()
+				.any(|participant| participant.user == user)
+		})
+	}
+
 	/// Sends a signal to someone in the call through their direct message, opening it first
 	/// (without navigating) when there is none yet.
 	pub fn send_remote_signal(&mut self, user: Id, signal: Signal) -> Option<Command> {
-		if !self.remote_peers().contains(&user) {
+		if !self.in_call(user) {
 			return None;
 		}
 		match self.remote_dm(user) {
@@ -175,7 +184,7 @@ impl State {
 		for (user, signal, requested) in waiting {
 			if let Some(channel) = self.remote_dm(user) {
 				commands.push(self.remote_send(channel, &signal));
-			} else if !self.remote_peers().contains(&user) {
+			} else if !self.in_call(user) {
 				// They left the call.
 			} else if self.user_action_pending() {
 				self.remote.outbox.push((user, signal, requested));
@@ -246,7 +255,7 @@ impl State {
 					.is_some_and(|user| user.id == message.author.id);
 				if !own
 					&& self.remote_dm(message.author.id) == Some(message.channel)
-					&& self.remote_peers().contains(&message.author.id)
+					&& self.in_call(message.author.id)
 					&& let Some(signal) = Signal::decode(&message.content)
 				{
 					let queue = match signal.kind {

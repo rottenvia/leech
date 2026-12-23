@@ -610,12 +610,16 @@ impl MessagingUi {
 				self.copy_diagnostic_info(ui.ctx());
 			}
 				design::card_divider(ui);
-				design::switch(
+				if design::switch(
 					ui,
 					"updates-performance-statistics",
 					Some("updates-performance-statistics-description"),
 					&mut self.performance_stats,
-				);
+				)
+				.changed()
+				{
+					self.performance_notice_answered = true;
+				}
 			},
 		);
 	}

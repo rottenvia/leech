@@ -158,6 +158,8 @@ impl Elevation {
 			&& let Some(helper) = self.ready.take()
 		{
 			self.running = host.use_helper(Some(helper));
+			// The session is ending: no second prompt for it.
+			self.off = !self.running;
 		}
 		if self.asking.is_none() && self.ready.is_none() && !self.running {
 			self.asking = Some(start_helper(shared, ctx));
@@ -420,13 +422,17 @@ impl Remote {
 		self.advance(ui, state, ctx, runtime, &mut out);
 		// Someone leaving the call ends what they were part of.
 		if let Some(session) = &self.session
-			&& !state.remote_peers().contains(&session.peer)
+			&& !state.in_call(session.peer)
 		{
-			let name = session.name.clone();
+			let who = if state.voice.active.is_some() {
+				format!("{} is", session.name)
+			} else {
+				"you are".to_owned()
+			};
 			self.finish(ui, state, &mut out, false);
 			ui.toasts.push(
 				ui::design::Level::Info,
-				format!("Remote control ended: {name} is no longer in the call"),
+				format!("Remote control ended: {who} no longer in the call"),
 			);
 		}
 		self.notify_refusals(ui);

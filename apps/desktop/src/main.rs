@@ -1928,8 +1928,10 @@ impl Desktop {
 		if !demo && let Ok(root) = local_store::data_dir() {
 			identity::load(&root);
 		}
-		// Everyone is asked once whether statistics may be kept and sent, before any line goes.
-		messaging.performance_notice_pending = perf_stats.notice_due();
+		// Asked once whether statistics may be kept and sent, before any line goes. Whoever has
+		// them off has answered: "Keep on" would turn them on.
+		messaging.performance_notice_pending =
+			messaging.performance_stats && perf_stats.notice_due();
 		#[cfg(feature = "demo")]
 		{
 			messaging.performance_notice_pending |=
@@ -2518,6 +2520,12 @@ impl Desktop {
 		let tray_window = {
 			let _runtime = runtime.enter();
 			tray_window::State::default()
+		};
+		#[cfg(feature = "demo")]
+		let tray_window = {
+			let mut window = tray_window;
+			window.parked = demo_offscreen();
+			window
 		};
 		#[cfg(target_os = "macos")]
 		let app_menu = {

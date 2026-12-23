@@ -26,7 +26,8 @@ the next summary or at close, even if Leech drew no frame meanwhile, and sent ab
 later instead of with the hourly send. Nothing is sent before a notice saying what is sent has
 been answered with **Keep on** or **Turn off**. Nothing else closes it, and it returns at the
 next launch until one of the two is pressed and the choice is saved, which
-`logs/performance.notice` records. Nor is anything sent while the saved settings, which may
+`logs/performance.notice` records. Someone who has statistics off is not asked, and the switch in
+settings is an answer too. Nor is anything sent while the saved settings, which may
 hold a "Turn off", cannot be read. While the receiver address in `perf_stats.rs` is empty,
 nothing is sent and no notice is due.
 
@@ -51,8 +52,8 @@ screen, at most one line in 30 seconds), shares and watched streams starting and
 their settings, audio devices found, changed, lost and failed (counts, never a device's name),
 clicks that were refused (which kind of button and the app's own reason), update steps, and
 Leech's overlay windows opening. The same entry again in a row only counts up. The receiver
-accepts the shape unchanged. `logs/performance.notice` now holds `3`, so everyone sees the notice
-once more before any of this is sent. Copied
+accepts the shape unchanged. `logs/performance.notice` now holds `3`, so everyone with statistics
+on sees the notice once more before any of this is sent. Copied
 sign-in failure details include the installation name and the latest 60 entries.
 
 ## Sign-in identity (November 5, 2026)

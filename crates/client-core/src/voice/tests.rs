@@ -547,6 +547,32 @@ fn new_private_calls_ring_once_and_hanging_up_stops_the_ringing() {
 	assert_eq!(rings(&world, false), 0);
 }
 
+/// So remote control and a request to share outlive a reconnect.
+#[test]
+fn people_stay_in_the_call_while_it_reconnects() {
+	let mut world = World::quiet();
+	world.state.start_call(ROOM, false);
+	world.settle();
+	world
+		.discord
+		.other_state(&world.state, world.now, PEER, Some(ROOM), false);
+	world.settle();
+	assert_eq!(world.state.remote_peers(), [PEER]);
+	world.discord.media_drop(world.now);
+	let mut apart = false;
+	for _ in 0..2_000 {
+		world.run(Duration::from_millis(10));
+		apart |= !world.connected_to(ROOM);
+		assert!(world.state.in_call(PEER));
+	}
+	assert!(apart && world.connected_to(ROOM));
+	world
+		.discord
+		.other_state(&world.state, world.now, PEER, None, false);
+	world.settle();
+	assert!(!world.state.in_call(PEER));
+}
+
 #[test]
 fn watching_follows_the_streamer_and_ends_when_they_stop() {
 	let mut world = World::quiet();

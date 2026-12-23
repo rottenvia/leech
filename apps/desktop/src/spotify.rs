@@ -85,8 +85,8 @@ pub async fn run(
 					hidden = local.is_some() && playback.linked();
 					linked = None;
 				}
-				// No answer: the app alone still knows what plays.
-				Err(_) => hidden = false,
+				// No answer: the app alone still knows what plays, and what the account hid stays so.
+				Err(_) => {}
 			}
 			asked_about = title;
 			let behind = local.as_ref().is_some_and(|local| {

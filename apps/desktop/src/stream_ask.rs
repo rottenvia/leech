@@ -184,16 +184,17 @@ impl StreamAsk {
 		}
 	}
 
-	/// Someone who left the call is asked and answered no longer.
+	/// Someone who left the call is asked and answered no longer, nor anyone once this device did.
 	fn gone(&mut self, ui: &mut ui::MessagingUi, state: &State) {
 		if self.asked.is_none() && self.incoming.is_none() && self.choosing.is_none() {
 			return;
 		}
-		let peers = state.remote_peers();
-		let left = |held: &Option<(u64, Id)>| held.is_some_and(|(_, who)| !peers.contains(&who));
+		let left = |held: &Option<(u64, Id)>| held.is_some_and(|(_, who)| !state.in_call(who));
 		if left(&self.asked) {
 			self.asked = None;
-			if let Some(waiting) = ui.stream_ask.waiting.take() {
+			if let Some(waiting) = ui.stream_ask.waiting.take()
+				&& state.voice.active.is_some()
+			{
 				ui.toasts.push(
 					ui::design::Level::Info,
 					format!("{} left the call", waiting.name),
