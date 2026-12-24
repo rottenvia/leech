@@ -2,7 +2,10 @@ use chacha20poly1305::{
 	KeyInit, XChaCha20Poly1305, XNonce,
 	aead::{Aead, Payload},
 };
-use davey::{DaveSession, ProposalsOperationType, SessionStatus, SigningKeyPair};
+use davey::{
+	DaveSession, ProposalsOperationType, SessionStatus, SigningKeyPair,
+	errors::SetExternalSenderError,
+};
 use openmls::prelude::{
 	ContentType, MlsMessageBodyIn, MlsMessageIn, Proposal, ProposalOrRefType, Sender,
 	SenderExtensionIndex,
@@ -347,6 +350,8 @@ const MAX_PREPARED: usize = 8;
 /// More refused commits or welcomes than this within the window means recovery is looping.
 const MAX_RESETS: usize = 3;
 const RESET_WINDOW: Duration = Duration::from_secs(60);
+/// Commits sent and not answered yet; Discord takes one of them at most.
+const MAX_SENT: usize = 8;
 
 /// A transition Discord prepared and has not executed yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -371,7 +376,13 @@ pub(crate) struct Dave {
 	resets: Vec<Instant>,
 	epochs: u16,
 	identity: Arc<Identity>,
-	pending_commit: Option<Vec<u8>>,
+	/// Commits sent for this epoch, the newest last; only that one can still be merged.
+	sent: Vec<Vec<u8>>,
+	/// Leaf keys of members whose device left. Back on a new one, they do not share this group.
+	gone: Vec<Vec<u8>>,
+	/// Signaling for a group this device is not in: the transition to refuse unless the welcome
+	/// follows.
+	unusable: Option<u16>,
 }
 impl Dave {
 	#[cfg(test)]
@@ -398,7 +409,9 @@ impl Dave {
 			resets: Vec::new(),
 			epochs: 0,
 			identity,
-			pending_commit: None,
+			sent: Vec::new(),
+			gone: Vec::new(),
+			unusable: None,
 		})
 	}
 	pub fn contains(&self, user: u64) -> bool {
@@ -477,52 +490,88 @@ impl Dave {
 		if changed {
 			self.ready = false;
 			self.waiting = false;
+			let left = self.leaves().filter(|(id, _)| *id == user);
+			let left: Vec<_> = left.map(|(_, key)| key).collect();
+			self.gone.extend(left);
 		}
 		Ok(changed)
 	}
-	/// Epoch zero has no media ratchets in Davey. Remain joined without opening audio devices.
-	pub fn wait_for_peer(&mut self) -> Result<(), &'static str> {
-		self.validate_group()?;
-		if !self.alone() || self.session.epoch().is_none_or(|epoch| epoch.as_u64() != 0) {
-			return Err("Unexpected sole-member DAVE transition");
-		}
-		self.prepared.clear();
-		self.ready = false;
-		self.waiting = true;
-		Ok(())
-	}
-	/// Safely transition a sole member into waiting mode, reinitializing the group
-	/// if it still contains departed peers or has advanced beyond epoch zero.
+	/// Nobody else is in the call: stay joined with media off. The group stays as it is. Discord
+	/// says when to start over (opcode 24), and may still count on this one: a friend whose app
+	/// restarted is removed from it and added again.
 	pub fn enter_sole_member_waiting(&mut self) -> Result<(), &'static str> {
 		if !self.alone() {
 			return Err("Cannot enter sole member waiting with peers announced");
 		}
-		if self.session.epoch().is_none_or(|epoch| epoch.as_u64() != 0)
-			|| self.validate_group().is_err()
-		{
-			self.reinitialize()?;
-		}
-		self.wait_for_peer()
+		self.wait_for_others();
+		Ok(())
 	}
-	pub fn reset(&mut self) -> Result<(), &'static str> {
-		self.reset_at(Instant::now())
+	/// Stay joined with media off until somebody asks to be secured with.
+	pub fn wait_for_others(&mut self) {
+		self.prepared.clear();
+		self.ready = false;
+		self.waiting = true;
+	}
+	/// Whether this device has done its part and nothing is under way: whoever is announced has
+	/// not asked to be secured with, and there is nobody to secure anything with until they do.
+	pub fn unanswered(&self) -> bool {
+		!self.ready
+			&& !self.prepared.iter().any(|next| next.group)
+			&& self.sent.is_empty()
+			&& self.unusable.is_none()
+			&& self.session.group().is_some()
+			&& !self.shared()
+	}
+	/// Somebody still in the call shares this group. Media runs for nobody else.
+	pub fn shared(&self) -> bool {
+		self.leaves().any(|(id, key)| {
+			(self.announced.contains(&id) || Some(id) == self.peer) && !self.gone.contains(&key)
+		})
+	}
+	/// The other members of the group, each with the key that tells their devices apart.
+	fn leaves(&self) -> impl Iterator<Item = (u64, Vec<u8>)> {
+		let members = self
+			.session
+			.group()
+			.into_iter()
+			.flat_map(|group| group.members());
+		members.filter_map(|member| {
+			let id = member.credential.serialized_content().try_into().ok()?;
+			let id = u64::from_be_bytes(id);
+			(id != self.own).then_some((id, member.encryption_key))
+		})
+	}
+	/// A negotiation got no answer: begin again. Returns the transition to refuse (opcode 31), so
+	/// Discord adds this device anew instead of counting on the group it dropped.
+	pub fn start_over(&mut self) -> Result<Option<u16>, &'static str> {
+		let open = self.prepared.iter().rfind(|next| next.group);
+		let open = self.unusable.or(open.map(|next| next.id));
+		self.reset("no answer")?;
+		Ok(open)
+	}
+	pub fn reset(&mut self, why: &'static str) -> Result<(), &'static str> {
+		self.reset_at(Instant::now(), why)
 	}
 	/// Counted within a window: a long call may refuse a commit now and then.
-	fn reset_at(&mut self, now: Instant) -> Result<(), &'static str> {
+	fn reset_at(&mut self, now: Instant, why: &'static str) -> Result<(), &'static str> {
 		self.resets
 			.retain(|at| now.duration_since(*at) < RESET_WINDOW);
 		if self.resets.len() == MAX_RESETS {
 			return Err("DAVE recovery limit reached; rejoin the call");
 		}
 		self.resets.push(now);
-		self.reinitialize()
+		self.reinitialize(why)
 	}
-	pub fn reinitialize(&mut self) -> Result<(), &'static str> {
+	/// Drops the group for a new one with only this device. `why` goes to the journal.
+	pub fn reinitialize(&mut self, why: &'static str) -> Result<(), &'static str> {
+		client_core::journal::note("voice", format!("call encryption: group reset ({why})"));
 		self.transition_budget()?;
 		self.ready = false;
 		self.waiting = false;
 		self.prepared.clear();
-		self.pending_commit = None;
+		self.sent.clear();
+		self.gone.clear();
+		self.unusable = None;
 		self.session
 			.reinit(
 				NonZeroU16::new(1).unwrap(),
@@ -533,6 +582,16 @@ impl Dave {
 			.map_err(|_| "DAVE reset failed")?;
 		self.prune();
 		Ok(())
+	}
+	/// Opcode 25. The sender is fixed once a group is under way; like libdave, ignore a repeat.
+	pub fn external_sender(&mut self, data: &[u8]) -> Result<(), &'static str> {
+		match self.session.set_external_sender(data) {
+			Err(SetExternalSenderError::AlreadyInGroup) => {
+				journal("external sender within a group ignored");
+				Ok(())
+			}
+			result => result.map_err(|_| "DAVE external sender validation failed"),
+		}
 	}
 	pub fn key_package(&mut self) -> Result<Vec<u8>, &'static str> {
 		// Match libdave and discord.py-self: opcode followed by the raw TLS KeyPackage.
@@ -552,6 +611,7 @@ impl Dave {
 		// DAVE initial group creation ignores proposals until the external sender
 		// and protocol context have established our local group.
 		if self.session.group().is_none() {
+			journal("proposals before the external sender ignored");
 			return Ok(None);
 		}
 		let (&operation, data) = payload.split_first().ok_or("Truncated DAVE proposal")?;
@@ -583,15 +643,28 @@ impl Dave {
 				}
 			}
 		}
-		let result = match self
+		let mut result = self
 			.session
-			.process_proposals(operation, data, Some(&self.participants))
+			.process_proposals(operation, data, Some(&self.participants));
+		// Discord already counts on a new group, and nobody is left in the one kept here.
+		if result.is_err()
+			&& self.established()
+			&& !self.shared()
+			&& operation == ProposalsOperationType::APPEND
 		{
+			self.reinitialize("a new one began after everyone left")?;
+			result = self
+				.session
+				.process_proposals(operation, data, Some(&self.participants));
+		}
+		let result = match result {
 			Ok(result) => result,
 			// After our own reset, proposals for the group the others still share keep coming.
 			// They cannot be used here; the welcome brings this device back in.
-			Err(_) if !self.established() => {
+			Err(_) if !self.established() || !self.shared() => {
 				journal("proposals for another group ignored");
+				self.unusable.get_or_insert(0);
+				self.waiting &= self.alone();
 				return Ok(None);
 			}
 			Err(_) => return Err("DAVE proposal validation failed"),
@@ -607,7 +680,11 @@ impl Dave {
 		}
 		match result {
 			Some(result) => {
-				self.pending_commit = Some(result.commit.clone());
+				if self.sent.len() == MAX_SENT {
+					self.sent.remove(0);
+				}
+				self.sent.push(result.commit.clone());
+				self.waiting &= self.alone();
 				let mut frame = vec![28];
 				frame.extend(result.commit);
 				if let Some(welcome) = result.welcome {
@@ -619,13 +696,13 @@ impl Dave {
 				Ok(Some(frame))
 			}
 			None => {
-				self.pending_commit = None;
+				self.sent.clear();
 				Ok(None)
 			}
 		}
 	}
 	/// Whether this device is in a group agreed with someone, not only its own local one.
-	fn established(&self) -> bool {
+	pub fn established(&self) -> bool {
 		self.session.group().is_some()
 			&& self
 				.session
@@ -645,21 +722,30 @@ impl Dave {
 		// Before this device is in a group, only its own proposed commit concerns it. Any other
 		// is for the members already in; the welcome follows. Like libdave, ignore it: refusing
 		// it would discard the key package that welcome is made for.
-		if opcode == 29
-			&& !self.established()
-			&& self.pending_commit.as_deref() != Some(&payload[2..])
-		{
+		let transition = u16::from_be_bytes([payload[0], payload[1]]);
+		let sent = self.sent.iter().any(|commit| *commit == payload[2..]);
+		if opcode == 29 && !self.established() && !sent {
 			journal("commit before joining the group ignored");
+			self.unusable = Some(transition);
+			self.waiting &= self.alone();
 			return Ok(None);
 		}
 		// Davey keeps the previous epoch's decryption keys for ten seconds, so an
 		// established call keeps its media flowing through a member change.
 		let was_ready = self.ready;
+		let was_waiting = self.waiting;
 		self.ready = false;
 		self.waiting = false;
 		self.transition_budget()?;
-		let transition = u16::from_be_bytes([payload[0], payload[1]]);
 		if opcode == 29 {
+			// Davey would merge the newest commit in its place, and nobody shares those keys.
+			let newest = self
+				.sent
+				.last()
+				.is_some_and(|commit| *commit == payload[2..]);
+			if !newest && (sent || self.made(&payload[2..])) {
+				return Err("Discord took a commit this device had replaced");
+			}
 			self.session
 				.process_commit(&payload[2..])
 				.map_err(|_| "DAVE commit validation failed")?;
@@ -669,15 +755,29 @@ impl Dave {
 				.map_err(|_| "DAVE welcome validation failed")?;
 		}
 		self.validate_group()?;
-		self.pending_commit = None;
+		self.sent.clear();
+		self.unusable = None;
+		let leaves: Vec<_> = self.leaves().map(|(_, key)| key).collect();
+		self.gone.retain(|key| leaves.contains(key));
+		self.waiting = was_waiting && !self.shared();
 		self.prune();
 		self.prepare(transition, true);
 		if transition == 0 {
 			self.execute(transition)?;
 		} else {
-			self.ready = was_ready;
+			self.ready = was_ready && self.shared();
 		}
 		Ok(Some(transition))
+	}
+	/// Whether this device made `commit`, as the member it is in the group now.
+	fn made(&self, commit: &[u8]) -> bool {
+		let message = MlsMessageIn::tls_deserialize_exact_bytes(commit).map(MlsMessageIn::extract);
+		let (Some(group), Ok(MlsMessageBodyIn::PublicMessage(public))) =
+			(self.session.group(), message)
+		else {
+			return false;
+		};
+		*public.sender() == Sender::Member(group.own_leaf_index())
 	}
 	/// Departed members stay authenticated only while the MLS group still contains them.
 	fn prune(&mut self) {
@@ -759,12 +859,23 @@ impl Dave {
 			index += 1;
 			index > last + 1 || (next.group && !group)
 		});
-		if !self.session.is_ready() || self.prepared.iter().any(|next| next.group) {
+		if !self.session.is_ready() || !self.shared() || self.prepared.iter().any(|next| next.group)
+		{
 			return Ok(());
 		}
 		self.validate_group()?;
 		self.ready = true;
 		Ok(())
+	}
+	/// How many others share the group, and its epoch, for the connection journal.
+	pub fn members(&self) -> String {
+		format!(
+			"{} others at epoch {}",
+			self.session
+				.get_user_ids()
+				.map_or(0, |ids| ids.len().saturating_sub(1)),
+			self.session.epoch().map_or(0, |epoch| epoch.as_u64()),
+		)
 	}
 	/// Where a negotiation stands, in numbers, for the connection journal.
 	pub fn progress(&self) -> String {
@@ -781,7 +892,10 @@ impl Dave {
 				.epoch()
 				.map_or_else(|| "none".to_owned(), |epoch| epoch.as_u64().to_string()),
 			self.prepared.len(),
-			self.resets.len(),
+			self.resets
+				.iter()
+				.filter(|at| at.elapsed() < RESET_WINDOW)
+				.count(),
 		)
 	}
 }
@@ -824,7 +938,7 @@ mod tests {
 		let early = server.add_proposal(&bob, &alice.key_package().unwrap());
 		assert!(alice.session.group().is_none());
 		assert!(alice.proposals(&early).unwrap().is_none());
-		assert!(alice.pending_commit.is_none());
+		assert!(alice.sent.is_empty());
 		assert!(!alice.ready);
 		assert!(alice.proposals(&vec![0; MAX_SIGNAL + 1]).is_err());
 		alice.session.set_external_sender(&server.external).unwrap();
@@ -1079,13 +1193,17 @@ mod tests {
 		let start = Instant::now();
 		// One refused commit every half minute never ends the call.
 		for at in 0..20 {
-			dave.reset_at(start + Duration::from_secs(at * 30)).unwrap();
+			dave.reset_at(start + Duration::from_secs(at * 30), "test")
+				.unwrap();
 		}
 		let later = start + Duration::from_secs(3600);
 		for _ in 0..MAX_RESETS {
-			dave.reset_at(later).unwrap();
+			dave.reset_at(later, "test").unwrap();
 		}
-		assert!(dave.reset_at(later + Duration::from_secs(1)).is_err());
+		assert!(
+			dave.reset_at(later + Duration::from_secs(1), "test")
+				.is_err()
+		);
 	}
 	#[test]
 	fn sole_member_departure_waiting_and_group_membership() {
@@ -1116,9 +1234,16 @@ mod tests {
 		assert!(alice.alone());
 		assert!(alice.should_wait_for_peer());
 
-		// enter_sole_member_waiting reinitializes the epoch > 0 group and enters waiting cleanly.
+		// Discord may still use the group, but nothing in it enables media for nobody.
 		alice.enter_sole_member_waiting().unwrap();
-		assert!(alice.waiting);
+		assert!(alice.waiting && alice.is_group_member(2));
+		alice.prepare_protocol(0);
+		alice.execute(0).unwrap();
+		assert!(alice.waiting && !alice.ready);
+		// Announced again, but on a device the group does not know: still nothing.
+		alice.connect(&[2]).unwrap();
+		alice.prepare_protocol(3);
+		alice.execute(3).unwrap();
 		assert!(!alice.ready);
 	}
 }

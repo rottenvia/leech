@@ -107,6 +107,7 @@ impl Settings {
 				dpi: ui.remote.mouse.dpi,
 			},
 			hide_stream_viewers: !ui.screen.show_viewers,
+			hide_open_apps: !ui.stream_ask.show_apps,
 			loading_colors: ui.loading_colors,
 		};
 		if value != self.current {
@@ -174,6 +175,7 @@ impl Settings {
 		ui.remote.mouse.dpi = value.remote_keys.dpi;
 		ui.remote.overlay_hidden = value.remote_keys.overlay_hidden;
 		ui.screen.show_viewers = !value.hide_stream_viewers;
+		ui.stream_ask.show_apps = !value.hide_open_apps;
 	}
 }
 

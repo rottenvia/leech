@@ -110,12 +110,11 @@ struct Pace {
 
 impl Pace {
 	/// This frame shows it at `place`, after `moves` changes in all.
-	fn draw(&mut self, place: Option<(f32, f32)>, moves: u32) {
+	fn draw(&mut self, place: Option<(f32, f32)>, moves: u32, now: Instant) {
 		if place == self.place {
 			return;
 		}
 		self.place = place;
-		let now = Instant::now();
 		let gap = self.last.replace(now).map(|last| now - last);
 		// After a longer rest it is a new motion.
 		if let Some(gap) = gap.filter(|gap| *gap < Duration::from_millis(200)) {
@@ -603,7 +602,7 @@ impl Remote {
 				}
 			}
 			// About sharing a screen: `stream_ask` takes those.
-			Kind::Show | Kind::ShowYes | Kind::ShowNo => {}
+			Kind::ShowWhat | Kind::Shows | Kind::Show | Kind::ShowYes | Kind::ShowNo => {}
 		}
 	}
 
@@ -829,7 +828,9 @@ impl Remote {
 						viewing.their_shape = Some(pointer_texture(ctx, &shape));
 					}
 					viewing.their_pointer = status.their_pointer;
-					session.pace.draw(status.their_pointer, status.their_moves);
+					session
+						.pace
+						.draw(status.their_pointer, status.their_moves, Instant::now());
 					viewing.look = cursor_icon(status.look);
 					if let Some(picture) = picture {
 						viewing.texture = session.texture.upload(
@@ -1997,12 +1998,21 @@ mod tests {
 	#[test]
 	fn the_journal_says_how_smoothly_their_pointer_moved() {
 		let mut pace = Pace::default();
+		let start = Instant::now();
 		// Three places came in for each one drawn, after one that was there before.
 		for step in 0..4_u16 {
-			pace.draw(Some((f32::from(step) / 8.0, 0.5)), 1 + 3 * u32::from(step));
+			let now = start + Duration::from_millis(2) * u32::from(step);
+			pace.draw(
+				Some((f32::from(step) / 8.0, 0.5)),
+				1 + 3 * u32::from(step),
+				now,
+			);
 			// Standing still is no stop.
-			pace.draw(Some((f32::from(step) / 8.0, 0.5)), 1 + 3 * u32::from(step));
-			std::thread::sleep(Duration::from_millis(2));
+			pace.draw(
+				Some((f32::from(step) / 8.0, 0.5)),
+				1 + 3 * u32::from(step),
+				now,
+			);
 		}
 		assert_eq!((pace.came, pace.drawn), (9, 3));
 		assert!(pace.summary().is_none(), "too short to say anything");

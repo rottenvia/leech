@@ -13,6 +13,7 @@ pub mod memory;
 pub mod mouse_dpi;
 pub mod notifications;
 pub mod now_playing;
+pub mod open_apps;
 pub mod overlay_keeper;
 pub mod overlay_window;
 pub mod peer_cursor;

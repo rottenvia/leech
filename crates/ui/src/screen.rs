@@ -95,11 +95,16 @@ impl ScreenUi {
 	pub(crate) fn launch_local(&mut self, state: &State) {
 		self.open_picker(state, true);
 	}
-	/// Someone asked for a stream and this device's user said yes: they choose what, if anything.
-	pub fn answer_ask(&mut self, state: &State) {
-		if !self.busy {
-			self.open_picker(state, false);
-		}
+	/// Starts a stream someone asked for, at the best this offers. Nothing opens for it.
+	pub fn share_best(&mut self, source: SourceId, audio: bool) {
+		self.request = Some(Request::Start(Settings {
+			source,
+			width: 1920,
+			height: 1080,
+			fps: 60,
+			cursor: true,
+			audio,
+		}));
 	}
 	fn open_picker(&mut self, state: &State, local_only: bool) {
 		let Some(call) = &state.voice.active else {

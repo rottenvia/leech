@@ -34,19 +34,18 @@ fn main() {
 			b"synthetic voice"
 		);
 		assert!(alice.disconnect(2).unwrap());
-		assert!(!alice.ready && !alice.contains(2));
-		assert!(!alice.disconnect(2).unwrap());
-		assert!(alice.wait_for_peer().is_err()); // Old group still contains the departed peer.
-		alice.reinitialize().unwrap();
-		alice.wait_for_peer().unwrap(); // Discord's transition 0 while alone.
+		assert!(!alice.ready);
+		alice.enter_sole_member_waiting().unwrap();
+		alice.reinitialize("sole member").unwrap(); // Discord's epoch 1 while alone.
+		alice.enter_sole_member_waiting().unwrap();
 		assert!(alice.waiting && !alice.ready);
 		assert!(alice.session.encrypt_opus(b"never plaintext").is_err());
 		assert!(alice.connect(&[4]).is_err()); // Departure never widens the DM allowlist.
 		assert!(alice.disconnect(1).is_err());
 		assert!(alice.connect(&[2]).unwrap());
 		assert!(!alice.waiting && !alice.ready);
-		assert!(alice.wait_for_peer().is_err());
-		bob.reinitialize().unwrap();
+		assert!(alice.enter_sole_member_waiting().is_err());
+		bob.reinitialize("rejoined").unwrap();
 	}
 	println!("DM departure stays joined with media paused; encrypted rejoin passed twice.");
 }

@@ -6,15 +6,15 @@ use model::Id;
 use std::sync::atomic::AtomicU64;
 use tokio::net::TcpListener;
 
-type TestSocket = WebSocketStream<TcpStream>;
+pub(super) type TestSocket = WebSocketStream<TcpStream>;
 
-async fn event(ws: &mut TestSocket, value: Value) {
+pub(super) async fn event(ws: &mut TestSocket, value: Value) {
 	ws.send(Message::Text(value.to_string().into()))
 		.await
 		.unwrap();
 }
 
-async fn message(ws: &mut TestSocket) -> Message {
+pub(super) async fn message(ws: &mut TestSocket) -> Message {
 	loop {
 		let message = ws.next().await.unwrap().unwrap();
 		if let Message::Text(text) = &message {
@@ -112,6 +112,139 @@ async fn established_streams_bound_missing_rekey_execution_and_welcome() {
 	timeout(Duration::from_secs(45), exchange(true))
 		.await
 		.expect("Stream rekey must time out while signaling remains healthy");
+}
+
+#[tokio::test]
+async fn a_viewer_who_is_announced_but_gone_does_not_end_the_share() {
+	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let url = format!("ws://{}", listener.local_addr().unwrap());
+	let (_frames, frames) = tokio::sync::mpsc::channel(3);
+	let sharing = Arc::new(AtomicBool::new(false));
+	let video = Video {
+		settings: Settings {
+			source: SourceId::Display(1),
+			width: 320,
+			height: 240,
+			fps: 30,
+			cursor: false,
+			audio: false,
+		},
+		frames,
+		ready: sharing.clone(),
+		keyframe: Arc::new(AtomicBool::new(true)),
+		bitrate: Arc::new(std::sync::atomic::AtomicU32::new(4_000_000)),
+		pace: Arc::new(std::sync::atomic::AtomicU32::new(30)),
+		audio: None,
+		audio_epoch: Arc::new(AtomicU64::new(0)),
+	};
+	let (status_tx, mut status) = tokio::sync::mpsc::unbounded_channel();
+	let mut own = credentials(1);
+	own.peer = None;
+	let share = tokio::spawn(run_stream_inner(
+		own,
+		Identity::generate(),
+		Some(video),
+		None,
+		None,
+		move |status| status_tx.send(status).map_err(|_| ()),
+		url,
+		true,
+	));
+	let delivery = crate::test_mls::Delivery::new();
+	let (mut ws, _udp, _, _, _) = connect(&listener, &delivery, 1, false).await;
+	timeout(NEGOTIATION_TIMEOUT * 2, async {
+		loop {
+			tokio::select! {
+				biased;
+				status = status.recv() => match status {
+					Some(crate::Status::WaitingForPeer) => return,
+					Some(_) => {}
+					None => panic!("the share ended"),
+				},
+				_ = message(&mut ws) => {}
+			}
+		}
+	})
+	.await
+	.unwrap();
+	assert!(!share.is_finished());
+
+	// Then they do watch, and so does somebody else.
+	let viewer = |user| {
+		let mut viewer = Dave::new(user, None, 3).unwrap();
+		let external = &delivery.external;
+		viewer.session.set_external_sender(external).unwrap();
+		viewer.connect(&[1, 2, 4]).unwrap();
+		viewer
+	};
+	let transition = |id: u16, bytes: &[u8]| [&id.to_be_bytes(), bytes].concat();
+	event(&mut ws, json!({"op":11,"d":{"user_ids":["4"]}})).await;
+	let (mut second, mut fourth) = (viewer(2), viewer(4));
+	let add = delivery.add_proposal(&viewer(2), &second.key_package().unwrap());
+	let (commit, welcome) = answer(&mut ws, &add).await;
+	enter(&mut ws, 4, &commit, true).await;
+	second.group_changed(30, &transition(4, &welcome)).unwrap();
+	let add = delivery.add_proposal(&second, &fourth.key_package().unwrap());
+	second.proposals(&add).unwrap();
+	let (commit, _) = answer(&mut ws, &add).await;
+	enter(&mut ws, 5, &commit, true).await;
+	second.group_changed(29, &transition(5, &commit)).unwrap();
+	settled(&mut ws).await;
+	assert!(sharing.load(Ordering::Acquire));
+
+	// One leaves: the picture goes on for the other.
+	while status.try_recv().is_ok() {}
+	event(&mut ws, json!({"op":13,"d":{"user_id":"4"}})).await;
+	settled(&mut ws).await;
+	assert!(sharing.load(Ordering::Acquire));
+	// Both gone, and Discord never finishes taking them out: the share waits for the next one.
+	event(&mut ws, json!({"op":13,"d":{"user_id":"2"}})).await;
+	answer(&mut ws, &delivery.remove_proposal(&second, 4)).await;
+	let (commit, _) = answer(&mut ws, &delivery.remove_proposal(&second, 2)).await;
+	enter(&mut ws, 6, &commit, false).await;
+	settled(&mut ws).await;
+	assert!(!sharing.load(Ordering::Acquire) && !share.is_finished());
+	let mut seen = Vec::new();
+	while let Ok(status) = status.try_recv() {
+		seen.push(match status {
+			crate::Status::WaitingForPeer => "waiting",
+			crate::Status::Securing => "securing",
+			_ => continue,
+		});
+	}
+	assert_eq!(seen.last(), Some(&"waiting"));
+	share.abort();
+}
+
+/// Discord's proposals, and the commit and welcome the sharer makes of them.
+async fn answer(ws: &mut TestSocket, proposals: &[u8]) -> (Vec<u8>, Vec<u8>) {
+	let proposals = [&[0, 2, 27], proposals].concat();
+	ws.send(Message::Binary(proposals.into())).await.unwrap();
+	loop {
+		match message(ws).await {
+			Message::Binary(bytes) if bytes[0] == 28 => {
+				return crate::test_mls::Delivery::split(&bytes);
+			}
+			_ => {}
+		}
+	}
+}
+/// Discord takes the commit, and says when to use it unless told not to.
+async fn enter(ws: &mut TestSocket, id: u8, commit: &[u8], execute: bool) {
+	let commit = [&[0, 3, 29, 0, id], commit].concat();
+	ws.send(Message::Binary(commit.into())).await.unwrap();
+	if execute {
+		event(ws, json!({"op":22,"d":{"transition_id":id}})).await;
+	}
+}
+/// Everything sent so far has been handled, and a few ticks have passed.
+async fn settled(ws: &mut TestSocket) {
+	for _ in 0..2 {
+		let fence = Message::Ping(b"fence".to_vec().into());
+		ws.send(fence).await.unwrap();
+		while !matches!(message(ws).await, Message::Pong(_)) {}
+		tokio::time::sleep(Duration::from_millis(150)).await;
+	}
 }
 
 async fn exchange(rekey_timeout: bool) {

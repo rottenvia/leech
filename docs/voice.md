@@ -267,6 +267,20 @@ closes, including 4014, still require an explicit new call. Bounded proposals ar
 DAVE has a local group are ignored as required by its initial-group procedure; established
 groups retain strict proposal validation and no early proposal enables audio.
 
+Somebody Discord still announces may be gone: a client that crashed or restarts sends no
+key package, so there is nobody to agree on keys with. When the time to secure the call runs
+out and nobody asked for anything, the call waits with media off, as it does for a sole
+member, and sends its key package once more. It is secured as soon as they ask. Media from
+somebody while the call is unsecured, or a commit or proposal without its welcome, means that
+they are there: the client then starts over once with a new key package, and ends the
+connection with a plain error if that hangs too within five minutes. Media runs only while
+the encrypted group holds an announced member on the device that joined it; a member who left
+and is back on a new device counts again once that device is in the group. A share keeps
+running for the viewers who stay and waits when the last one leaves.
+
+These rules are covered by `test_call.rs`, a two-person call against a scripted voice server.
+The journal notes each step with counts only. No live Discord call has confirmed them yet.
+
 Device readiness belongs to the current device configuration. A rapid encryption pause while
 devices are opening invalidates old readiness even when both events reach one UI frame;
 late readiness cannot mark the call connected. Once opened, devices stay open across a brief
@@ -1078,18 +1092,36 @@ preview out of sight. Not verified in a live stream yet.
 
 ## Asking for a stream — December 22, 2026
 
-Right-click **Share your screen** in a call: **Ask to stream** asks the other person at once, or
-lists who could be asked when there are more; people who share already are left out. **Stream to
-yourself** is there too. The one asked gets the same notification as for remote control, for 15
-seconds, saying who asks; the × declines. A click brings Leech forward with the share picker open,
-and nothing is shared before they choose something there. Whoever asked sees that it waits, was
-declined, not answered or that they are choosing, and is taken to the stream when it starts.
+Right-click **Share your screen** in a call: **Ask to stream** opens the choice for the other person
+at once, or lists who could be asked when there are more; people who share already are left out.
+**Stream to yourself** is there too.
 
-The requests are silent direct messages like remote control's (`client_core::remote`, words `show`,
-`showyes` and `showno`), taken only from people in the same call. Leech before this version hides
-them and does nothing, so the request ends as not answered. A person who declined is not asked
-again by the same sender for 30 seconds. `--demo --demo-voice --demo-ask=menu`, `=who`, `=waiting`,
-`=choosing` and `=incoming` preview it. Not verified between two live accounts yet.
+**Picking a window (0.1.38).** Whoever asks sees what the other has open as closed windows with a
+name, and a **With sound** switch. The other hears nothing of that. Once one is clicked, they get the
+same notification as for remote control, for 15 seconds: who asks, which app, with sound or without,
+and the window's title, which only their own PC knows. **Accept** starts the stream at 1080p and 60 a
+second without bringing Leech up or taking the keyboard; the small **Decline** says no, and only the
+two buttons count. Whoever asked sees that it waits, was declined, not answered, closed meanwhile or
+could not start, and is taken to the stream when it starts. Before 0.1.38 a yes opened the share
+picker of the one asked.
+
+*What is told.* Windows go by their app's name (`platform/src/open_apps.rs`: the program's own
+description), never by their title, which would tell the page, chat or file open in them. Programs
+that run other apps are the exception, since only the title names those: the part after the last
+" - " for Windows' own, before the first for Java and Python. Alt+Tab's rules decide what counts as a
+window; minimized ones and Leech's own are left out. Only friends in the same call get app names, and
+only while **Let Friends See Which Apps I Have Open** in the call's options is on; anyone else in the
+call sees the screens alone. The list goes out at most once a second per person, and only what is on
+it can be asked for.
+
+The requests are silent direct messages like remote control's (`client_core::remote`): `showwhat`
+asks for the list, `shows` answers with it (hexadecimal, at most 1700 characters), `show` names one
+of it by number and says whether with sound, `showyes` and `showno` answer. They are taken only from
+people in the same call. Leech before 0.1.38 does not know the first two, so its list never comes and
+the choice closes after 12 seconds, saying that they may need the newest version; its own `show`
+names nothing and ends as not answered. A person who declined is not asked again by the same sender
+for 30 seconds. `--demo --demo-voice --demo-ask=menu`, `=who`, `=listing`, `=pick`, `=waiting`,
+`=starting` and `=incoming` preview it. Not verified between two live accounts yet.
 
 ## Screen sharing
 

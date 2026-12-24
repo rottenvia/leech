@@ -2513,14 +2513,15 @@ pub fn switch(
 		egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *enabled, &label)
 	});
 	let painter = ui.painter();
-	let mut y = rect.top() + PAD;
+	// A lone title is lower than the pill; both sit in the middle of the row.
+	let y = rect.center().y - text_height / 2.0;
 	painter.galley(egui::pos2(rect.left(), y), title.clone(), p.text_strong);
-	y += title.size().y + 4.0;
 	if let Some(detail) = detail {
-		painter.galley(egui::pos2(rect.left(), y), detail, p.muted);
+		let below = y + title.size().y + 4.0;
+		painter.galley(egui::pos2(rect.left(), below), detail, p.muted);
 	}
 	let pill = egui::Rect::from_center_size(
-		egui::pos2(rect.right() - 20.0, rect.top() + PAD + title.size().y / 2.0),
+		egui::pos2(rect.right() - 20.0, y + title.size().y / 2.0),
 		egui::vec2(40.0, 24.0),
 	);
 	// The knob slides and the track tints over `animation_time`; settled switches are static.

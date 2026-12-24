@@ -234,6 +234,36 @@ fn package_windows(root: &std::path::Path) -> Result<(), String> {
 	}
 	Ok(())
 }
+/// The C libraries put their source paths in the program as well, and the compiler flag only
+/// reaches Rust code: overwrite the path in place, in both text widths.
+fn hide_path(program: &mut [u8], path: &str) {
+	for path in [path.replace('\\', "/"), path.replace('/', "\\")] {
+		let wide = path.encode_utf16().flat_map(u16::to_le_bytes).collect();
+		for needle in [path.into_bytes(), wide] {
+			let mut at = 0;
+			while let Some(found) = program[at..]
+				.windows(needle.len())
+				.position(|bytes| bytes == needle)
+			{
+				at += found;
+				for byte in &mut program[at..at + needle.len()] {
+					if *byte != 0 {
+						*byte = b'_';
+					}
+				}
+			}
+		}
+	}
+}
+#[test]
+fn hidden_path_keeps_every_other_byte() {
+	let text = "a C:\\me\\.cargo\\x.c C:/me/.cargo/y.c z";
+	let hidden = "a ____________\\x.c ____________/y.c z";
+	let wide = |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+	let mut program = [text.as_bytes(), &wide(text)].concat();
+	hide_path(&mut program, "C:\\me\\.cargo");
+	assert_eq!(program, [hidden.as_bytes(), &wide(hidden)].concat());
+}
 fn package() -> Result<(), String> {
 	let options: Vec<String> = std::env::args().skip(2).collect();
 	let format = match options.as_slice() {
@@ -281,7 +311,26 @@ fn package() -> Result<(), String> {
 		}
 		run(&["clean", "--release", "-p", "openh264-sys2"])?;
 	}
-	run(&arguments)?;
+	// Panic messages keep the path of every library, and with it the builder's user name.
+	let library = std::env::var_os("CARGO_HOME")
+		.map(PathBuf::from)
+		.or_else(|| Some(std::env::home_dir()?.join(".cargo")))
+		.ok_or("Home folder unavailable")?;
+	let mut flags = std::env::var("RUSTFLAGS").unwrap_or_default();
+	flags = flags.split_whitespace().collect::<Vec<_>>().join("\x1f");
+	if !flags.is_empty() {
+		flags.push('\x1f');
+	}
+	flags += &format!("--remap-path-prefix={}=cargo", library.display());
+	if !Command::new("cargo")
+		.args(arguments)
+		.env("CARGO_ENCODED_RUSTFLAGS", flags)
+		.status()
+		.map_err(|e| e.to_string())?
+		.success()
+	{
+		return Err("The release build failed".into());
+	}
 	let root = PathBuf::from("dist");
 	std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
 	let exe = if cfg!(windows) { "leech.exe" } else { "leech" };
@@ -318,6 +367,9 @@ fn package() -> Result<(), String> {
 		std::fs::rename(&staging, &destination).map_err(|e| e.to_string())?;
 	} else {
 		std::fs::copy(&source, &destination).map_err(|e| e.to_string())?;
+		let mut program = std::fs::read(&destination).map_err(|e| e.to_string())?;
+		hide_path(&mut program, &library.to_string_lossy());
+		std::fs::write(&destination, program).map_err(|e| e.to_string())?;
 	}
 	for file in [
 		"README.md",
