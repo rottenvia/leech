@@ -784,6 +784,8 @@ impl Injector {
 			} => {
 				self.lifted.retain(|lifted| *lifted != button);
 				if self.buttons.contains(&button) {
+					// A game that hid the cursor for the button has from now on to show it.
+					self.look_at(out);
 					self.buttons.retain(|held| *held != button);
 					out.send(&[Out::Button {
 						button,
@@ -857,6 +859,9 @@ impl Injector {
 		self.notice_taken(out);
 		self.lifted.retain(|lifted| buttons.contains(lifted));
 		let holding = !self.buttons.is_empty();
+		if holding {
+			self.look_at(out);
+		}
 		let mut events = Vec::new();
 		self.keys.retain(|&(scan, extended)| {
 			let keep = keyboard && keys.contains(&(scan, extended));
@@ -1629,7 +1634,8 @@ mod tests {
 			assert_eq!(out.take(), [MOTION]);
 			assert_eq!(out.held, Some((HOME, true)));
 			assert!(injector.seen().locked && !injector.seen().shown);
-			std::thread::sleep(GAME_AFTER / 2);
+			// However long it was held without a look at the cursor.
+			std::thread::sleep(GAME_AFTER);
 		}
 		out.wandered = (7, -4);
 		// Up again. The game shows the cursor a moment later than usual: it still goes home, to

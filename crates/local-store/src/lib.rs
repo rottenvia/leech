@@ -102,6 +102,8 @@ pub struct AppPreferences {
 	pub remote_keys: RemoteKeys,
 	/// Who watches this device's share stays off the desktop.
 	pub hide_stream_viewers: bool,
+	/// Friends in a call do not see which apps are open here.
+	pub hide_open_apps: bool,
 }
 /// Remote control keys as a low-level keyboard hook reports them: scan code and extended flag.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -163,6 +165,7 @@ impl Default for AppPreferences {
 			splash_colors: None,
 			remote_keys: RemoteKeys::default(),
 			hide_stream_viewers: false,
+			hide_open_apps: false,
 			loading_colors: None,
 		}
 	}

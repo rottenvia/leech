@@ -9,8 +9,14 @@ const MARK: &str = "\u{2063}lr1 ";
 /// What other clients show for the moment the message exists.
 const NOTE: &str = "-# Leech remote control · open Leech to answer ";
 const SHOW_NOTE: &str = "-# Leech · asks you to share your screen · open Leech to answer ";
+/// Nobody has to answer these: Leech does it by itself.
+const QUIET_NOTE: &str = "-# Leech ";
 /// Bounds a signal's body; offers stay under 400 characters.
 const MAX_TOKEN: usize = 600;
+/// The same for a [`Kind::Shows`]; the message stays under Discord's 2000.
+const MAX_LIST: usize = 1700;
+/// Longest name in it, in bytes.
+const MAX_NAME: usize = 40;
 /// Signals and deletions waiting for the desktop; anything past this is dropped.
 const MAX_QUEUE: usize = 16;
 
@@ -24,17 +30,94 @@ pub enum Kind {
 	Yes,
 	/// Declines, cancels or ends before a connection.
 	No,
-	/// The sender asks the recipient to share their screen with the call. Remote control has no
-	/// part in this one or the two below; a Leech that does not know them hides them.
+	/// What the recipient could stream? Their Leech answers by itself, with a `Shows`. Remote
+	/// control has no part in this one or the four below; a Leech that does not know them hides
+	/// them.
+	ShowWhat,
+	/// The answer: [`offers`].
+	Shows,
+	/// The sender asks for one of those, as [`choice`] says.
 	Show,
-	/// They are choosing what to share.
+	/// They said yes, and the stream starts.
 	ShowYes,
-	/// Declines or cancels a `Show`; the token [`UNANSWERED`] says nobody answered.
+	/// Declines or cancels a `Show`; the token says why when nobody declined.
 	ShowNo,
 }
 
 /// The token of a `ShowNo` that ran out instead of being declined.
 pub const UNANSWERED: &str = "late";
+/// The token when what was asked for is closed by now.
+pub const CLOSED: &str = "closed";
+/// The token when it could not be shared.
+pub const FAILED: &str = "failed";
+
+/// Something a person could stream. A window goes by the name of its app: its title would tell
+/// the page, the chat or the file that is open in it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Offer {
+	/// A whole screen instead of a window.
+	pub screen: bool,
+	pub name: String,
+}
+
+/// The token of a [`Kind::Shows`], as many as fit.
+pub fn offers(offers: &[Offer]) -> String {
+	let mut out = String::new();
+	for offer in offers {
+		// One name the other side refuses would cost them the whole list.
+		let mut name = offer.name.replace(hidden, " ");
+		if name.trim().is_empty() {
+			name = "Window".to_owned();
+		}
+		let name = name.trim();
+		let mut end = name.len().min(MAX_NAME);
+		while !name.is_char_boundary(end) {
+			end -= 1;
+		}
+		let kind = if offer.screen { 's' } else { 'w' };
+		let line = format!("{kind}{}\n", &name[..end]);
+		if out.len() + line.len() * 2 > MAX_LIST {
+			break;
+		}
+		out.extend(line.bytes().map(|byte| format!("{byte:02x}")));
+	}
+	out
+}
+
+/// Reads one; the names are someone else's text, so nothing but words is left of them.
+pub fn read_offers(token: &str) -> Option<Vec<Offer>> {
+	let bytes = (0..token.len())
+		.step_by(2)
+		.map(|at| u8::from_str_radix(token.get(at..at + 2)?, 16).ok())
+		.collect::<Option<Vec<_>>>()?;
+	String::from_utf8(bytes)
+		.ok()?
+		.lines()
+		.map(|line| {
+			let name = line.get(1..)?.trim();
+			(name.len() <= MAX_NAME && !name.is_empty() && !name.contains(hidden)).then(|| Offer {
+				screen: line.starts_with('s'),
+				name: name.to_owned(),
+			})
+		})
+		.collect()
+}
+
+/// Characters that show nothing or turn the text around them.
+fn hidden(c: char) -> bool {
+	c.is_control()
+		|| matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+}
+
+/// The token of a [`Kind::Show`]: which one of the [`offers`], and whether with sound.
+pub fn choice(index: usize, sound: bool) -> String {
+	format!("{index}-{}", u8::from(sound))
+}
+
+pub fn read_choice(token: &str) -> Option<(usize, bool)> {
+	let (index, sound) = token.split_once('-')?;
+	Some((index.parse().ok()?, sound == "1"))
+}
 
 impl Kind {
 	fn word(self) -> &'static str {
@@ -43,6 +126,8 @@ impl Kind {
 			Self::Give => "give",
 			Self::Yes => "yes",
 			Self::No => "no",
+			Self::ShowWhat => "showwhat",
+			Self::Shows => "shows",
 			Self::Show => "show",
 			Self::ShowYes => "showyes",
 			Self::ShowNo => "showno",
@@ -61,8 +146,9 @@ pub struct Signal {
 impl Signal {
 	pub fn encode(&self) -> String {
 		let note = match self.kind {
+			Kind::ShowWhat | Kind::Shows => QUIET_NOTE,
 			Kind::Show | Kind::ShowYes | Kind::ShowNo => SHOW_NOTE,
-			_ => NOTE,
+			Kind::Ask | Kind::Give | Kind::Yes | Kind::No => NOTE,
 		};
 		format!(
 			"@silent {note}{MARK}{} {:x} {}",
@@ -80,6 +166,8 @@ impl Signal {
 			"give" => Kind::Give,
 			"yes" => Kind::Yes,
 			"no" => Kind::No,
+			"showwhat" => Kind::ShowWhat,
+			"shows" => Kind::Shows,
 			"show" => Kind::Show,
 			"showyes" => Kind::ShowYes,
 			"showno" => Kind::ShowNo,
@@ -87,8 +175,13 @@ impl Signal {
 		};
 		let session = u64::from_str_radix(words.next()?, 16).ok()?;
 		let token = words.next().unwrap_or_default();
+		let most = if kind == Kind::Shows {
+			MAX_LIST
+		} else {
+			MAX_TOKEN
+		};
 		(words.next().is_none()
-			&& token.len() <= MAX_TOKEN
+			&& token.len() <= most
 			&& token
 				.bytes()
 				.all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'))
@@ -259,8 +352,8 @@ impl State {
 					&& let Some(signal) = Signal::decode(&message.content)
 				{
 					let queue = match signal.kind {
-						Kind::Show | Kind::ShowYes | Kind::ShowNo => &mut self.remote.shows,
-						_ => &mut self.remote.received,
+						Kind::Ask | Kind::Give | Kind::Yes | Kind::No => &mut self.remote.received,
+						_ => &mut self.remote.shows,
 					};
 					if queue.len() < MAX_QUEUE {
 						queue.push(Received {
@@ -341,5 +434,65 @@ mod tests {
 		}
 		let long = format!("\u{2063}lr1 ask 1 {}", "a".repeat(MAX_TOKEN + 1));
 		assert_eq!(Signal::decode(&long), None);
+	}
+
+	#[test]
+	fn what_someone_could_stream_travels_by_name_and_one_of_it_comes_back() {
+		let offer = |screen, name: &str| Offer {
+			screen,
+			name: name.into(),
+		};
+		let some = vec![
+			offer(true, "Entire screen"),
+			offer(false, "Google Chrome"),
+			offer(false, "Приложение ü 日本"),
+		];
+		let signal = Signal {
+			kind: Kind::Shows,
+			session: 3,
+			token: offers(&some),
+		};
+		let text = signal.encode();
+		assert!(!text.contains("Chrome"), "nobody reads it in passing");
+		assert_eq!(Signal::decode(&text), Some(signal.clone()));
+		assert_eq!(read_offers(&signal.token), Some(some));
+		// Any number of long names stays one message Discord takes.
+		let many = vec![offer(false, &"ж".repeat(200)); 64];
+		let text = Signal {
+			token: offers(&many),
+			..signal
+		}
+		.encode();
+		assert!(text.chars().count() < 2000, "{}", text.len());
+		let read = read_offers(&Signal::decode(&text).unwrap().token).unwrap();
+		assert!(read.len() > 15 && read.iter().all(|offer| offer.name.chars().count() == 20));
+
+		// Whatever an app calls itself, the list arrives, in the same order.
+		let odd = [
+			offer(false, " \u{200e}Pho\ntos\u{202e} "),
+			offer(true, "\u{feff}"),
+		];
+		let read = read_offers(&offers(&odd)).unwrap();
+		assert_eq!(read, [offer(false, "Pho tos"), offer(true, "Window")]);
+
+		let hex = |text: &str| -> String { text.bytes().map(|b| format!("{b:02x}")).collect() };
+		assert_eq!(read_offers(""), Some(Vec::new()));
+		for bad in [
+			"7",
+			"zz",
+			"ff",
+			"é7",
+			&hex("w\n"),
+			&hex("wa\u{202e}b"),
+			&hex("wa\tb"),
+			&hex(&format!("w{}", "a".repeat(41))),
+		] {
+			assert_eq!(read_offers(bad), None, "{bad}");
+		}
+		assert_eq!(read_choice(&choice(12, true)), Some((12, true)));
+		assert_eq!(read_choice(&choice(0, false)), Some((0, false)));
+		for bad in ["", "1", "-1", "x-1"] {
+			assert_eq!(read_choice(bad), None, "{bad}");
+		}
 	}
 }

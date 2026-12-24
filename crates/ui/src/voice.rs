@@ -4318,6 +4318,14 @@ impl MessagingUi {
 			"Show Who Watches My Stream",
 			&mut self.screen.show_viewers,
 		);
+		design::menu_check(
+			ui,
+			"Let Friends See Which Apps I Have Open",
+			&mut self.stream_ask.show_apps,
+		)
+		.on_hover_text(
+			"They see names only, to ask you for a stream of one. You accept each stream yourself.",
+		);
 		ui.separator();
 		if design::menu_item(
 			ui,

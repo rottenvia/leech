@@ -240,14 +240,14 @@ impl Body<'_> {
 		self.footer_drawn = true;
 		let colors = design::palette(self.ui);
 		self.ui.add_space(PAD - 8.0);
-		egui::Frame::new()
+		// The dialog has the border around it already.
+		let strip = egui::Frame::new()
 			.fill(colors.sidebar.to_opaque())
-			.stroke(Stroke::new(1.0, colors.border))
 			.corner_radius(egui::CornerRadius {
 				nw: 0,
 				ne: 0,
-				sw: RADIUS,
-				se: RADIUS,
+				sw: RADIUS - 1,
+				se: RADIUS - 1,
 			})
 			.inner_margin(egui::Margin {
 				left: PAD as i8,
@@ -269,8 +269,14 @@ impl Body<'_> {
 					add,
 				)
 				.inner
-			})
-			.inner
+			});
+		let rect = strip.response.rect;
+		self.ui.painter().hline(
+			rect.x_range(),
+			rect.top() + 0.5,
+			Stroke::new(1.0, colors.border),
+		);
+		strip.inner
 	}
 }
 

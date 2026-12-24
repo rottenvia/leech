@@ -372,7 +372,8 @@ mod tests {
 
 	#[test]
 	fn unknown_typist_uses_generic_label_and_composer_keeps_draft_without_commands() {
-		let now = Instant::now();
+		// Ahead of the clock, or a PC too busy to draw three frames in ten seconds fails this.
+		let now = Instant::now() + Duration::from_secs(600);
 		let wall = SystemTime::now();
 		let mut state = state();
 		state.demo = true;

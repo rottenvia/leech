@@ -121,7 +121,7 @@ fn dave_two_parties_encrypt_decrypt_reject_tampering_and_transition_gate() {
 		alice.session.voice_privacy_code(),
 		bob.session.voice_privacy_code()
 	);
-	bob.reset().unwrap();
+	bob.reset("test").unwrap();
 	assert!(!bob.ready);
 	assert!(bob.session.encrypt_opus(b"private voice").is_err());
 }
@@ -156,13 +156,13 @@ fn guild_three_party_join_remove_and_empty_room_fail_closed() {
 			.session
 			.set_external_sender(&server.external)
 			.unwrap();
-		member.wait_for_peer().unwrap();
+		member.enter_sole_member_waiting().unwrap();
 		assert!(member.waiting);
 		assert!(!member.ready);
 		assert!(member.session.encrypt_opus(b"never plaintext").is_err());
 		member.connect(&[1, 2, 4]).unwrap();
 		assert!(!member.waiting);
-		assert!(member.wait_for_peer().is_err());
+		assert!(member.enter_sole_member_waiting().is_err());
 	}
 	let (commit, welcome) = server.add(&mut alice, &bob.key_package().unwrap());
 	let transition = |bytes: &[u8], id: u16| [id.to_be_bytes().as_slice(), bytes].concat();
@@ -238,9 +238,9 @@ fn guild_three_party_join_remove_and_empty_room_fail_closed() {
 	);
 	alice.disconnect(2).unwrap();
 	for _ in 0..5 {
-		alice.reinitialize().unwrap();
+		alice.reinitialize("test").unwrap();
 	}
-	alice.wait_for_peer().unwrap();
+	alice.enter_sole_member_waiting().unwrap();
 	assert!(alice.waiting);
 	assert!(!alice.ready);
 	assert!(alice.connect(&(10..74).collect::<Vec<_>>()).is_err());
@@ -359,11 +359,11 @@ fn unprepared_and_repeated_executes_are_ignored() {
 	}
 
 	// Executes still on their way when opcode 31, epoch 1 or an empty room dropped the group.
-	bob.reset().unwrap();
+	bob.reset("test").unwrap();
 	bob.execute(5).unwrap();
 	assert!(!bob.ready && !bob.waiting);
 	alice.prepare_protocol(7);
-	alice.reinitialize().unwrap();
+	alice.reinitialize("test").unwrap();
 	alice.execute(7).unwrap();
 	assert!(!alice.ready);
 	alice.prepare_protocol(8);
@@ -443,4 +443,142 @@ fn a_commit_for_the_others_leaves_a_joining_device_able_to_take_its_welcome() {
 	assert!(bob.ready);
 	// In a group, a commit that does not fit is refused, and so reported to Discord.
 	assert!(bob.group_changed(29, &transition(6, &commit)).is_err());
+}
+
+/// Discord takes one commit of an epoch, whichever arrived first.
+#[test]
+fn a_replaced_commit_that_discord_took_is_refused_instead_of_merging_the_newer_one() {
+	let server = Delivery::new();
+	let mut alice = member(&server, 1, &[1, 2, 4]);
+	let mut bob = member(&server, 2, &[1, 2, 4]);
+	let mut charlie = member(&server, 4, &[1, 2, 4]);
+	let (first, welcome) = server.add(&mut alice, &bob.key_package().unwrap());
+	server.add(&mut alice, &charlie.key_package().unwrap());
+	bob.group_changed(30, &transition(5, &welcome)).unwrap();
+	bob.execute(5).unwrap();
+	assert!(alice.group_changed(29, &transition(5, &first)).is_err());
+	assert!(!alice.ready, "its keys would be nobody else's");
+}
+
+#[test]
+fn both_rejoining_at_once_end_up_in_one_group() {
+	let server = Delivery::new();
+	// Whoever Discord picks, the other's own commit is dropped for the welcome.
+	for alice_wins in [true, false] {
+		let mut alice = member(&server, 1, &[1, 2]);
+		let mut bob = member(&server, 2, &[1, 2]);
+		let packages = (alice.key_package().unwrap(), bob.key_package().unwrap());
+		let to_alice = server.add(&mut alice, &packages.1);
+		let to_bob = server.add(&mut bob, &packages.0);
+		let (winner, loser, (commit, welcome)) = if alice_wins {
+			(&mut alice, &mut bob, to_alice)
+		} else {
+			(&mut bob, &mut alice, to_bob)
+		};
+		winner.group_changed(29, &transition(5, &commit)).unwrap();
+		assert!(!loser.unanswered(), "a commit of its own is under way");
+		loser.group_changed(30, &transition(5, &welcome)).unwrap();
+		winner.execute(5).unwrap();
+		loser.execute(5).unwrap();
+		assert!(alice.ready && bob.ready);
+		assert_eq!(
+			alice.session.voice_privacy_code(),
+			bob.session.voice_privacy_code()
+		);
+	}
+}
+
+#[test]
+fn a_removal_that_leaves_this_device_alone_keeps_it_waiting() {
+	let server = Delivery::new();
+	let mut alice = member(&server, 1, &[1, 2]);
+	let mut bob = member(&server, 2, &[1, 2]);
+	let (commit, welcome) = server.add(&mut alice, &bob.key_package().unwrap());
+	alice.group_changed(29, &transition(5, &commit)).unwrap();
+	bob.group_changed(30, &transition(5, &welcome)).unwrap();
+	alice.execute(5).unwrap();
+	bob.execute(5).unwrap();
+	let remove = server.remove_proposal(&bob, 2);
+	alice.disconnect(2).unwrap();
+	alice.enter_sole_member_waiting().unwrap();
+	let (commit, _) = Delivery::split(&alice.proposals(&remove).unwrap().unwrap());
+	alice.group_changed(29, &transition(6, &commit)).unwrap();
+	alice.execute(6).unwrap();
+	assert!(alice.waiting && !alice.ready);
+	// Bob is back, and announced long before he asks for anything.
+	alice.connect(&[2]).unwrap();
+	assert!(alice.unanswered());
+	let mut bob = member(&server, 2, &[1, 2]);
+	let (commit, welcome) = server.add(&mut alice, &bob.key_package().unwrap());
+	assert!(!alice.unanswered());
+	alice.group_changed(29, &transition(7, &commit)).unwrap();
+	bob.group_changed(30, &transition(7, &welcome)).unwrap();
+	alice.execute(7).unwrap();
+	bob.execute(7).unwrap();
+	assert!(alice.ready && bob.ready);
+}
+
+#[test]
+fn a_member_back_on_a_new_device_does_not_share_the_group_of_the_old_one() {
+	let server = Delivery::new();
+	let everyone = [1, 2, 4]; // 4 is in the call all along, and in no group.
+	for new_group in [false, true] {
+		let mut alice = member(&server, 1, &everyone);
+		let mut bob = member(&server, 2, &everyone);
+		let (commit, welcome) = server.add(&mut alice, &bob.key_package().unwrap());
+		alice.group_changed(29, &transition(0, &commit)).unwrap();
+		bob.group_changed(30, &transition(0, &welcome)).unwrap();
+		assert!(alice.ready && alice.shared());
+		alice.disconnect(2).unwrap();
+		alice.connect(&[2]).unwrap();
+		alice.prepare_protocol(3);
+		alice.execute(3).unwrap();
+		assert!(!alice.ready && !alice.shared() && alice.unanswered());
+
+		let mut back = member(&server, 2, &everyone);
+		let package = back.key_package().unwrap();
+		let added = if new_group {
+			// Discord began another group without saying so: join in, do not end the call.
+			let fresh = member(&server, 4, &everyone);
+			alice.proposals(&server.add_proposal(&fresh, &package))
+		} else {
+			let add = server.add_proposal(&alice, &package);
+			alice.proposals(&server.remove_proposal(&alice, 2)).unwrap();
+			alice.proposals(&add)
+		};
+		let (commit, welcome) = Delivery::split(&added.unwrap().unwrap());
+		alice.group_changed(29, &transition(4, &commit)).unwrap();
+		back.group_changed(30, &transition(4, &welcome)).unwrap();
+		alice.execute(4).unwrap();
+		back.execute(4).unwrap();
+		assert!(alice.ready && back.ready);
+		let audio = alice.session.encrypt_opus(b"back").unwrap().into_owned();
+		let heard = back.session.decrypt(1, davey::MediaType::AUDIO, &audio);
+		assert_eq!(heard.unwrap(), b"back");
+		assert!(
+			bob.session
+				.decrypt(1, davey::MediaType::AUDIO, &audio)
+				.is_err()
+		);
+	}
+}
+
+/// Merging the newest commit when Discord took an old one would give keys nobody else has.
+#[test]
+fn a_commit_replaced_long_ago_is_refused() {
+	let server = Delivery::new();
+	let everyone: Vec<u64> = (1..20).collect();
+	let mut alice = member(&server, 1, &everyone);
+	let mut bob = member(&server, 2, &everyone);
+	let (commit, welcome) = server.add(&mut alice, &bob.key_package().unwrap());
+	alice.group_changed(29, &transition(0, &commit)).unwrap();
+	bob.group_changed(30, &transition(0, &welcome)).unwrap();
+	let mut commits = (3..15).map(|user| {
+		let package = member(&server, user, &everyone).key_package().unwrap();
+		server.add(&mut alice, &package).0
+	});
+	let first = commits.next().unwrap();
+	assert_eq!(commits.count(), 11);
+	assert!(alice.group_changed(29, &transition(5, &first)).is_err());
+	assert!(!alice.ready);
 }

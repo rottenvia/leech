@@ -34,7 +34,7 @@ const NOTICE_ENTERS: f64 = 0.36;
 pub(crate) const NOTICE_LEAVES: f64 = 0.22;
 /// Its card, how far that stays from the edges of the screen, and the room around it for its
 /// shadow.
-pub(crate) const NOTICE_SIZE: egui::Vec2 = egui::vec2(356.0, 92.0);
+pub(crate) const NOTICE_SIZE: egui::Vec2 = egui::vec2(372.0, 126.0);
 pub(crate) const NOTICE_EDGE: f32 = 16.0;
 pub(crate) const NOTICE_GAP: f32 = 24.0;
 /// How long the one who asked waits for an answer, the setup included.
@@ -1461,21 +1461,22 @@ impl crate::MessagingUi {
 					user.as_ref(),
 					state.demo,
 					notice,
-					[title, "Click to answer in Leech"],
+					[title, "You choose what they may do", "Answer"],
 					now,
 				);
 			},
 		);
 		ctx.request_repaint();
 		match clicked.filter(|_| notice.gone.is_none()) {
-			Some(true) => {
+			// It only opens Leech, where they choose; the whole card is good for that.
+			Some(Click::Accept | Click::Card) => {
 				if let Phase::Incoming { opened, .. } = &mut self.remote.phase {
 					*opened = true;
 				}
 				self.remote.dialog = true;
 				self.remote.requests.push(Request::Focus);
 			}
-			Some(false) => self.remote.end(Request::Answer(false)),
+			Some(Click::Decline) => self.remote.end(Request::Answer(false)),
 			None => {}
 		}
 	}
@@ -2026,8 +2027,8 @@ pub(crate) enum Wait {
 	Connecting,
 	/// Connected; they choose what you can do and their pause key.
 	SettingUp,
-	/// Asked for a stream: they said yes and choose what to share.
-	Choosing,
+	/// Asked for a stream: they said yes, and it starts.
+	Starting,
 }
 
 /// Two screens and a signal travelling between them while the other side answers.
@@ -2104,7 +2105,7 @@ pub(crate) fn waiting_scene(ui: &mut egui::Ui, name: &str, elapsed: f64, wait: W
 	let word = match wait {
 		Wait::Asking => WAITING_WORDS[((elapsed / 3.2) as usize).min(WAITING_WORDS.len() - 1)],
 		Wait::Connecting => "Connecting",
-		Wait::SettingUp | Wait::Choosing => "Almost there",
+		Wait::SettingUp | Wait::Starting => "Almost there",
 	};
 	let text = format!("{word}…");
 	let font = egui::FontId::new(14.0, design::medium_family(ui.ctx()));
@@ -2127,7 +2128,7 @@ pub(crate) fn waiting_scene(ui: &mut egui::Ui, name: &str, elapsed: f64, wait: W
 		Wait::Asking => format!("{name} has to accept · {}s", elapsed as u32),
 		Wait::Connecting => format!("{name} said yes"),
 		Wait::SettingUp => format!("{name} is choosing what you can do"),
-		Wait::Choosing => format!("{name} is choosing what to share"),
+		Wait::Starting => format!("{name} said yes"),
 	};
 	ui.painter().text(
 		egui::pos2(rect.center().x, rect.top() + 138.0),
@@ -2138,7 +2139,7 @@ pub(crate) fn waiting_scene(ui: &mut egui::Ui, name: &str, elapsed: f64, wait: W
 	);
 }
 
-fn initial(name: &str) -> String {
+pub(crate) fn initial(name: &str) -> String {
 	name.chars()
 		.find(|c| c.is_alphanumeric())
 		.map_or_else(|| "?".to_owned(), |c| c.to_uppercase().collect())
@@ -2226,18 +2227,26 @@ fn drain_bar(ui: &mut egui::Ui, left: f32, color: egui::Color32) {
 	);
 }
 
-/// The notification's surface: `words` are what they want, after their name, and what a click
-/// does. Returns
-/// `Some(true)` when clicked, `Some(false)` when dismissed with its ×.
+/// What was clicked on a notification.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Click {
+	Accept,
+	Decline,
+	/// Anywhere else on it.
+	Card,
+}
+
+/// The notification's surface: `words` are what they want, after their name, more about it, and
+/// what the button that says yes is called. Declining is the small one beside it.
 pub(crate) fn notification_card(
 	ui: &mut egui::Ui,
 	avatars: &mut crate::avatars::Avatars,
 	user: Option<&model::User>,
 	demo: bool,
 	notice: &mut Notice,
-	words: [&str; 2],
+	words: [&str; 3],
 	now: f64,
-) -> Option<bool> {
+) -> Option<Click> {
 	let colors = design::palette(ui);
 	let (name, elapsed) = (notice.name.as_str(), now - notice.since);
 	// Slides in from the edge of the screen and back out there, like the system's own. The
@@ -2256,7 +2265,7 @@ pub(crate) fn notification_card(
 	ui.set_opacity(enter * (1.0 - leave));
 	let surface = ui.interact(
 		rect,
-		egui::Id::unique(("remote-notification-card", words[1])),
+		egui::Id::unique(("remote-notification-card", words[2])),
 		egui::Sense::click(),
 	);
 	let hover = design::hover_motion(ui, &surface);
@@ -2283,12 +2292,12 @@ pub(crate) fn notification_card(
 		egui::StrokeKind::Inside,
 	);
 	let avatar_rect =
-		egui::Rect::from_min_size(rect.min + egui::vec2(18.0, 22.0), egui::Vec2::splat(48.0));
+		egui::Rect::from_min_size(rect.min + egui::vec2(16.0, 16.0), egui::Vec2::splat(44.0));
 	let mut child = ui.new_child(egui::UiBuilder::new().max_rect(avatar_rect));
-	avatar(&mut child, avatars, user, demo, name, 48.0);
+	avatar(&mut child, avatars, user, demo, name, 44.0);
 	let text_left = avatar_rect.right() + 14.0;
-	let ring_center = egui::pos2(rect.right() - 40.0, rect.center().y + 4.0);
-	let wrap = ring_center.x - 30.0 - text_left;
+	let ring_center = egui::pos2(rect.right() - 34.0, avatar_rect.center().y);
+	let wrap = ring_center.x - 28.0 - text_left;
 	let title = |name: &str| {
 		ui.painter().layout(
 			format!("{name} {}", words[0]),
@@ -2303,25 +2312,25 @@ pub(crate) fn notification_card(
 	while heading.rows.len() > 2 && short.pop().is_some() {
 		heading = title(&format!("{}…", short.trim_end()));
 	}
-	let hint = ui.painter().layout_no_wrap(
-		words[1].to_owned(),
-		egui::FontId::proportional(12.0),
-		egui::Color32::PLACEHOLDER,
+	let hint = egui::WidgetText::from(egui::RichText::new(words[1]).size(12.0)).into_galley(
+		ui,
+		Some(egui::TextWrapMode::Truncate),
+		wrap,
+		egui::TextStyle::Body,
 	);
-	let gap = 6.0;
-	let top = rect.center().y - (heading.size().y + gap + hint.size().y) * 0.5;
+	let gap = 4.0;
+	// Level with the avatar, and the buttons under both.
+	let top = (avatar_rect.center().y - (heading.size().y + gap + hint.size().y) * 0.5)
+		.max(rect.top() + 11.0);
 	let below = top + heading.size().y + gap;
 	ui.painter()
 		.galley(egui::pos2(text_left, top), heading, colors.text_strong);
-	ui.painter().galley(
-		egui::pos2(text_left, below),
-		hint,
-		colors.muted.lerp_to_gamma(colors.accent_text, hover),
-	);
+	ui.painter()
+		.galley(egui::pos2(text_left, below), hint, colors.muted);
 	// The countdown: a draining ring around the seconds left.
 	let left = (NOTICE_SECS - elapsed).max(0.0);
 	let fraction = (left / NOTICE_SECS) as f32;
-	let radius = 16.0;
+	let radius = 15.0;
 	ui.painter().circle_stroke(
 		ring_center,
 		radius,
@@ -2349,37 +2358,55 @@ pub(crate) fn notification_card(
 		egui::FontId::new(13.0, design::semibold_family(ui.ctx())),
 		colors.text_strong,
 	);
-	// The × declines without opening Leech.
-	let close_rect = egui::Rect::from_center_size(
-		egui::pos2(rect.right() - 16.0, rect.top() + 16.0),
-		egui::Vec2::splat(20.0),
-	);
-	let close = ui.interact(
-		close_rect,
-		egui::Id::unique(("remote-notification-close", words[1])),
-		egui::Sense::click(),
-	);
-	let close_hover = design::hover_motion(ui, &close);
-	if close_hover > 0.0 {
-		ui.painter().circle_filled(
-			close_rect.center(),
-			10.0,
-			colors.hover.gamma_multiply(close_hover),
+	let mut answer = surface.clicked().then_some(Click::Card);
+	let mut left = text_left;
+	for (label, click) in [(words[2], Click::Accept), ("Decline", Click::Decline)] {
+		let main = click == Click::Accept;
+		let (size, family, pad) = if main {
+			(13.0, design::semibold_family(ui.ctx()), 18.0)
+		} else {
+			(12.0, design::medium_family(ui.ctx()), 10.0)
+		};
+		let text = ui.painter().layout_no_wrap(
+			label.to_owned(),
+			egui::FontId::new(size, family),
+			egui::Color32::PLACEHOLDER,
 		);
+		let button = egui::Rect::from_min_size(
+			egui::pos2(left, rect.bottom() - 14.0 - 28.0),
+			egui::vec2(text.size().x + 2.0 * pad, 28.0),
+		);
+		let response = ui.interact(
+			button,
+			egui::Id::unique(("remote-notification-button", words[2], label)),
+			egui::Sense::click(),
+		);
+		response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+		let hover = design::hover_motion(ui, &response);
+		let press = design::press_motion(ui, &response);
+		let shape = design::pressed_rect(button, press);
+		let (fill, ink) = if main {
+			(
+				colors
+					.accent
+					.lerp_to_gamma(colors.text_strong, 0.12 * hover),
+				colors.accent_text,
+			)
+		} else {
+			(
+				colors.text_strong.gamma_multiply(0.09 * hover),
+				colors.muted.lerp_to_gamma(colors.text_strong, hover),
+			)
+		};
+		ui.painter().rect_filled(shape, 8, fill);
+		ui.painter()
+			.galley(shape.center() - text.size() * 0.5, text, ink);
+		if response.clicked() {
+			answer = Some(click);
+		}
+		left = button.right() + 6.0;
 	}
-	crate::icons::paint(
-		ui.painter(),
-		Icon::Close,
-		egui::Rect::from_center_size(close_rect.center(), egui::Vec2::splat(10.0)),
-		colors.muted,
-	);
-	if close.clicked() {
-		Some(false)
-	} else if surface.clicked() {
-		Some(true)
-	} else {
-		None
-	}
+	answer
 }
 
 /// Step one: keyboard, mouse or both, and the sound.
