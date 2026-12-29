@@ -947,6 +947,9 @@ mod native {
 
 		#[test]
 		fn the_injector_goes_through_the_helper_until_it_drops() {
+			let _alone = crate::peer_cursor::ALONE
+				.lock()
+				.unwrap_or_else(std::sync::PoisonError::into_inner);
 			let (path, thread) = helper(me());
 			let (send, keys) = mpsc::channel();
 			let on_key = move |key| {

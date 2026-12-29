@@ -445,10 +445,14 @@ fn inject_loop(
 	}
 	admin.store(false, Ordering::Relaxed);
 	let (presses, took) = peer_cursor::own_presses();
+	let (waited, forgotten) = injector.take_waited();
 	if peer.is_some() && presses + took > 0 {
 		client_core::journal::note(
 			"remote",
-			format!("this PC's own mouse: {presses} presses, took the cursor back {took} times"),
+			format!(
+				"this PC's own mouse: {presses} presses, took the cursor back {took} times; \
+				{waited} strokes of the controller waited for it, {forgotten} of them were forgotten"
+			),
 		);
 	}
 }

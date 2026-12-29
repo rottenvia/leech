@@ -795,11 +795,13 @@ own hand wins.
   cursor. A stand-in shows the host's own pointer where they left it.
 - **The host touches the mouse.** The mouse hook brings the cursor home to the stand-in before the
   first motion, press or wheel step counts. If the controller was holding a button, it goes up
-  first, where it is, and stays up until they let go of it.
+  first, where it is. A line over a canvas goes on from there later (see below); any other drag is
+  over until they press again.
 - **Both hands move.** The cursor is the host's. The controller's pointer is drawn, and it borrows
   the cursor for a press, the wheel or a drag only, then gives it back 60 ms later. The host's
-  motion moves the stand-in meanwhile. While the host drags, the controller's press waits; the
-  held snapshots bring it again.
+  motion moves the stand-in meanwhile.
+- **Both hold a button (0.1.39).** The host's goes on as if nobody else were there, and what the
+  controller does waits whole (see below).
 - **The controller turns a view with a button.** The game hides the cursor or holds it in place and
   gets the controller's motion. The host's motion moves the stand-in and nothing else. After the
   button goes up the cursor goes home as soon as the game shows it again.
@@ -813,6 +815,52 @@ own hand wins.
 
 A host's press always takes the cursor back, also from a drag. Fewer than 4 px in a row are a bumped
 desk and take nothing.
+
+**Strokes that wait (0.1.39).** Two people drawing at once in one program used to cut each other
+off: a program follows one drag at a time, and the controller's was lifted by the host's press or
+never began. Now each press of the controller that meets one of the host's is kept from down to up
+(`Stroke` in `remote_input.rs`) and made as soon as the host lets go, the oldest first. Meanwhile
+their pointer moves on freely, and the way is shown in pink over the screen. That layer is in the
+picture on purpose, so both see it. The way is thinned to its corners and the middle of each bend,
+never more than a pixel off, and made one point per picture of the screen, because browsers look at
+the mouse once per picture. A web page may look only 60 times a second, so sharp corners and the end
+stay for 34 ms. A stroke the controller is still holding is made up to their pointer and then follows
+it live. A host's press in the middle pauses it.
+
+- Only the left button waits with its way. With the others a click waits, but a drag begins where
+  the pointer is by then: made later it would turn a view all by itself.
+- A line that was cut goes on only when the cursor was a picture of the program's own or the cross,
+  as over a canvas, and still is where it goes on. It begins again 34 ms before the cut: a browser
+  leaves out motion that came just before the button went up. A dragged file has been dropped by
+  then, and must not be picked up again.
+- The host may be about to click a second time or to turn the wheel on: strokes begin only when the
+  time for a double click is over (25 ms after a drag, 200 ms after a wheel step).
+- Before its press each stroke is checked like a new one, so it never lands on Leech or the power
+  button. It is forgotten when another window is in its place, when the controller no longer holds
+  the Ctrl, Shift or Alt it was made with, and 15 s after the controller finished it.
+- When a game hides the cursor or holds it in place, a button the controller still holds turns its
+  view from there on, and everything else that waits is forgotten.
+- The controller's motion or press that was on its way when the host pressed is held back by the
+  hook (`late`): it would land inside the host's drag, and nobody would lift the button.
+- Motion of the host may be on its way when the controller takes the cursor. Windows worked it out
+  from where the cursor was, so `moved_by` also looks at the places before, the host's own included.
+  Until 0.1.38 it did not: measured, the host's pointer jumped by up to 569 pixels.
+- The hook never sends input itself. `SendInput` inside a hook waits for one another thread is in,
+  which waits for the hook. Until 0.1.38 a host's press in the middle of the controller's drag ran
+  into that: measured, Windows held up every mouse for 300 to 600 ms and the start of the host's own
+  stroke was lost. A thread of its own (`replayer`) lifts the controller's buttons, brings the cursor
+  home and presses for the host. What the host does before that arrived queues behind it (`follows`):
+  a quick click would otherwise let go first and leave the button down.
+
+Windows does have a second pointer: an injected pen (`CreateSyntheticPointerDevice`). Measured on
+December 29, 2026 (Windows 11, 26200), it draws beside the mouse without moving the cursor or
+pressing its button in a window that handles pointer messages, and Firefox takes both lines at
+once. It is not used here. JS Paint, the program this began with, takes a second pointer as a pinch
+and throws both lines away; windows that know only the mouse get the pen as mouse input, which moves
+the cursor; and a pen drag scrolls a page where a mouse selects text.
+
+`cargo run -p platform --example two_hands` draws with both hands for real. It moves the mouse of the
+PC it runs on.
 
 **Games that read the mouse themselves (0.1.37).** A low-level hook keeps an event from the cursor
 and from windows, but raw input has it already: of 20 motions the hook held back, raw input saw all
@@ -831,7 +879,7 @@ and fades 2.5 s after it rests. The cursor moves by `SetCursorPos`, which no hoo
 the hook reports without the injector's mark is the host's hand, also when mouse software replays
 it. Where Windows skips the hook (a program running as administrator under the pointer), a cursor
 that is not where the controller put it counts as the host's hand too. The session ends with a
-journal line of how often the host pressed and took the cursor back. It has a connection of its
+journal line of how often the host pressed and took the cursor back, and how many strokes waited. It has a connection of its
 own, so it goes on while the call reconnects.
 
 The picture no longer contains the host's cursor. Its place and the look of the cursor under the
