@@ -104,9 +104,18 @@ struct Drag {
 	trail: VecDeque<(Instant, (i32, i32))>,
 	/// Something put it back; stays until every button is up.
 	pinned: bool,
+	/// The window the button went down in.
+	window: isize,
 }
 /// By then the pointer is where it was put, through the administrator helper too.
 const ARRIVED: Duration = Duration::from_millis(12);
+/// Programs that draw in a browser look at the mouse about 60 times a second, however fast the
+/// screen is: measured, one left out every second point of a quick way, and once a tip that stayed
+/// for 20 ms. A sharp corner stays for two looks. Tests do not wait.
+const LOOKS: Duration = Duration::from_millis(if cfg!(test) { 0 } else { 34 });
+/// So they miss what came shortly before the button went up. A line that was cut goes on from
+/// before that.
+const UNDRAWN: Duration = Duration::from_millis(34);
 /// The host's cursor goes back this long after the controller's click or wheel, so a program
 /// that asks where the cursor is on the click still finds it there.
 const RESTORE_AFTER: Duration = Duration::from_millis(60);
@@ -119,6 +128,116 @@ const HANDOVER: Duration = Duration::from_millis(20);
 const HOVERS: Duration = Duration::from_secs(30);
 /// Windows hides the cursor for a moment while someone types; hidden longer, a game has it.
 const GAME_AFTER: Duration = Duration::from_millis(250);
+
+/// A stroke that waits longer than this after the controller finished it is forgotten: a click
+/// that comes this late lands on something else.
+const STALE: Duration = Duration::from_secs(15);
+/// The most strokes that wait, and points of one.
+const MAX_WAITING: usize = 64;
+const MAX_POINTS: usize = 4096;
+/// A pointer that moved no more pixels than this between down and up clicked.
+pub(crate) const CLICK: i32 = 4;
+/// The most places between two corners of a way.
+const MAX_BETWEEN: usize = 256;
+/// So many pixels beside the straight way is a bend, and not only the rounding to pixels.
+const BEND: f64 = 0.4;
+
+/// One press of the controller from down to up, made while this PC's own hand held a button.
+/// Windows has one mouse and a program follows one drag at a time, so theirs waits here, shows
+/// as a line on the screen, and is made whole as soon as this PC's own hand lets go.
+struct Stroke {
+	button: MouseButton,
+	/// The corners of the way; what lies between two of them is straight.
+	path: Vec<(i32, i32)>,
+	/// Where the pointer went since the last corner before the end of `path`.
+	since: Vec<(i32, i32)>,
+	/// Points of `path` made so far.
+	made: usize,
+	/// When the controller let go.
+	ended: Option<Instant>,
+	/// The window it was meant for.
+	window: isize,
+	/// A drag with another button than the left, which turns the view in most programs. Made
+	/// later it would turn it all by itself, so it begins where the pointer is by then.
+	turns: bool,
+	/// This PC's own hand cut it. It goes on only where the cursor still draws.
+	cut: bool,
+	/// Shift, Ctrl and Alt as the controller held them.
+	modifiers: Vec<(u16, bool)>,
+}
+impl Stroke {
+	fn new(button: MouseButton, at: (i32, i32), window: isize) -> Self {
+		Self {
+			button,
+			path: vec![at],
+			since: Vec::new(),
+			made: 0,
+			ended: None,
+			window,
+			turns: false,
+			cut: false,
+			modifiers: Vec::new(),
+		}
+	}
+
+	fn to(&mut self, at: (i32, i32)) {
+		if self.button != MouseButton::Left {
+			let (x, y) = self.path[0];
+			self.turns |= (at.0 - x).abs().max((at.1 - y).abs()) > CLICK;
+			if self.turns {
+				self.path[0] = at;
+			}
+			return;
+		}
+		let [.., corner, end] = self.path[..] else {
+			if self.path[0] != at {
+				self.path.push(at);
+				self.since.push(at);
+			}
+			return;
+		};
+		if end == at {
+			return;
+		}
+		// The end is no corner while everything since the last one lies on the way to `at`.
+		if self.made < self.path.len()
+			&& self.since.len() < MAX_BETWEEN
+			&& self.since.iter().all(|&point| on_way(corner, at, point))
+		{
+			self.path.pop();
+		} else {
+			// Half way round a bend: without it a circle shows its corners.
+			let middle = self
+				.since
+				.get(self.since.len().saturating_sub(1) / 2)
+				.copied();
+			if let Some(middle) = middle
+				&& self.made < self.path.len()
+				&& beside_way(corner, end, middle) > BEND
+			{
+				self.path.insert(self.path.len() - 1, middle);
+			}
+			self.since.clear();
+		}
+		if self.path.len() < MAX_POINTS {
+			self.path.push(at);
+			self.since.push(at);
+		}
+	}
+}
+
+/// Whether `point` is within a pixel of the straight way from `from` to `to`.
+fn on_way(from: (i32, i32), to: (i32, i32), point: (i32, i32)) -> bool {
+	beside_way(from, to, point) <= 1.0
+}
+
+/// How many pixels `point` is away from the straight way from `from` to `to`.
+fn beside_way(from: (i32, i32), to: (i32, i32), point: (i32, i32)) -> f64 {
+	let of = |(x, y): (i32, i32)| (f64::from(x - from.0), f64::from(y - from.1));
+	let ((dx, dy), (x, y)) = (of(to), of(point));
+	let share = ((x * dx + y * dy) / (dx * dx + dy * dy).max(1.0)).clamp(0.0, 1.0);
+	(x - share * dx).hypot(y - share * dy)
+}
 
 /// With the administrator helper running, a program running as administrator takes input
 /// like any other. Leech's own windows still refuse it.
@@ -182,6 +301,8 @@ trait Output {
 	fn power_focused(&mut self) -> bool;
 	/// This PC's own hand holds a mouse button.
 	fn host_presses(&self) -> bool;
+	/// It holds none, and no second click or wheel step of it is to be expected right now.
+	fn host_done(&self) -> bool;
 	/// This PC's own hand leaves its mouse alone.
 	fn host_rests(&self) -> bool;
 	/// This PC's own hand holds a button or moves its mouse, as far as anything sees it.
@@ -199,6 +320,17 @@ trait Output {
 	/// This PC's own hand took the cursor back since the last call, and lifted the
 	/// controller's buttons.
 	fn taken(&mut self) -> bool;
+	/// The window at this pixel.
+	fn window(&self, at: (i32, i32)) -> isize;
+	/// The cursor has a picture of the program's own, as over the canvas of one that draws.
+	fn draws(&self) -> bool;
+	/// How long the screen shows one picture.
+	fn frame(&self) -> Duration;
+	/// The cursor makes a stroke that waited, so the controller's pointer is drawn beside it.
+	/// Such a stroke may be cut for the wheel of this PC's own hand when it `yields`.
+	fn beside(&mut self, yields: bool);
+	/// Shows the ways of the strokes that wait.
+	fn ink(&mut self, ways: Vec<Vec<(i32, i32)>>);
 }
 
 #[derive(Default)]
@@ -246,6 +378,9 @@ impl Output for System {
 	fn host_presses(&self) -> bool {
 		crate::peer_cursor::host_presses()
 	}
+	fn host_done(&self) -> bool {
+		crate::peer_cursor::hand_done()
+	}
 	fn host_rests(&self) -> bool {
 		crate::peer_cursor::hand_rests()
 	}
@@ -268,6 +403,21 @@ impl Output for System {
 	fn taken(&mut self) -> bool {
 		crate::peer_cursor::taken()
 	}
+	fn window(&self, at: (i32, i32)) -> isize {
+		window_at(at)
+	}
+	fn draws(&self) -> bool {
+		crate::peer_cursor::cursor_draws()
+	}
+	fn frame(&self) -> Duration {
+		crate::peer_cursor::frame()
+	}
+	fn beside(&mut self, yields: bool) {
+		crate::peer_cursor::beside(yields);
+	}
+	fn ink(&mut self, ways: Vec<Vec<(i32, i32)>>) {
+		crate::peer_cursor::ink(ways);
+	}
 }
 
 pub struct Injector {
@@ -284,6 +434,17 @@ pub struct Injector {
 	/// Buttons the host's own hand lifted while the controller held them: they count again once
 	/// the controller let go.
 	lifted: Vec<MouseButton>,
+	/// Strokes made while this PC's own hand held a button, the oldest first. While there are
+	/// any, every press of the controller goes through here and `buttons` holds only that of the
+	/// first one, while it is being made.
+	waiting: VecDeque<Stroke>,
+	/// When the first one goes on, and how long each of its points stays.
+	next: Instant,
+	frame: Duration,
+	/// The drag now is one over a canvas: cut short, it may go on from where it was.
+	drawing: bool,
+	/// Strokes that waited, and those forgotten, since [`Injector::take_waited`].
+	waited: (u32, u32),
 	/// The cursor is hidden or held in one place.
 	hidden: Option<Hidden>,
 	/// A game has the mouse while nobody holds a button, as a shooter does: it turns the view
@@ -336,6 +497,11 @@ impl Injector {
 			at: None,
 			lent: None,
 			lifted: Vec::new(),
+			waiting: VecDeque::new(),
+			next: Instant::now(),
+			frame: Duration::ZERO,
+			drawing: false,
+			waited: (0, 0),
 			hidden: None,
 			game: false,
 			drag: Drag::default(),
@@ -411,9 +577,16 @@ impl Injector {
 		self.at
 	}
 
-	/// The host's cursor waits to go back after the controller's click or wheel.
+	/// The host's cursor waits to go back after the controller's click or wheel, or their
+	/// strokes wait for the host's own hand.
 	pub fn restoring(&self) -> bool {
-		self.lent.is_some_and(|lent| lent.due.is_some())
+		!self.waiting.is_empty() || self.lent.is_some_and(|lent| lent.due.is_some())
+	}
+
+	/// How many strokes waited for the host's own hand since the last call, and how many of
+	/// them were forgotten.
+	pub fn take_waited(&mut self) -> (u32, u32) {
+		std::mem::take(&mut self.waited)
 	}
 
 	/// Gives the host its cursor back once the controller is done with it.
@@ -424,8 +597,12 @@ impl Injector {
 	fn settle_to(&mut self, out: &mut impl Output, now: bool) {
 		self.notice_taken(out);
 		self.look_at(out);
+		if !self.waiting.is_empty() {
+			self.make(out);
+		}
 		// Their pointer came to rest while the cursor was still on its way there.
 		if !now
+			&& self.waiting.is_empty()
 			&& self.hidden.is_none()
 			&& self.buttons.is_empty()
 			&& self.lent.is_some_and(|lent| lent.put.is_none())
@@ -463,10 +640,280 @@ impl Injector {
 
 	/// This PC's own hand took the cursor back: it is home, and what the controller held is up.
 	fn notice_taken(&mut self, out: &mut impl Output) {
-		if out.taken() {
-			self.lent = None;
-			self.lifted.append(&mut self.buttons);
+		if !out.taken() {
+			return;
 		}
+		self.lent = None;
+		let mut held = std::mem::take(&mut self.buttons);
+		// A line over a canvas goes on where it was cut. Any other drag is over: what was dropped
+		// there would be picked up again.
+		let free = self.hidden.is_none() && !self.drag.pinned;
+		let goes_on = free && self.drawing;
+		if held.is_empty() {
+			return;
+		}
+		if let Some(first) = self.waiting.front_mut() {
+			if goes_on && first.made > 1 {
+				first.cut = true;
+				let undrawn = self.drag.trail.len().saturating_sub(1);
+				let made = first.made.saturating_sub(undrawn).max(1);
+				if out.window(first.path[made - 1]) == first.window {
+					first.made = made;
+				}
+				held.clear();
+			} else if free && first.made == 1 && (first.path.len() > 1 || first.cut) {
+				// It did not get anywhere yet and begins again.
+				held.clear();
+			} else if self
+				.waiting
+				.pop_front()
+				.is_some_and(|cut| cut.ended.is_some())
+			{
+				held.clear();
+			}
+		} else if goes_on
+			&& let ([button], Some(at)) = (&held[..], self.at)
+			&& out.window(at) == self.drag.window
+		{
+			let button = *button;
+			let undrawn = std::mem::take(&mut self.drag.trail);
+			let mut way = undrawn.into_iter().map(|(_, at)| at);
+			let from = way.next().filter(|&from| {
+				button == MouseButton::Left && out.window(from) == self.drag.window
+			});
+			self.wait(out, button, from.unwrap_or(at));
+			if let Some(stroke) = self.waiting.front_mut() {
+				stroke.cut = true;
+				if from.is_some() {
+					way.for_each(|at| stroke.to(at));
+				}
+			}
+			held.clear();
+		}
+		self.lifted.append(&mut held);
+		self.show(out);
+	}
+
+	/// The first stroke that waits cannot be made any more. A button still held counts again once
+	/// the controller let go of it.
+	fn drop_first(&mut self, out: &mut impl Output) {
+		if let Some(stroke) = self.waiting.pop_front() {
+			self.waited.1 += 1;
+			if stroke.ended.is_none() {
+				self.lifted.push(stroke.button);
+			}
+		}
+		self.give_back(out);
+		self.onward();
+		self.show(out);
+	}
+
+	/// After a stroke that waited the cursor goes on to where the controller points by now.
+	fn onward(&mut self) {
+		if let Some(lent) = &mut self.lent
+			&& lent.due.is_none()
+		{
+			lent.put = None;
+		}
+	}
+
+	/// Lets go of every button for the controller.
+	fn lift(&mut self, out: &mut impl Output) {
+		let ups: Vec<Out> = self
+			.buttons
+			.drain(..)
+			.map(|button| Out::Button {
+				button,
+				down: false,
+			})
+			.collect();
+		out.send(&ups);
+		self.give_back(out);
+	}
+
+	/// Shows what waits, from where it is made by now.
+	fn show(&self, out: &mut impl Output) {
+		out.ink(
+			self.waiting
+				.iter()
+				.map(|stroke| stroke.path[stroke.made.saturating_sub(1)..].to_vec())
+				.collect(),
+		);
+	}
+
+	/// Nothing waits any more: a game took the mouse, or the controller may not use it.
+	fn forget(&mut self, out: &mut impl Output) {
+		if !self.waiting.is_empty() {
+			self.waited.1 += self.waiting.len() as u32;
+			self.waiting.clear();
+			self.show(out);
+		}
+	}
+
+	/// The controller holds `button`, as far as they know.
+	fn holds(&self, button: MouseButton) -> bool {
+		if self.waiting.is_empty() {
+			self.buttons.contains(&button)
+		} else {
+			self.waiting
+				.iter()
+				.any(|stroke| stroke.button == button && stroke.ended.is_none())
+		}
+	}
+
+	/// The controller let go of `button` in a stroke that waits.
+	fn end_waiting(&mut self, out: &mut impl Output, button: MouseButton) {
+		let before = self.waiting.len();
+		self.waiting
+			.retain(|stroke| !(stroke.button == button && stroke.turns && stroke.made == 0));
+		if self.waiting.len() < before {
+			self.waited.1 += 1;
+			self.show(out);
+		}
+		for stroke in &mut self.waiting {
+			if stroke.button == button {
+				stroke.ended.get_or_insert_with(Instant::now);
+			}
+		}
+	}
+
+	/// Makes the next bit of the oldest stroke that waits, unless this PC's own hand is busy. A
+	/// program that draws once per picture misses the corners between two of them, so each gets
+	/// one.
+	fn make(&mut self, out: &mut impl Output) {
+		if self.pinned(out) || self.hidden.is_some() {
+			// A game took the mouse. What the controller still holds turns its view from here on.
+			let live = !self.buttons.is_empty()
+				&& self.waiting.len() == 1
+				&& self.waiting[0].ended.is_none();
+			if live {
+				self.waiting.clear();
+				self.lend(out, true);
+				self.show(out);
+			} else {
+				self.lift(out);
+				self.forget(out);
+			}
+			return;
+		}
+		let now = Instant::now();
+		let begins = self.buttons.is_empty();
+		let busy = if begins {
+			!out.host_done()
+		} else {
+			out.host_presses()
+		};
+		if busy || now < self.next {
+			return;
+		}
+		let Some(stroke) = self.waiting.front_mut() else {
+			return;
+		};
+		if begins {
+			self.begin(out, now);
+			return;
+		}
+		if let Some(&(x, y)) = stroke.path.get(stroke.made) {
+			stroke.made += 1;
+			if stroke.made == 2 {
+				self.drawing = out.draws();
+				out.beside(self.drawing);
+			}
+			// Left out, a point on a bend is not missed. The tip of a zigzag is, and so is the end
+			// when the button goes up right after it.
+			let bend = match stroke.path[stroke.made - 2..] {
+				[before, at, after, ..] => beside_way(before, after, at) <= 1.5,
+				_ => false,
+			};
+			if !bend {
+				self.next = now + LOOKS.saturating_sub(self.frame);
+			}
+			self.drag.trail.push_back((now, (x, y)));
+			self.sent_to((x, y));
+			out.send(&[Out::Absolute { x, y }]);
+		} else if stroke.ended.is_some() {
+			self.waiting.pop_front();
+			for stroke in &mut self.waiting {
+				// The next ones waited for this one, not for this PC's own hand.
+				stroke.ended = stroke.ended.map(|_| now);
+			}
+			self.lift(out);
+			self.onward();
+		} else {
+			// Made as far as the controller is: from here on it is a drag like any other.
+			self.waiting.pop_front();
+			self.lend(out, true);
+		}
+		self.next = self.next.max(now) + self.frame;
+		self.show(out);
+	}
+
+	/// Presses for the first stroke that waits. Things may have changed since it was admitted.
+	fn begin(&mut self, out: &mut impl Output, now: Instant) {
+		let Some(stroke) = self.waiting.front() else {
+			return;
+		};
+		let (button, cut, window) = (stroke.button, stroke.cut, stroke.window);
+		let from = stroke.path[stroke.made.saturating_sub(1)];
+		let held = self.modifiers();
+		let late = stroke.ended.is_some_and(|ended| ended.elapsed() >= STALE);
+		let other = stroke.modifiers.iter().any(|key| !held.contains(key));
+		let more = held.len() > stroke.modifiers.len();
+		// The cursor is there already, on a loan that runs out.
+		let landed = self.lent.is_some_and(|lent| {
+			// The other buttons begin wherever the controller points by then.
+			let there = |(at, _)| at == from || button != MouseButton::Left;
+			lent.due.is_some() && lent.put.is_some_and(there)
+		});
+		if late
+			|| other || out.window(from) != window
+			|| !self.admits(out, Some(Some(from)))
+			|| cut && landed && !out.draws()
+		{
+			self.drop_first(out);
+			return;
+		}
+		// Shift or Ctrl is for what the controller does next.
+		if more {
+			return;
+		}
+		let mut events = Vec::with_capacity(2);
+		if !self.borrow(out, from, &mut events) {
+			return;
+		}
+		self.frame = out.frame();
+		out.beside(cut);
+		if cut && !landed {
+			// Until the program under it showed its cursor. It goes home by itself when the
+			// stroke does not begin then, for whatever reason.
+			out.send(&events);
+			self.next = now + self.frame * 4;
+			if let Some(lent) = &mut self.lent {
+				lent.due = Some(self.next + RESTORE_AFTER);
+			}
+			return;
+		}
+		self.drawing = cut;
+		if let Some(stroke) = self.waiting.front_mut() {
+			stroke.made = stroke.made.max(1);
+		}
+		self.drag = Drag {
+			trail: VecDeque::from([(now, from)]),
+			pinned: false,
+			window,
+		};
+		self.buttons.push(button);
+		events.push(Out::Button { button, down: true });
+		out.send(&events);
+		self.next = now + self.frame;
+		self.show(out);
+	}
+
+	/// Shift, Ctrl and Alt the controller holds.
+	fn modifiers(&self) -> Vec<(u16, bool)> {
+		let mut held = self.keys.clone();
+		held.retain(|(scan, _)| MODIFIERS.contains(scan));
+		held
 	}
 
 	/// The controller gets the cursor, or keeps it, to press or only to point; false when this
@@ -492,12 +939,9 @@ impl Injector {
 		theirs
 	}
 
-	/// Takes the cursor to the controller's pointer for a press or wheel; false when this PC's
+	/// Takes the cursor to `at` for a press or wheel of the controller; false when this PC's
 	/// own hand has it.
-	fn borrow(&mut self, out: &mut impl Output, events: &mut Vec<Out>) -> bool {
-		let Some(at) = self.at else {
-			return true;
-		};
+	fn borrow(&mut self, out: &mut impl Output, at: (i32, i32), events: &mut Vec<Out>) -> bool {
 		if !self.lend(out, true) {
 			return false;
 		}
@@ -524,6 +968,7 @@ impl Injector {
 				lent.due = Some(Instant::now());
 			} else if out.host_rests() && !out.captured() && out.hold(lent.home, false, true) {
 				lent.since = Instant::now();
+				lent.due = None;
 			} else {
 				lent.due = Some(Instant::now() + RESTORE_AFTER);
 			}
@@ -592,21 +1037,24 @@ impl Injector {
 		if self.buttons.is_empty() {
 			self.drag = Drag::default();
 		}
-		let Drag { trail, pinned } = &mut self.drag;
+		let Drag { trail, pinned, .. } = &mut self.drag;
 		if !*pinned && let Some(last) = trail.iter().rposition(|(at, _)| at.elapsed() >= ARRIVED) {
-			trail.drain(..last);
 			*pinned = out.pointer().is_some_and(|(x, y)| {
 				!trail
 					.iter()
+					.skip(last)
 					.any(|(_, (a, b))| (a - x).abs() <= NEAR && (b - y).abs() <= NEAR)
 			});
+			let drawn = trail.iter().rposition(|(at, _)| at.elapsed() >= UNDRAWN);
+			trail.drain(..drawn.unwrap_or(0));
 		}
 		*pinned
 	}
 
-	/// Whether a new press may go to its window; notes the ones that do not get there.
-	fn admits(&mut self, out: &mut impl Output, pointer: bool) -> bool {
-		match out.target(pointer.then_some(self.at)) {
+	/// Whether a new press may go to its window, the one in front for keys (`None`); notes the
+	/// ones that do not get there.
+	fn admits(&mut self, out: &mut impl Output, pointer: Option<Option<(i32, i32)>>) -> bool {
+		match out.target(pointer) {
 			Target::Open => true,
 			Target::Own => {
 				self.refused.own = true;
@@ -634,41 +1082,68 @@ impl Injector {
 		}
 		MODIFIERS.contains(&scan)
 			|| (scan == TAB && self.keys.iter().any(|&(held, _)| held == ALT))
-			|| self.admits(out, false)
+			|| self.admits(out, None)
 	}
 
-	/// Presses `button` for the controller at their pointer; false when it may not now. While
-	/// this PC's own hand has the mouse the press waits: the viewer's held snapshots bring it
-	/// again until it lets go.
-	fn press_to(&mut self, out: &mut impl Output, button: MouseButton) -> bool {
+	/// Presses `button` for the controller at their pointer. While this PC's own hand has the
+	/// mouse the press waits: as a [`Stroke`] where there is a pointer, and in a game until the
+	/// viewer's held snapshots bring it again after that hand let go.
+	fn press_to(&mut self, out: &mut impl Output, button: MouseButton) {
 		self.look_at(out);
-		if self.buttons.contains(&button)
-			|| self.lifted.contains(&button)
-			|| self.host_first(out)
-			|| !self.admits(out, true)
+		if self.holds(button) || self.lifted.contains(&button) {
+			return;
+		}
+		let first = self.host_first(out);
+		let place = self.at.filter(|_| self.hidden.is_none());
+		let waits = first || !self.waiting.is_empty();
+		if place.is_none() && waits || !self.admits(out, Some(self.at)) {
+			return;
+		}
+		if let Some(at) = place
+			&& (waits || button == MouseButton::Left && self.buttons.is_empty() && !out.host_done())
 		{
-			return false;
+			self.wait(out, button, at);
+			return;
 		}
 		let mut events = Vec::with_capacity(2);
 		if self.buttons.is_empty() {
 			self.drag = Drag::default();
 			// From here on this PC's own motion moves only its own pointer, in a game too.
-			let theirs = if self.game {
-				self.lend(out, true)
-			} else {
-				self.borrow(out, &mut events)
+			let theirs = match self.at {
+				Some(at) if !self.game => self.borrow(out, at, &mut events),
+				None if !self.game => true,
+				_ => self.lend(out, true),
 			};
 			if !theirs {
-				return false;
+				// This PC's own hand was a moment faster.
+				if let Some(at) = place {
+					self.notice_taken(out);
+					self.wait(out, button, at);
+				}
+				return;
 			}
+			self.drawing = false;
 			if let Some(at) = self.at {
 				self.drag.trail.push_back((Instant::now(), at));
+				self.drag.window = out.window(at);
 			}
 		}
 		self.buttons.push(button);
 		events.push(Out::Button { button, down: true });
 		out.send(&events);
-		true
+	}
+
+	/// The controller's press waits for this PC's own hand.
+	/// One button at a time: a second one comes again with the viewer's snapshots.
+	fn wait(&mut self, out: &mut impl Output, button: MouseButton, at: (i32, i32)) {
+		let busy = |stroke: &Stroke| stroke.ended.is_none();
+		if self.waiting.len() < MAX_WAITING && !self.waiting.back().is_some_and(busy) {
+			self.waited.0 += 1;
+			let mut stroke = Stroke::new(button, at, out.window(at));
+			stroke.modifiers = self.modifiers();
+			self.waiting.push_back(stroke);
+			self.show(out);
+		}
 	}
 
 	/// Applies one input when allowed; tracks what is held.
@@ -703,7 +1178,15 @@ impl Injector {
 				let motion = Out::Relative { dx, dy };
 				let moves = dx != 0 || dy != 0;
 				self.look_at(out);
-				if !self.buttons.is_empty() {
+				if !self.waiting.is_empty() && self.hidden.is_none() {
+					self.at = Some(at);
+					if let Some(stroke) = self.waiting.back_mut()
+						&& stroke.ended.is_none()
+					{
+						stroke.to(at);
+						self.show(out);
+					}
+				} else if !self.buttons.is_empty() {
 					if self.hidden.is_some() || self.pinned(out) {
 						// The view turns with it, and the pointer stays where the button went down.
 						self.drag.trail.clear();
@@ -711,6 +1194,9 @@ impl Injector {
 							out.send(&[motion]);
 						}
 						return;
+					}
+					if self.drag.trail.len() == 1 {
+						self.drawing = out.draws();
 					}
 					self.at = Some(at);
 					self.drag.trail.push_back((Instant::now(), at));
@@ -745,13 +1231,18 @@ impl Injector {
 			}
 			Input::Wheel { dx, dy } if mouse => {
 				self.look_at(out);
-				if self.host_first(out) || !self.admits(out, true) {
+				if self.host_first(out)
+					|| !self.waiting.is_empty()
+					|| !self.admits(out, Some(self.at))
+				{
 					return;
 				}
 				let mut events = Vec::with_capacity(3);
 				// Windows scrolls what is under the cursor.
-				let borrowed = self.buttons.is_empty() && !self.game && self.at.is_some();
-				if borrowed && !self.borrow(out, &mut events) {
+				let place = self.at.filter(|_| self.buttons.is_empty() && !self.game);
+				if let Some(at) = place
+					&& !self.borrow(out, at, &mut events)
+				{
 					return;
 				}
 				if dy != 0 {
@@ -767,7 +1258,7 @@ impl Injector {
 					});
 				}
 				out.send(&events);
-				if borrowed {
+				if place.is_some() {
 					self.give_back(out);
 				}
 			}
@@ -783,7 +1274,9 @@ impl Injector {
 				down: false,
 			} => {
 				self.lifted.retain(|lifted| *lifted != button);
-				if self.buttons.contains(&button) {
+				if !self.waiting.is_empty() {
+					self.end_waiting(out, button);
+				} else if self.buttons.contains(&button) {
 					// A game that hid the cursor for the button has from now on to show it.
 					self.look_at(out);
 					self.buttons.retain(|held| *held != button);
@@ -831,6 +1324,7 @@ impl Injector {
 
 	fn release_all_to(&mut self, out: &mut impl Output) {
 		self.notice_taken(out);
+		self.forget(out);
 		let keys = self.keys.drain(..).map(|(scan, extended)| Out::Key {
 			scan,
 			extended,
@@ -858,7 +1352,20 @@ impl Injector {
 	) {
 		self.notice_taken(out);
 		self.lifted.retain(|lifted| buttons.contains(lifted));
-		let holding = !self.buttons.is_empty();
+		let waits = !self.waiting.is_empty();
+		if waits {
+			for button in self
+				.waiting
+				.iter()
+				.map(|stroke| stroke.button)
+				.collect::<Vec<_>>()
+			{
+				if !(mouse && buttons.contains(&button)) {
+					self.end_waiting(out, button);
+				}
+			}
+		}
+		let holding = !waits && !self.buttons.is_empty();
 		if holding {
 			self.look_at(out);
 		}
@@ -875,7 +1382,7 @@ impl Injector {
 			keep
 		});
 		self.buttons.retain(|&button| {
-			let keep = mouse && buttons.contains(&button);
+			let keep = waits || mouse && buttons.contains(&button);
 			if !keep {
 				events.push(Out::Button {
 					button,
@@ -908,7 +1415,9 @@ impl Injector {
 		}
 		if holding {
 			self.give_back(out);
-		} else if self.lent.is_some_and(|lent| lent.since.elapsed() >= HOVERS) {
+		} else if self.waiting.is_empty()
+			&& self.lent.is_some_and(|lent| lent.since.elapsed() >= HOVERS)
+		{
 			self.settle_to(out, true);
 		}
 	}
@@ -944,7 +1453,7 @@ pub use windows_input::cursor_hidden;
 #[cfg(target_os = "windows")]
 pub(crate) use windows_input::cursor_place;
 #[cfg(target_os = "windows")]
-use windows_input::{send, start_focused, target};
+use windows_input::{send, start_focused, target, window_at};
 
 #[cfg(target_os = "windows")]
 mod windows_input {
@@ -968,10 +1477,10 @@ mod windows_input {
 		SendInput, VIRTUAL_KEY,
 	};
 	use windows::Win32::UI::WindowsAndMessaging::{
-		CURSOR_SHOWING, CURSOR_SUPPRESSED, CURSORINFO, GetClipCursor, GetCursorInfo, GetCursorPos,
-		GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId, SM_CXVIRTUALSCREEN,
-		SM_CYVIRTUALSCREEN, SM_SWAPBUTTON, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WindowFromPoint,
-		XBUTTON1, XBUTTON2,
+		CURSOR_SHOWING, CURSOR_SUPPRESSED, CURSORINFO, GA_ROOT, GetAncestor, GetClipCursor,
+		GetCursorInfo, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
+		GetWindowThreadProcessId, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_SWAPBUTTON,
+		SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WindowFromPoint, XBUTTON1, XBUTTON2,
 	};
 	use windows::core::PWSTR;
 
@@ -1094,6 +1603,12 @@ mod windows_input {
 	}
 
 	/// The window a press reaches: the one in front for keys, or the one under the pointer.
+	/// The top-level window at this pixel.
+	pub(super) fn window_at((x, y): (i32, i32)) -> isize {
+		// SAFETY: plain window queries.
+		unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) }.0 as isize
+	}
+
 	pub(super) fn target(pointer: Option<Option<(i32, i32)>>) -> Target {
 		// SAFETY: plain window queries; a window that is gone gives a null handle or pid 0.
 		let window = unsafe {
@@ -1267,6 +1782,11 @@ fn start_focused() -> bool {
 }
 
 #[cfg(not(target_os = "windows"))]
+fn window_at(_at: (i32, i32)) -> isize {
+	0
+}
+
+#[cfg(not(target_os = "windows"))]
 fn target(_pointer: Option<Option<(i32, i32)>>) -> Target {
 	Target::Open
 }
@@ -1309,6 +1829,17 @@ mod tests {
 		pointed: Vec<(i32, i32)>,
 		/// The power button has the focus.
 		power: bool,
+		window: isize,
+		/// A place in another window.
+		beside: Option<(i32, i32)>,
+		draws: bool,
+		ink: Vec<Vec<(i32, i32)>>,
+		/// What Windows has down for the controller.
+		down: Vec<MouseButton>,
+		/// A game puts the pointer back all the time.
+		pins: bool,
+		/// This PC's own hand may click again.
+		busy: bool,
 	}
 	impl Default for Recorder {
 		fn default() -> Self {
@@ -1325,6 +1856,13 @@ mod tests {
 				took: false,
 				pointed: Vec::new(),
 				power: false,
+				window: 1,
+				beside: None,
+				draws: false,
+				ink: Vec::new(),
+				down: Vec::new(),
+				pins: false,
+				busy: false,
 			}
 		}
 	}
@@ -1332,10 +1870,16 @@ mod tests {
 		fn send(&mut self, events: &[Out]) {
 			self.sent.extend_from_slice(events);
 			for event in events {
-				if let Out::Absolute { x, y } = *event
-					&& let Some(pointer) = &mut self.pointer
-				{
-					*pointer = (x, y);
+				match *event {
+					Out::Absolute { x, y } if !self.pins => {
+						self.pointer = self.pointer.map(|_| (x, y));
+					}
+					Out::Button { button, down } => {
+						assert_ne!(self.down.contains(&button), down, "{button:?} twice");
+						self.down.retain(|held| *held != button);
+						self.down.extend(down.then_some(button));
+					}
+					_ => {}
 				}
 			}
 		}
@@ -1353,6 +1897,9 @@ mod tests {
 		}
 		fn host_presses(&self) -> bool {
 			self.presses
+		}
+		fn host_done(&self) -> bool {
+			!self.presses && !self.busy
 		}
 		fn host_rests(&self) -> bool {
 			!self.presses && !self.moving
@@ -1383,10 +1930,30 @@ mod tests {
 		fn taken(&mut self) -> bool {
 			std::mem::take(&mut self.took)
 		}
+		fn window(&self, at: (i32, i32)) -> isize {
+			self.window + isize::from(self.beside == Some(at))
+		}
+		fn draws(&self) -> bool {
+			self.draws
+		}
+		fn frame(&self) -> Duration {
+			Duration::ZERO
+		}
+		fn beside(&mut self, _yields: bool) {}
+		fn ink(&mut self, ways: Vec<Vec<(i32, i32)>>) {
+			self.ink = ways;
+		}
 	}
 	impl Recorder {
 		fn take(&mut self) -> Vec<Out> {
 			std::mem::take(&mut self.sent)
+		}
+		/// This PC's own hand presses: the hook lifts what the controller holds and brings the
+		/// cursor home.
+		fn cut(&mut self) {
+			(self.held, self.took, self.presses) = (None, true, true);
+			self.pointer = Some(HOME);
+			self.down.clear();
 		}
 	}
 
@@ -1753,8 +2320,15 @@ mod tests {
 		assert_eq!(out.pointed, [(-768, 540)]);
 	}
 
+	fn press(button: MouseButton, down: bool) -> Out {
+		Out::Button { button, down }
+	}
+	fn at(x: i32, y: i32) -> Out {
+		Out::Absolute { x, y }
+	}
+
 	#[test]
-	fn a_press_of_this_pcs_own_hand_wins_and_the_controllers_stays_up_until_let_go() {
+	fn what_the_controller_draws_while_this_pcs_own_hand_draws_waits_whole_for_its_turn() {
 		let mut out = Recorder {
 			pointer: Some(HOME),
 			presses: true,
@@ -1762,38 +2336,513 @@ mod tests {
 		};
 		let mut injector = Injector::new(SCREEN);
 		injector.apply_to(&mut out, to(0.5, 0.5), false, true);
-		// This PC's own hand drags something: the controller's press and wheel wait.
+		// A stroke with one corner, then a click with the other button. The wheel is left out.
 		injector.apply_to(&mut out, click(LEFT, true), false, true);
+		injector.sync_held_to(&mut out, &[], &[LEFT], false, true);
+		for x in [0.45, 0.4, 0.3, 0.25] {
+			injector.apply_to(&mut out, to(x, 0.5), false, true);
+		}
+		injector.apply_to(&mut out, to(0.25, 0.25), false, true);
 		injector.apply_to(&mut out, Input::Wheel { dx: 0, dy: 120 }, false, true);
-		injector.sync_held_to(&mut out, &[], &[LEFT], false, true);
-		assert!(out.take().is_empty() && out.held.is_none());
-		// It lets go: the button still held comes with the controller's next snapshot.
-		out.presses = false;
-		let pressed = [
-			Out::Absolute { x: -960, y: 540 },
-			Out::Button {
-				button: LEFT,
-				down: true,
-			},
-		];
-		injector.sync_held_to(&mut out, &[], &[LEFT], false, true);
-		assert_eq!(out.take(), pressed);
-		assert_eq!(out.held, Some((HOME, true)));
-		// The controller drags and this PC's own hand presses: the hook lifted the button and
-		// brought the cursor home.
-		injector.apply_to(&mut out, to(0.25, 0.5), false, true);
-		out.take();
-		(out.held, out.took, out.presses) = (None, true, true);
-		out.pointer = Some(HOME);
-		injector.apply_to(&mut out, to(0.3, 0.5), false, true);
-		out.presses = false;
-		injector.sync_held_to(&mut out, &[], &[LEFT], false, true);
 		injector.apply_to(&mut out, click(LEFT, false), false, true);
+		injector.apply_to(&mut out, to(0.75, 0.5), false, true);
+		injector.apply_to(&mut out, click(RIGHT, true), false, true);
+		// The release got lost: the snapshot tells.
+		injector.sync_held_to(&mut out, &[], &[], false, true);
+		for _ in 0..3 {
+			injector.settle_to(&mut out, false);
+		}
+		// This PC's own hand feels nothing of it; the controller's pointer went on, and both see
+		// what waits.
+		assert!(out.take().is_empty() && out.pointed.is_empty() && out.held.is_none());
+		assert_eq!(injector.peer(), Some((-480, 540)));
+		assert!(injector.restoring() && !injector.seen().locked);
+		let way = vec![(-960, 540), (-1440, 540), (-1440, 270)];
+		assert_eq!(out.ink, [way, vec![(-480, 540)]]);
+		// It lets go: one after the other, each from down to up.
+		out.presses = false;
+		for _ in 0..8 {
+			injector.settle_to(&mut out, false);
+		}
+		assert_eq!(
+			out.take(),
+			[
+				at(-960, 540),
+				press(LEFT, true),
+				at(-1440, 540),
+				at(-1440, 270),
+				press(LEFT, false),
+				at(-480, 540),
+				press(RIGHT, true),
+				press(RIGHT, false),
+			]
+		);
+		assert!(out.ink.is_empty());
+		assert_eq!(injector.take_waited(), (2, 0));
+	}
+
+	#[test]
+	fn a_stroke_cut_by_this_pcs_own_hand_goes_on_after_it_and_then_follows_the_controller() {
+		for draws in [true, false] {
+			let mut out = Recorder {
+				pointer: Some(HOME),
+				draws,
+				..Recorder::default()
+			};
+			let mut injector = Injector::new(SCREEN);
+			injector.apply_to(&mut out, to(0.5, 0.5), false, true);
+			injector.apply_to(&mut out, click(LEFT, true), false, true);
+			injector.apply_to(&mut out, to(0.25, 0.5), false, true);
+			out.take();
+			// This PC's own hand presses: the hook lifted the button and brought the cursor home.
+			out.cut();
+			injector.apply_to(&mut out, to(0.25, 0.25), false, true);
+			injector.sync_held_to(&mut out, &[], &[LEFT], false, true);
+			assert!(out.take().is_empty());
+			assert_eq!(injector.peer(), Some((-1440, 270)));
+			out.presses = false;
+			for _ in 0..5 {
+				injector.settle_to(&mut out, false);
+			}
+			injector.sync_held_to(&mut out, &[], &[LEFT], false, true);
+			if draws {
+				// From a bit before it was cut, once the cursor there still draws, up to the
+				// controller's pointer, and live from there.
+				let there = at(-960, 540);
+				let rest = [at(-1440, 540), at(-1440, 270)];
+				let made = [&[there, there, press(LEFT, true)][..], &rest].concat();
+				assert_eq!(out.take(), made);
+				assert!(out.ink.is_empty() && !injector.restoring());
+				injector.apply_to(&mut out, to(0.5, 0.25), false, true);
+				injector.apply_to(&mut out, click(LEFT, false), false, true);
+				assert_eq!(out.take(), [at(-960, 270), press(LEFT, false)]);
+			} else {
+				// A file that was dropped is not picked up again until they press again.
+				injector.apply_to(&mut out, click(LEFT, false), false, true);
+				assert!(out.take().is_empty() && out.ink.is_empty());
+				injector.apply_to(&mut out, click(LEFT, true), false, true);
+				assert_eq!(out.take(), [at(-1440, 270), press(LEFT, true)]);
+			}
+		}
+	}
+
+	#[test]
+	fn a_waiting_stroke_cut_on_its_way_is_not_lost_and_the_next_one_keeps_its_turn() {
+		let mut out = Recorder {
+			pointer: Some(HOME),
+			presses: true,
+			draws: true,
+			..Recorder::default()
+		};
+		let mut injector = Injector::new(SCREEN);
+		for y in [0.5, 0.25] {
+			injector.apply_to(&mut out, to(0.5, y), false, true);
+			injector.apply_to(&mut out, click(LEFT, true), false, true);
+			injector.apply_to(&mut out, to(0.25, y), false, true);
+			injector.apply_to(&mut out, to(0.25, 0.75), false, true);
+			injector.apply_to(&mut out, click(LEFT, false), false, true);
+		}
+		out.presses = false;
+		injector.settle_to(&mut out, false);
+		injector.settle_to(&mut out, false);
+		assert_eq!(
+			out.take(),
+			[at(-960, 540), press(LEFT, true), at(-1440, 540)]
+		);
+		// The snapshot without the button does not lift what is being made.
+		injector.sync_held_to(&mut out, &[], &[], false, true);
 		assert!(out.take().is_empty());
-		// Pressed again, it counts.
+		out.cut();
+		injector.settle_to(&mut out, false);
+		assert!(out.take().is_empty() && out.ink.len() == 2);
+		out.presses = false;
+		for _ in 0..9 {
+			injector.settle_to(&mut out, false);
+		}
+		assert_eq!(
+			out.take(),
+			[
+				at(-960, 540),
+				at(-960, 540),
+				press(LEFT, true),
+				at(-1440, 540),
+				at(-1440, 810),
+				press(LEFT, false),
+				at(-960, 270),
+				press(LEFT, true),
+				at(-1440, 270),
+				at(-1440, 810),
+				press(LEFT, false),
+			]
+		);
+	}
+
+	/// The controller's left button went down in the middle, moved to these heights and up again
+	/// when it `ends`, all while this PC's own hand held a button. That one is up by now.
+	fn waited(out: &mut Recorder, button: MouseButton, ways: &[f32], ends: bool) -> Injector {
+		(out.pointer, out.presses) = (Some(HOME), true);
+		let mut injector = Injector::new(SCREEN);
+		injector.apply_to(out, to(0.5, 0.5), true, true);
+		injector.apply_to(out, click(button, true), true, true);
+		for &y in ways {
+			injector.apply_to(out, to(0.5, y), true, true);
+		}
+		if ends {
+			injector.apply_to(out, click(button, false), true, true);
+		}
+		assert!(out.take().is_empty());
+		out.presses = false;
+		injector
+	}
+	fn settled(injector: &mut Injector, out: &mut Recorder, times: usize) -> Vec<Out> {
+		for _ in 0..times {
+			injector.settle_to(out, false);
+		}
+		out.take()
+	}
+
+	#[test]
+	fn what_waited_is_checked_again_so_it_never_lands_on_leech() {
+		for target in [Target::Own, Target::Power] {
+			let mut out = Recorder::default();
+			let mut injector = waited(&mut out, LEFT, &[0.25], true);
+			out.target = target;
+			assert!(settled(&mut injector, &mut out, 5).is_empty() && out.ink.is_empty());
+			let refused = injector.take_refused();
+			assert!(refused.own || refused.power);
+			// A line cut while the pointer was over Leech, in a window that lies there by now.
+			let mut out = Recorder {
+				pointer: Some(HOME),
+				draws: true,
+				..Recorder::default()
+			};
+			let mut injector = Injector::new(SCREEN);
+			injector.apply_to(&mut out, to(0.5, 0.5), false, true);
+			injector.apply_to(&mut out, click(LEFT, true), false, true);
+			injector.apply_to(&mut out, to(0.25, 0.5), false, true);
+			out.take();
+			out.cut();
+			(out.presses, out.target) = (false, target);
+			assert!(settled(&mut injector, &mut out, 5).is_empty());
+			injector.sync_held_to(&mut out, &[], &[LEFT], false, true);
+			assert!(settled(&mut injector, &mut out, 5).is_empty() && out.down.is_empty());
+		}
+	}
+
+	#[test]
+	fn a_second_click_of_this_pcs_own_hand_comes_before_what_waits() {
+		let mut out = Recorder {
+			busy: true,
+			..Recorder::default()
+		};
+		let mut injector = waited(&mut out, LEFT, &[], true);
+		// A press made just then waits as well.
+		injector.apply_to(&mut out, click(RIGHT, true), false, true);
+		injector.apply_to(&mut out, click(RIGHT, false), false, true);
+		assert!(settled(&mut injector, &mut out, 5).is_empty() && out.ink.len() == 2);
+		out.busy = false;
+		let middle = at(-960, 540);
+		assert_eq!(
+			settled(&mut injector, &mut out, 5),
+			[
+				middle,
+				press(LEFT, true),
+				press(LEFT, false),
+				middle,
+				press(RIGHT, true),
+				press(RIGHT, false)
+			]
+		);
+	}
+
+	#[test]
+	fn the_cursor_never_stays_away_when_a_cut_line_does_not_go_on() {
+		const SHIFT: u16 = 0x2A;
+		for ends in [true, false] {
+			let mut out = Recorder {
+				pointer: Some(HOME),
+				moving: true,
+				draws: true,
+				..Recorder::default()
+			};
+			let mut injector = Injector::new(SCREEN);
+			injector.apply_to(&mut out, to(0.5, 0.5), true, true);
+			injector.apply_to(&mut out, click(RIGHT, true), true, true);
+			injector.apply_to(&mut out, to(0.25, 0.5), true, true);
+			out.take();
+			out.cut();
+			out.presses = false;
+			// The cursor is where the line goes on, but the controller lets go or holds Shift.
+			assert_eq!(settled(&mut injector, &mut out, 1), [at(-1440, 540)]);
+			assert!(out.held.is_some());
+			if ends {
+				injector.apply_to(&mut out, to(0.5, 0.25), true, true);
+				injector.apply_to(&mut out, click(RIGHT, false), true, true);
+			} else {
+				injector.apply_to(&mut out, key(SHIFT, true), true, true);
+			}
+			out.take();
+			assert!(settled(&mut injector, &mut out, 3).is_empty());
+			std::thread::sleep(RESTORE_AFTER + Duration::from_millis(5));
+			assert_eq!(settled(&mut injector, &mut out, 3), [at(HOME.0, HOME.1)]);
+			assert!(out.held.is_none() && out.down.is_empty());
+			if !ends {
+				// Shift goes up: it lands anew and goes on.
+				injector.apply_to(&mut out, key(SHIFT, false), true, true);
+				out.take();
+				let there = at(-1440, 540);
+				let goes_on = [there, there, press(RIGHT, true)];
+				assert_eq!(settled(&mut injector, &mut out, 4), goes_on);
+			}
+		}
+	}
+
+	#[test]
+	fn a_cut_line_does_not_go_on_where_the_cursor_no_longer_draws() {
+		let mut out = Recorder {
+			pointer: Some(HOME),
+			draws: true,
+			..Recorder::default()
+		};
+		let mut injector = Injector::new(SCREEN);
 		injector.apply_to(&mut out, to(0.5, 0.5), false, true);
 		injector.apply_to(&mut out, click(LEFT, true), false, true);
-		assert_eq!(out.take(), pressed);
+		injector.apply_to(&mut out, to(0.25, 0.5), false, true);
+		out.take();
+		out.cut();
+		// Over the tools beside the canvas, in the same window.
+		(out.presses, out.draws) = (false, false);
+		assert_eq!(settled(&mut injector, &mut out, 4), [at(-960, 540)]);
+		assert!(out.down.is_empty() && out.ink.is_empty());
+		// The cursor goes on to the controller's pointer.
+		injector.apply_to(&mut out, to(0.75, 0.5), false, true);
+		std::thread::sleep(HANDOVER + Duration::from_millis(5));
+		injector.settle_to(&mut out, false);
+		assert_eq!(out.pointed.last(), Some(&(-480, 540)));
+	}
+
+	#[test]
+	fn a_cut_line_goes_on_while_the_controller_moves_and_never_begins_in_another_window() {
+		let cut = |button, beside| {
+			let mut out = Recorder {
+				pointer: Some(HOME),
+				draws: true,
+				beside,
+				..Recorder::default()
+			};
+			let mut injector = Injector::new(SCREEN);
+			injector.apply_to(&mut out, to(0.5, 0.5), true, true);
+			injector.apply_to(&mut out, click(button, true), true, true);
+			// The drag began in this window, whatever lies there by now.
+			injector.drag.window = out.window;
+			injector.apply_to(&mut out, to(0.25, 0.5), true, true);
+			out.take();
+			out.cut();
+			out.presses = false;
+			(out, injector)
+		};
+		// Drawn with the right button, the way is not kept, and their pointer never rests.
+		let (mut out, mut injector) = cut(RIGHT, None);
+		for step in 0..4 {
+			let x = 0.3 + step as f32 / 100.0;
+			injector.apply_to(&mut out, to(x, 0.5), true, true);
+			injector.settle_to(&mut out, false);
+		}
+		assert_eq!(out.down, [RIGHT]);
+		// A moment ago the line was over another window.
+		let (mut out, mut injector) = cut(LEFT, Some((-960, 540)));
+		let there = at(-1440, 540);
+		assert_eq!(
+			settled(&mut injector, &mut out, 3),
+			[there, there, press(LEFT, true)]
+		);
+	}
+
+	#[test]
+	fn a_view_the_controller_turns_after_waiting_gets_one_press_and_their_motion() {
+		// One game hides the cursor when the button goes down, another holds it in place.
+		for hides in [true, false] {
+			let mut out = Recorder {
+				pins: !hides,
+				..Recorder::default()
+			};
+			let mut injector = waited(&mut out, RIGHT, &[0.25], false);
+			let begins = settled(&mut injector, &mut out, 1);
+			assert_eq!(begins, [at(-960, 270), press(RIGHT, true)]);
+			out.captured = hides;
+			std::thread::sleep(ARRIVED + Duration::from_millis(2));
+			assert!(settled(&mut injector, &mut out, 3).is_empty());
+			injector.sync_held_to(&mut out, &[], &[RIGHT], false, true);
+			injector.apply_to(&mut out, to(0.6, 0.25), false, true);
+			assert_eq!(out.take(), [MOTION]);
+			assert!(injector.seen().locked && out.down == [RIGHT] && out.ink.is_empty());
+			injector.apply_to(&mut out, click(RIGHT, false), false, true);
+			assert_eq!(out.take(), [press(RIGHT, false)]);
+		}
+	}
+
+	#[test]
+	fn a_drag_that_waited_does_not_spin_the_view_of_a_game() {
+		let mut out = Recorder {
+			pins: true,
+			..Recorder::default()
+		};
+		let ways = [0.25, 0.75, 0.25, 0.75];
+		let mut injector = waited(&mut out, LEFT, &ways, true);
+		injector.settle_to(&mut out, false);
+		std::thread::sleep(ARRIVED + Duration::from_millis(2));
+		let rest = settled(&mut injector, &mut out, 8);
+		assert_eq!(rest.last(), Some(&press(LEFT, false)), "{rest:?}");
+		assert!(rest.len() <= 4 && out.ink.is_empty() && injector.waiting.is_empty());
+	}
+
+	#[test]
+	fn a_forgotten_press_still_held_waits_for_the_next_one() {
+		let mut out = Recorder::default();
+		let mut injector = waited(&mut out, LEFT, &[0.25], false);
+		out.window = 2;
+		assert!(settled(&mut injector, &mut out, 2).is_empty());
+		injector.sync_held_to(&mut out, &[], &[LEFT], false, true);
+		assert!(settled(&mut injector, &mut out, 2).is_empty());
+		injector.apply_to(&mut out, click(LEFT, false), false, true);
+		injector.apply_to(&mut out, click(LEFT, true), false, true);
+		assert_eq!(out.take(), [at(-960, 270), press(LEFT, true)]);
+	}
+
+	#[test]
+	fn a_stroke_cut_right_after_its_press_begins_again_but_a_click_is_done() {
+		for (ways, again) in [(&[][..], false), (&[0.25][..], true)] {
+			let mut out = Recorder::default();
+			let mut injector = waited(&mut out, LEFT, ways, true);
+			let begins = [at(-960, 540), press(LEFT, true)];
+			assert_eq!(settled(&mut injector, &mut out, 1), begins);
+			out.cut();
+			assert!(settled(&mut injector, &mut out, 2).is_empty());
+			out.presses = false;
+			let rest = settled(&mut injector, &mut out, 5);
+			if again {
+				assert_eq!(rest[..2], begins);
+				assert_eq!(rest[2..], [at(-960, 270), press(LEFT, false)]);
+			} else {
+				assert!(rest.is_empty());
+			}
+			assert!(out.down.is_empty());
+		}
+	}
+
+	#[test]
+	fn a_click_with_ctrl_is_never_made_without_it() {
+		const CTRL: u16 = 0x1D;
+		for holds in [true, false] {
+			let mut out = Recorder {
+				pointer: Some(HOME),
+				presses: true,
+				..Recorder::default()
+			};
+			let mut injector = Injector::new(SCREEN);
+			injector.apply_to(&mut out, to(0.5, 0.5), true, true);
+			injector.apply_to(&mut out, key(CTRL, true), true, true);
+			injector.apply_to(&mut out, click(LEFT, true), true, true);
+			injector.apply_to(&mut out, click(LEFT, false), true, true);
+			if !holds {
+				injector.apply_to(&mut out, key(CTRL, false), true, true);
+			}
+			out.take();
+			out.presses = false;
+			let made = settled(&mut injector, &mut out, 4);
+			assert_eq!(made.len(), if holds { 3 } else { 0 });
+			assert_eq!(injector.take_waited(), (1, u32::from(!holds)));
+		}
+		// The other way round it waits until Ctrl is up.
+		let mut out = Recorder::default();
+		let mut injector = waited(&mut out, LEFT, &[], true);
+		injector.apply_to(&mut out, key(CTRL, true), true, true);
+		out.take();
+		assert!(settled(&mut injector, &mut out, 3).is_empty());
+		injector.apply_to(&mut out, key(CTRL, false), true, true);
+		assert_eq!(settled(&mut injector, &mut out, 4).len(), 4);
+	}
+
+	#[test]
+	fn what_waits_is_forgotten_with_its_window_or_the_controllers_leave() {
+		for (window, leaves, hides) in [(2, false, false), (1, true, false), (1, false, true)] {
+			let mut out = Recorder {
+				pointer: Some(HOME),
+				presses: true,
+				..Recorder::default()
+			};
+			let mut injector = Injector::new(SCREEN);
+			injector.apply_to(&mut out, to(0.5, 0.5), false, true);
+			injector.apply_to(&mut out, click(LEFT, true), false, true);
+			injector.apply_to(&mut out, click(LEFT, false), false, true);
+			// A view turned meanwhile is over as well.
+			injector.apply_to(&mut out, click(RIGHT, true), false, true);
+			injector.apply_to(&mut out, to(0.75, 0.5), false, true);
+			injector.apply_to(&mut out, click(RIGHT, false), false, true);
+			assert_eq!((out.ink.len(), injector.take_waited()), (1, (2, 1)));
+			(out.window, out.captured) = (window, hides);
+			if leaves {
+				injector.release_all_to(&mut out);
+			}
+			out.presses = false;
+			for _ in 0..4 {
+				injector.settle_to(&mut out, false);
+			}
+			assert!(out.take().is_empty() && out.ink.is_empty());
+			assert_eq!(injector.take_waited(), (0, 1));
+		}
+	}
+
+	#[test]
+	fn a_waiting_way_keeps_its_shape_with_few_points() {
+		let mut stroke = Stroke::new(LEFT, (500, 300), 1);
+		let circle: Vec<(i32, i32)> = (0..=360)
+			.map(|step| {
+				let turn = f64::from(step).to_radians();
+				(
+					300 + (200.0 * turn.cos()) as i32,
+					300 + (200.0 * turn.sin()) as i32,
+				)
+			})
+			.collect();
+		for &point in &circle {
+			stroke.to(point);
+		}
+		assert!(
+			(40..110).contains(&stroke.path.len()),
+			"{}",
+			stroke.path.len()
+		);
+		assert_eq!(stroke.path.last(), circle.last());
+		for &point in &circle {
+			assert!(
+				stroke
+					.path
+					.windows(2)
+					.any(|way| on_way(way[0], way[1], point)),
+				"{point:?}"
+			);
+		}
+		// Round to the eye: no corner turns by more than this.
+		let turns = |way: &[(i32, i32)]| {
+			let of =
+				|a: (i32, i32), b: (i32, i32)| f64::from(b.1 - a.1).atan2(f64::from(b.0 - a.0));
+			let turn = (of(way[1], way[2]) - of(way[0], way[1])).to_degrees().abs();
+			turn.min(360.0 - turn)
+		};
+		let sharpest = stroke.path.windows(3).map(turns).fold(0.0, f64::max);
+		assert!(sharpest < 12.0, "{sharpest}");
+		// A zigzag keeps its tips, and its straight parts cost next to nothing.
+		let tips = [(0, 0), (90, 217), (180, 0), (270, 217)];
+		let mut stroke = Stroke::new(LEFT, tips[0], 1);
+		for way in tips.windows(2) {
+			for step in 1..=50 {
+				let share = |from: i32, to: i32| from + (to - from) * step / 50;
+				stroke.to((share(way[0].0, way[1].0), share(way[0].1, way[1].1)));
+			}
+		}
+		assert!(tips.iter().all(|tip| stroke.path.contains(tip)));
+		assert!(stroke.path.len() <= 12, "{:?}", stroke.path);
 	}
 
 	#[test]
